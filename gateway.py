@@ -134,8 +134,12 @@ LOCAL_TOOLS = [
         "description": (
             "Talk to the DSH agent running on the PC (dsh-webapi). "
             "action=status: DSH status. workspaces: list workspaces. "
-            "sessions: list sessions (optional workspace_id). "
+            "create_workspace: add workspace (path, title). "
+            "sessions: list sessions (workspace_id, search, limit). "
+            "create_session: new session (workspace_id, title). "
+            "delete_session: delete session (session_id). "
             "read: read a session's history (session_id, limit). "
+            "questions/todos/stats: session questions, todos, stats. "
             "prompt: send a message to a session and wait for its reply "
             "(session_id, message). Only available on PCs with DSH."
         ),
@@ -143,11 +147,19 @@ LOCAL_TOOLS = [
             "type": "object",
             "properties": {
                 "action": {"type": "string",
-                           "enum": ["status", "workspaces", "sessions",
-                                    "read", "prompt"]},
+                           "enum": ["status", "workspaces",
+                                    "create_workspace", "sessions",
+                                    "create_session", "delete_session",
+                                    "read", "questions", "todos", "stats",
+                                    "prompt"]},
                 "session_id": {"type": "string"},
                 "workspace_id": {"type": "string"},
                 "message": {"type": "string"},
+                "search": {"type": "string",
+                           "description": "Filter sessions by title"},
+                "title": {"type": "string"},
+                "path": {"type": "string",
+                         "description": "Local directory for create_workspace"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200,
                           "default": 50},
                 "device_id": DEVICE_ID_PROP,

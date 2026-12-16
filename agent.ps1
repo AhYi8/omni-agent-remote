@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.3.7'
+$script:ClientVersion = '0.3.8'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -360,7 +360,42 @@ function Invoke-Dsh {
         'workspaces' { $path = '/api/v1/workspaces' }
         'sessions' {
             $path = '/api/v1/sessions'
-            if ($wid) { $path += "?workspaceId=$wid" }
+            $qs = @()
+            if ($wid) { $qs += "workspaceId=$wid" }
+            if ($Params.search) {
+                $qs += "search=$([Uri]::EscapeDataString("$($Params.search)"))"
+            }
+            if ($qs.Count) { $path += '?' + ($qs -join '&') }
+        }
+        'create_session' {
+            $path = '/api/v1/sessions'; $method = 'POST'
+            $obj = @{}
+            if ($wid) { $obj.workspaceId = $wid }
+            if ($Params.title) { $obj.title = "$($Params.title)" }
+            $body = $obj | ConvertTo-Json
+        }
+        'create_workspace' {
+            if (-not $Params.path) { throw 'path required for create_workspace' }
+            $path = '/api/v1/workspaces'; $method = 'POST'
+            $obj = @{ path = "$($Params.path)" }
+            if ($Params.title) { $obj.title = "$($Params.title)" }
+            $body = $obj | ConvertTo-Json
+        }
+        'delete_session' {
+            if (-not $sid) { throw 'session_id required for delete_session' }
+            $path = "/api/v1/sessions/$sid"; $method = 'DELETE'
+        }
+        'questions' {
+            if (-not $sid) { throw 'session_id required for questions' }
+            $path = "/api/v1/sessions/$sid/questions"
+        }
+        'todos' {
+            if (-not $sid) { throw 'session_id required for todos' }
+            $path = "/api/v1/sessions/$sid/todos"
+        }
+        'stats' {
+            if (-not $sid) { throw 'session_id required for stats' }
+            $path = "/api/v1/sessions/$sid/stats"
         }
         'read' {
             if (-not $sid) { throw 'session_id required for read' }
@@ -391,6 +426,15 @@ function Invoke-Dsh {
     $reader = New-Object IO.StreamReader($resp.GetResponseStream())
     $text = $reader.ReadToEnd()
     $reader.Close(); $resp.Close()
+    if ($action -eq 'sessions' -and $Params.limit) {
+        try {
+            $parsed = $text | ConvertFrom-Json
+            if ($parsed.data -and $parsed.data.Count -gt $limit) {
+                $parsed.data = @($parsed.data | Select-Object -First $limit)
+                $text = $parsed | ConvertTo-Json -Depth 10 -Compress
+            }
+        } catch {}
+    }
     if ($text.Length -gt 200000) {
         $text = $text.Substring(0, 200000) + "`n...[truncated]"
     }
