@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.3.6'
+$script:ClientVersion = '0.3.7'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -371,7 +371,7 @@ function Invoke-Dsh {
             if (-not $Params.message) { throw 'message required for prompt' }
             $path = "/api/v1/sessions/$sid/prompt-stream"
             $method = 'POST'; $timeout = 300
-            $body = @{ message = "$($Params.message)" } | ConvertTo-Json
+            $body = @{ prompt = "$($Params.message)" } | ConvertTo-Json
         }
         default { throw "unknown dsh action: $action" }
     }
