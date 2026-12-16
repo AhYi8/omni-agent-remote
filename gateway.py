@@ -761,6 +761,7 @@ class HostRegistry:
                 "last_seen": h.get("last_seen", ""),
                 "online": agent is not None,
                 "disabled": bool(h.get("disabled")),
+                "services": h.get("services", []),
                 "connected_sec": (round(time.time() - agent.connected_at)
                                   if agent else None),
             })
