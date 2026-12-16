@@ -182,6 +182,7 @@ if ((Test-WindowsMcp) -and -not $needMigrate) {
 @echo off
 set /p WINDOWS_MCP_AUTH_KEY=<"$keyFile"
 set DO_NOT_TRACK=1
+set WINDOWS_MCP_CONTROL=0
 set POSTHOG_DISABLED=1
 "$wmcpExe" serve --transport streamable-http --host 127.0.0.1 --port 8765 --stateless-http --exclude-tools PowerShell,FileSystem,Registry >> "$logFile" 2>&1
 "@

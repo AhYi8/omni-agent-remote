@@ -1933,19 +1933,27 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                     steps = max(1, min(50, int(args.get("steps") or 10)))
                     # One atomic drag: stepping with repeated press/release
                     # never passes the OS drag threshold for windows.
-                    agent.call("mcp_call", {"name": "Move",
+                    r0 = agent.call("mcp_call", {"name": "Move",
                                "arguments": {"loc": [x1, y1]}}, timeout=60)
-                    try:
-                        agent.call("mcp_call", {"name": "Move", "arguments": {
-                            "loc": [x2, y2], "drag": True,
-                            "from_loc": [x1, y1],
-                            "duration": round(steps * 0.05, 2)}}, timeout=60)
-                    except Exception:
-                        agent.call("mcp_call", {"name": "Move", "arguments": {
-                            "loc": [x2, y2], "drag": True}}, timeout=60)
-                    result = {"content": [{"type": "text", "text":
-                        f"Dragged from ({x1},{y1}) to ({x2},{y2})."}],
-                        "isError": False}
+                    if isinstance(r0, dict) and r0.get("isError"):
+                        result = r0
+                    else:
+                        try:
+                            r1 = agent.call("mcp_call", {"name": "Move",
+                                "arguments": {"loc": [x2, y2], "drag": True,
+                                "from_loc": [x1, y1],
+                                "duration": round(steps * 0.05, 2)}},
+                                timeout=60)
+                        except Exception:
+                            r1 = agent.call("mcp_call", {"name": "Move",
+                                "arguments": {"loc": [x2, y2],
+                                "drag": True}}, timeout=60)
+                        if isinstance(r1, dict) and r1.get("isError"):
+                            result = r1
+                        else:
+                            result = {"content": [{"type": "text", "text":
+                                f"Dragged from ({x1},{y1}) to ({x2},{y2})."}],
+                                "isError": False}
                 elif name == "ssh_exec":
                     result = self._agent(host_name).call(
                         "exec", args, timeout=330)
