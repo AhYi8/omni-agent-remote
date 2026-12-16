@@ -384,7 +384,11 @@ def handle(method, params):
     if method == "tools_list":
         return mcp_call("tools/list", {})
     if method == "mcp_call":
-        return mcp_call("tools/call", {"name": params.get("name"),
+        name = params.get("name")
+        # macOS-MCP has no Screenshot tool; Snapshot covers it
+        if name == "Screenshot":
+            name = "Snapshot"
+        return mcp_call("tools/call", {"name": name,
                                        "arguments": params.get("arguments") or {}})
     if method == "exec":
         return do_exec(params)
