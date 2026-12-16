@@ -70,6 +70,27 @@ def group_allowed(token, name):
 
 LOCAL_TOOLS = [
     {
+        "name": "Drag",
+        "description": (
+            "Drag from one point to another (mouse down, move in steps, "
+            "release). Use for sliders, drag-and-drop, and swipe gestures. "
+            "Coordinates are screen pixels/points from Snapshot."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "from": {"type": "array", "items": {"type": "integer"},
+                         "description": "Start [x, y]"},
+                "to": {"type": "array", "items": {"type": "integer"},
+                       "description": "End [x, y]"},
+                "steps": {"type": "integer", "minimum": 1, "maximum": 50,
+                          "default": 10,
+                          "description": "Intermediate points (more = slower/smoother)"},
+                "device_id": DEVICE_ID_PROP,
+            },
+            "required": ["from", "to"],
+        },
+    },
+    {
         "name": "ssh_exec",
         "description": (
             "Run a command on the Windows PC over SSH and return stdout, "
@@ -1906,6 +1927,22 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                 elif name == "dsh":
                     result = self._agent(host_name).call(
                         "dsh_call", args, timeout=330)
+                elif name == "Drag":
+                    agent = self._agent(host_name)
+                    x1, y1 = args["from"]; x2, y2 = args["to"]
+                    steps = max(1, min(50, int(args.get("steps") or 10)))
+                    agent.call("mcp_call", {"name": "Move",
+                               "arguments": {"loc": [x1, y1]}}, timeout=60)
+                    result = None
+                    for i in range(1, steps + 1):
+                        x = round(x1 + (x2 - x1) * i / steps)
+                        y = round(y1 + (y2 - y1) * i / steps)
+                        result = agent.call("mcp_call", {"name": "Move",
+                            "arguments": {"loc": [x, y], "drag": True}},
+                            timeout=60)
+                    result = {"content": [{"type": "text", "text":
+                        f"Dragged from ({x1},{y1}) to ({x2},{y2}) "
+                        f"in {steps} steps."}], "isError": False}
                 elif name == "ssh_exec":
                     result = self._agent(host_name).call(
                         "exec", args, timeout=330)
