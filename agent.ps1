@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.3.5'
+$script:ClientVersion = '0.3.6'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -568,6 +568,7 @@ while ($true) {
 
         $services = @()
         if (Test-Dsh) { $services += 'dsh' }
+        Write-Log "services: $($services -join ',')"
         if ($cfg.credential) {
             Send-Json $ws ([ordered]@{
                 type = 'hello'; host_id = $cfg.host_id

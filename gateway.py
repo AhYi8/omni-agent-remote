@@ -660,7 +660,7 @@ class HostRegistry:
             for h in records:
                 if h["id"] == record["id"]:
                     h["last_seen"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-                    h["services"] = services or []
+                    h["services"] = services if isinstance(services, list) else ([services] if services else [])
             self._save(self.cfg.hosts_file, records)
         if old:
             old.ws.close()
