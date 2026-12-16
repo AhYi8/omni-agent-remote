@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.3.8'
+$script:ClientVersion = '0.3.9'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -331,6 +331,11 @@ function Invoke-Exec {
 
 # ---------- request dispatch ----------
 
+function Get-Services {
+    $svcs = @()
+    if (Test-Dsh) { $svcs += 'dsh' }
+    return $svcs
+}
 function Test-Dsh {
     # dsh-webapi present and key configured?
     $cfg = $script:Config
@@ -469,6 +474,32 @@ function Handle-Request {
             }
             'update' {
                 $result = Invoke-UpdateCheck $script:Config
+            }
+            'get_config' {
+                $c = $script:Config
+                $mask = { param($v) if ($v) { '********' } else { '' } }
+                $result = [ordered]@{
+                    server = "$($c.server)"; host_id = "$($c.host_id)"
+                    credential = (& $mask "$($c.credential)")
+                    windows_mcp_url = "$($c.windows_mcp_url)"
+                    windows_mcp_auth = (& $mask "$($c.windows_mcp_auth)")
+                    dsh_url = "$($c.dsh_url)"
+                    dsh_api_key = (& $mask "$($c.dsh_api_key)")
+                    services = @(Get-Services)
+                    client_version = $script:ClientVersion
+                }
+            }
+            'set_config' {
+                $c = $script:Config
+                foreach ($k in 'dsh_api_key','dsh_url','windows_mcp_url','windows_mcp_auth') {
+                    if ($null -ne $Msg.params.$k) {
+                        $c | Add-Member -NotePropertyName $k -NotePropertyValue "$($Msg.params.$k)" -Force
+                    }
+                }
+                Save-Config $c
+                $script:Config = $c
+                Write-Log "config updated via admin; services: $((Get-Services) -join ',')"
+                $result = [ordered]@{ ok = $true; services = @(Get-Services) }
             }
             'file_write' {
                 $path = "$($Msg.params.path)"

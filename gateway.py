@@ -663,6 +663,14 @@ class HostRegistry:
             return bool(target)
 
     # -- live connections --------------------------------------------------
+    def update_services(self, name, services):
+        with self.lock:
+            records = self.hosts()
+            for h in records:
+                if h.get("name") == name:
+                    h["services"] = services if isinstance(services, list) else []
+            self._save(self.cfg.hosts_file, records)
+
     def attach(self, record, ws, services=None):
         agent = AgentHost(record, ws)
         with self.lock:
@@ -1451,6 +1459,37 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                     out = {"note": f"更新指令已下发或连接已断开重连中: {e}"}
                 audit.write({"event": "admin_host_update", "ip": ip,
                              "host": name})
+                self._send_json(200, {"ok": True, "result": out})
+            elif path == "/admin/api/hosts/config" and method == "POST":
+                if registry is None:
+                    self._send_json(503, {"error": "agent hosts not enabled"})
+                    return
+                name = str(body.get("name", ""))
+                record, agent = registry.agent_for_name(name)
+                if record is None:
+                    self._send_json(404, {"error": "未知设备"})
+                    return
+                if agent is None:
+                    self._send_json(409, {"error": "设备离线，无法读取/下发配置"})
+                    return
+                try:
+                    if body.get("action") == "set":
+                        cfg = {k: str(v) for k, v in
+                               (body.get("config") or {}).items()
+                               if k in ("dsh_api_key", "dsh_url",
+                                        "windows_mcp_url",
+                                        "windows_mcp_auth")}
+                        out = agent.call("set_config", cfg, timeout=30)
+                        if isinstance(out, dict) and "services" in out:
+                            registry.update_services(name, out["services"])
+                        audit.write({"event": "admin_host_config",
+                                     "ip": ip, "host": name,
+                                     "keys": sorted(cfg)})
+                    else:
+                        out = agent.call("get_config", {}, timeout=30)
+                except Exception as e:
+                    self._send_json(502, {"error": f"客户端无响应: {e}"})
+                    return
                 self._send_json(200, {"ok": True, "result": out})
             elif path == "/admin/api/hosts/toggle" and method == "POST":
                 if registry is None:

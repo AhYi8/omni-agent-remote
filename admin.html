@@ -214,6 +214,24 @@ h2{font-size:16px;margin:0 0 14px}
 </main>
 </div>
 <div class="toast" id="toast"></div>
+<div id="hostModal" class="hidden" style="position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:50;align-items:center;justify-content:center">
+  <div class="card" style="width:min(560px,92vw);max-height:90vh;overflow:auto">
+    <h2 id="hostModalTitle">电脑配置</h2>
+    <div id="hostCfgBody" class="muted">读取中…</div>
+    <div style="height:14px"></div>
+    <label>DSH Key（dsh-webapi 的 API Key，留空不改；填 - 清除）</label>
+    <input id="cfgDshKey" placeholder="粘贴 dsh-webapi 的 API Key">
+    <div style="height:10px"></div>
+    <label>DSH 地址</label>
+    <input id="cfgDshUrl" placeholder="http://127.0.0.1:31800">
+    <div style="height:16px"></div>
+    <div class="row">
+      <button onclick="saveHostCfg()">保存并下发</button>
+      <button class="ghost" onclick="closeHostCfg()">取消</button>
+    </div>
+  </div>
+</div>
+
 <div id="tokModal" class="hidden" style="position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:50;align-items:center;justify-content:center">
   <div class="card" style="width:min(640px,92vw);max-height:90vh;overflow:auto">
     <h2 id="tokModalTitle">Token 配置</h2>
@@ -451,9 +469,48 @@ function renderHosts(){
       <td>${h.disabled?'<span class="dot bad"></span>已停用':(h.online?'<span class="dot ok"></span>在线':'<span class="dot bad"></span>离线')}</td>
       <td>${esc(h.hostname)}<br><span class="muted">${esc(h.username)}</span></td>
       <td>${esc(fmtTime(h.created))}</td>
-      <td><button class="ghost" onclick="updateHost('${esc(h.name)}')">更新</button>
+      <td><button class="ghost" onclick="openHostCfg('${esc(h.name)}')">配置</button>
+      <button class="ghost" onclick="updateHost('${esc(h.name)}')">更新</button>
       <button class="ghost" onclick="toggleHost('${esc(h.name)}',${h.disabled?'false':'true'})">${h.disabled?'启用':'停用'}</button>
       <button class="danger" onclick="revokeHost('${esc(h.name)}')">吊销</button></td></tr>`).join('')+'</table>';
+}
+
+let hostCfgName='';
+async function openHostCfg(name){
+  hostCfgName=name;
+  $('hostModalTitle').textContent='电脑配置：'+name;
+  $('hostCfgBody').textContent='读取中…';
+  $('cfgDshKey').value=''; $('cfgDshUrl').value='';
+  const m=$('hostModal'); m.classList.remove('hidden'); m.style.display='flex';
+  try{
+    const r=await api('/admin/api/hosts/config',{name,action:'get'});
+    const c=r.result||{};
+    const rows=[['网关地址 server',c.server],['主机 ID host_id',c.host_id],
+      ['主机凭证 credential',c.credential||'（未设置）'],
+      ['Windows-MCP 地址',c.windows_mcp_url],
+      ['Windows-MCP 密钥',c.windows_mcp_auth||'（未设置）'],
+      ['DSH 地址',c.dsh_url||'（未设置）'],
+      ['DSH Key',c.dsh_api_key||'（未设置）'],
+      ['已探测服务',(c.services||[]).join(', ')||'无'],
+      ['客户端版本',c.client_version]];
+    $('hostCfgBody').innerHTML='<table>'+rows.map(x=>'<tr><td>'+esc(x[0])+'</td><td>'+esc(x[1]||'')+'</td></tr>').join('')+'</table>';
+    $('cfgDshUrl').value=c.dsh_url||'http://127.0.0.1:31800';
+  }catch(e){ $('hostCfgBody').textContent=e.message; }
+}
+function closeHostCfg(){ const m=$('hostModal'); m.classList.add('hidden'); m.style.display='none'; }
+async function saveHostCfg(){
+  const cfg={};
+  const key=$('cfgDshKey').value.trim();
+  if(key) cfg.dsh_api_key = key==='-' ? '' : key;
+  const url=$('cfgDshUrl').value.trim();
+  if(url) cfg.dsh_url=url;
+  if(!Object.keys(cfg).length){ toast('没有要改的'); return; }
+  try{
+    const r=await api('/admin/api/hosts/config',{name:hostCfgName,action:'set',config:cfg});
+    const svcs=(r.result&&r.result.services)||[];
+    toast('已下发，探测到服务：'+(svcs.join(', ')||'无'));
+    closeHostCfg(); loadStatus();
+  }catch(e){ toast(e.message); }
 }
 async function updateHost(name){
   toast('正在给 '+name+' 下发更新…');
@@ -501,7 +558,7 @@ const EVENT_LABELS = {
   admin_login:'后台登录', admin_login_fail:'后台登录失败',
   admin_logout:'后台退出', admin_token_add:'新建 Token',
   admin_token_revoke:'撤销 Token', admin_host_revoke:'吊销电脑',
-  admin_host_toggle:'停用/启用电脑', admin_default_device:'设置默认设备',
+  admin_host_toggle:'停用/启用电脑', admin_host_config:'下发电脑配置', admin_host_update:'更新电脑客户端', admin_default_device:'设置默认设备',
   admin_password:'修改密码', admin_toggle:'网关开关',
   host_connected:'电脑连入', host_enrolled:'电脑注册',
   host_unregistered:'电脑注销', enroll_created:'生成安装命令',
