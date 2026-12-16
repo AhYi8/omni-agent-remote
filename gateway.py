@@ -82,6 +82,9 @@ LOCAL_TOOLS = [
                          "description": "Start [x, y]"},
                 "to": {"type": "array", "items": {"type": "integer"},
                        "description": "End [x, y]"},
+                "mode": {"type": "string", "enum": ["mouse", "window"],
+                         "default": "mouse",
+                         "description": "window: move the foreground window by (to-from) offset via Win32, no mouse drag (avoids dragging browser tabs). mouse: real mouse drag for sliders/files."},
                 "steps": {"type": "integer", "minimum": 1, "maximum": 50,
                           "default": 10,
                           "description": "Intermediate points (more = slower/smoother)"},
@@ -1931,29 +1934,46 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                     agent = self._agent(host_name)
                     x1, y1 = args["from"]; x2, y2 = args["to"]
                     steps = max(1, min(50, int(args.get("steps") or 10)))
-                    # One atomic drag: stepping with repeated press/release
-                    # never passes the OS drag threshold for windows.
-                    r0 = agent.call("mcp_call", {"name": "Move",
-                               "arguments": {"loc": [x1, y1]}}, timeout=60)
-                    if isinstance(r0, dict) and r0.get("isError"):
-                        result = r0
+                    if args.get("mode") == "window":
+                        dx, dy = x2 - x1, y2 - y1
+                        ps = ("Add-Type -Namespace W -Name U -MemberDefinition "
+                            "'[DllImport(\"user32.dll\")] public static extern "
+                            "IntPtr GetForegroundWindow(); "
+                            "[DllImport(\"user32.dll\")] public static extern "
+                            "bool GetWindowRect(IntPtr h, out RECT r); "
+                            "[DllImport(\"user32.dll\")] public static extern "
+                            "bool MoveWindow(IntPtr h,int x,int y,int w,int hh,bool repaint); "
+                            "public struct RECT{public int L,T,R,B;}' ; "
+                            "$h=[W.U]::GetForegroundWindow(); $r=New-Object W.U+RECT; "
+                            "[void][W.U]::GetWindowRect($h,[ref]$r); "
+                            f"[void][W.U]::MoveWindow($h,$r.L+{dx},$r.T+{dy},"
+                            "$r.R-$r.L,$r.B-$r.T,$true); 'moved'")
+                        r0 = agent.call("exec", {"command": ps}, timeout=60)
+                        result = {"content": [{"type": "text", "text":
+                            f"Moved foreground window by ({dx},{dy})."}],
+                            "isError": bool(isinstance(r0, dict) and r0.get("isError"))}
                     else:
-                        try:
-                            r1 = agent.call("mcp_call", {"name": "Move",
-                                "arguments": {"loc": [x2, y2], "drag": True,
-                                "from_loc": [x1, y1],
-                                "duration": round(steps * 0.05, 2)}},
-                                timeout=60)
-                        except Exception:
-                            r1 = agent.call("mcp_call", {"name": "Move",
-                                "arguments": {"loc": [x2, y2],
-                                "drag": True}}, timeout=60)
-                        if isinstance(r1, dict) and r1.get("isError"):
-                            result = r1
+                        # One atomic drag: stepped press/release never
+                        # passes the OS drag threshold for windows.
+                        r0 = agent.call("mcp_call", {"name": "Move",
+                            "arguments": {"loc": [x1, y1]}}, timeout=60)
+                        if isinstance(r0, dict) and r0.get("isError"):
+                            result = r0
                         else:
-                            result = {"content": [{"type": "text", "text":
-                                f"Dragged from ({x1},{y1}) to ({x2},{y2})."}],
-                                "isError": False}
+                            try:
+                                r1 = agent.call("mcp_call", {"name": "Move",
+                                    "arguments": {"loc": [x2, y2], "drag": True,
+                                    "from_loc": [x1, y1],
+                                    "duration": round(steps * 0.05, 2)}}, timeout=60)
+                            except Exception:
+                                r1 = agent.call("mcp_call", {"name": "Move",
+                                    "arguments": {"loc": [x2, y2], "drag": True}}, timeout=60)
+                            if isinstance(r1, dict) and r1.get("isError"):
+                                result = r1
+                            else:
+                                result = {"content": [{"type": "text", "text":
+                                    f"Dragged from ({x1},{y1}) to ({x2},{y2})."}],
+                                    "isError": False}
                 elif name == "ssh_exec":
                     result = self._agent(host_name).call(
                         "exec", args, timeout=330)
