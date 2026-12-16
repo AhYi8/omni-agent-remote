@@ -186,9 +186,12 @@ set POSTHOG_DISABLED=1
 "$wmcpExe" serve --transport streamable-http --host 127.0.0.1 --port 8765 --stateless-http --exclude-tools PowerShell,FileSystem,Registry >> "$logFile" 2>&1
 "@
         Set-Content -Path $bat -Value $batContent -Encoding ascii
-        $wmcpAction = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument (
-            '-WindowStyle Hidden -NoProfile -NonInteractive ' +
-            "-ExecutionPolicy Bypass -Command `"& '$bat'`"")
+        $wmcpVbs = Join-Path $BaseDir 'windows-mcp-launch.vbs'
+        @"
+Set sh = CreateObject("WScript.Shell")
+sh.Run Chr(34) & "$bat" & Chr(34), 0, True
+"@ | Set-Content $wmcpVbs -Encoding ascii
+        $wmcpAction = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "`"$wmcpVbs`""
         $wmcpTrigger = New-ScheduledTaskTrigger -AtLogOn -User $CurrentUser
         $wmcpSettings = New-ScheduledTaskSettingsSet `
             -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
