@@ -351,7 +351,7 @@ function renderTokens(){
       <button class="ghost" onclick="openTokConfig(${esc(JSON.stringify(t.name))})">配置</button>
       <button class="danger" onclick="revokeTok(${esc(JSON.stringify(t.name))})">撤销</button></td></tr>`).join('')+'</table>';
 }
-const ALL_TOOLS = ['Snapshot','Screenshot','Click','Type','Scroll','Move',
+const ALL_TOOLS = ['Snapshot','Screenshot','Click','Drag','Type','Scroll','Move',
   'Shortcut','Wait','WaitFor','Scrape','MultiSelect','MultiEdit','Clipboard',
   'App','Process','Notification','ControlStatus','DisplayInventory',
   'ssh_exec','gateway_status','upload_file','download_file','list_devices','dsh'];
@@ -361,6 +361,7 @@ const TOOL_GROUPS = {desktop:'桌面',command:'命令',files:'文件',dsh:'DSH',
 const TOOL_LABELS = {
   Snapshot:'看屏幕（界面元素）', Screenshot:'截屏', Click:'点击鼠标',
   Type:'输入文字', Scroll:'滚动页面', Move:'移动鼠标',
+  Drag:'拖拽/滑动（滑块、拖文件）',
   Shortcut:'按快捷键', Wait:'等待几秒', WaitFor:'等元素出现',
   Scrape:'抓取网页内容', MultiSelect:'批量选择', MultiEdit:'批量编辑',
   Clipboard:'读写剪贴板', App:'打开/关闭应用', Process:'查看/结束进程',
@@ -541,7 +542,8 @@ function renderAccess(){
 - 如果你的平台支持添加远程 MCP 服务器，直接添加上面地址并填 Bearer token；
   如果不支持，用 shell 里 curl 发 JSON-RPC 也行。
 - 工具：Windows-MCP 桌面工具（Screenshot、Snapshot、Click、Type、
-  Clipboard、App、Process 等）+ ssh_exec（跑 PowerShell/cmd 命令）
+  Clipboard、App、Process 等）+ Drag（拖拽/滑动：滑块验证、拖文件、
+  滑动手势，传 from/to 两点坐标）+ ssh_exec（跑 PowerShell/cmd 命令）
   + gateway_status + list_devices
   + upload_file / download_file（base64 传文件，单文件上限 10MB，
   download_file 返回 1 小时有效的直链）。

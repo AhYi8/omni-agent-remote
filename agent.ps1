@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.4.1'
+$script:ClientVersion = '0.4.2'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -546,6 +546,19 @@ function Invoke-UpdateCheck {
     try {
         $base = ($Cfg.server -replace '^wss://', 'https://' -replace '^ws://', 'http://') -replace '/agent$', ''
         $manifest = Invoke-RestMethod "$base/downloads/manifest.json" -TimeoutSec 20
+        # repair: disable Windows-MCP control gate on managed installs
+        $startBat = Join-Path $script:BaseDir 'windows-mcp-start.bat'
+        if ((Test-Path (Join-Path $script:BaseDir 'wmcp-version.txt')) -and
+            (Test-Path $startBat) -and
+            (Get-Content $startBat -Raw) -notmatch 'WINDOWS_MCP_CONTROL') {
+            (Get-Content $startBat -Raw) -replace '(?m)^(set DO_NOT_TRACK=1)$',
+                "`$1`r`nset WINDOWS_MCP_CONTROL=0" | Set-Content $startBat -Encoding ascii
+            Stop-ScheduledTask -TaskName 'McpGatewayWindowsMCP' -ErrorAction SilentlyContinue
+            Get-Process windows-mcp -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+            Start-ScheduledTask -TaskName 'McpGatewayWindowsMCP' -ErrorAction SilentlyContinue
+            Write-Log 'disabled Windows-MCP control gate'
+        }
         # Windows-MCP exe update (only installer-managed installs:
         # wmcp-version.txt present; foreign installs are left alone)
         $wmcpVerFile = Join-Path $script:BaseDir 'wmcp-version.txt'

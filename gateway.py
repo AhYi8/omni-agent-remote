@@ -50,7 +50,7 @@ TOOL_GROUPS = {
     "dsh": {"dsh"},
     "system": {"gateway_status", "list_devices"},
 }
-LOCAL_TOOL_NAMES = {"ssh_exec", "gateway_status", "upload_file",
+LOCAL_TOOL_NAMES = {"Drag", "ssh_exec", "gateway_status", "upload_file",
                     "download_file", "list_devices", "dsh"}
 
 
@@ -72,8 +72,10 @@ LOCAL_TOOLS = [
     {
         "name": "Drag",
         "description": (
-            "Drag from one point to another (mouse down, move in steps, "
-            "release). Use for sliders, drag-and-drop, and swipe gestures. "
+            "Drag from one point to another (mouse down, smooth move, "
+            "release). Use for sliders, drag-and-drop, and swipe gestures; "
+            "mode=window moves the foreground window instead of dragging "
+            "its title bar (avoids dragging browser tabs). "
             "Coordinates are screen pixels/points from Snapshot."),
         "inputSchema": {
             "type": "object",
@@ -1896,6 +1898,8 @@ def make_handler(cfg, audit, guard, admin, registry=None):
             if ((token.get("scope") == "readonly"
                     and name not in READONLY_TOOLS)
                     or not group_allowed(token, name)
+                    or (name == "Drag" and args.get("mode") == "window"
+                        and not group_allowed(token, "ssh_exec"))
                     or (allowed is not None and name not in allowed)):
                 audit.write({"event": "tool_denied", "ip": ip,
                              "token": token.get("name"), "tool": name})
@@ -1932,7 +1936,14 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                         "dsh_call", args, timeout=330)
                 elif name == "Drag":
                     agent = self._agent(host_name)
-                    x1, y1 = args["from"]; x2, y2 = args["to"]
+                    def _pt(v):
+                        if (not isinstance(v, (list, tuple)) or len(v) != 2
+                                or any(isinstance(c, bool)
+                                       or not isinstance(c, (int, float))
+                                       for c in v)):
+                            raise ValueError("from/to must be [x, y] numbers")
+                        return int(v[0]), int(v[1])
+                    x1, y1 = _pt(args.get("from")); x2, y2 = _pt(args.get("to"))
                     steps = max(1, min(50, int(args.get("steps") or 10)))
                     if args.get("mode") == "window":
                         dx, dy = x2 - x1, y2 - y1
@@ -1949,9 +1960,13 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                             f"[void][W.U]::MoveWindow($h,$r.L+{dx},$r.T+{dy},"
                             "$r.R-$r.L,$r.B-$r.T,$true); 'moved'")
                         r0 = agent.call("exec", {"command": ps}, timeout=60)
+                        _err = bool(isinstance(r0, dict) and r0.get("isError"))
                         result = {"content": [{"type": "text", "text":
-                            f"Moved foreground window by ({dx},{dy})."}],
-                            "isError": bool(isinstance(r0, dict) and r0.get("isError"))}
+                            (f"Moved foreground window by ({dx},{dy})."
+                             if not _err else
+                             "window mode failed (Windows only; on macOS "
+                             "use mode=mouse or App move).")}],
+                            "isError": _err}
                     else:
                         # One atomic drag: stepped press/release never
                         # passes the OS drag threshold for windows.
@@ -1966,8 +1981,17 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                                     "from_loc": [x1, y1],
                                     "duration": round(steps * 0.05, 2)}}, timeout=60)
                             except Exception:
-                                r1 = agent.call("mcp_call", {"name": "Move",
-                                    "arguments": {"loc": [x2, y2], "drag": True}}, timeout=60)
+                                r1 = {"isError": True, "content": []}
+                            if isinstance(r1, dict) and r1.get("isError"):
+                                # macOS-MCP Move rejects from_loc/duration
+                                # with a validation error, not an exception.
+                                _txt = json.dumps(r1).lower()
+                                if any(k in _txt for k in
+                                       ("unexpected", "validation", "from_loc")):
+                                    r1 = agent.call("mcp_call",
+                                        {"name": "Move", "arguments":
+                                         {"loc": [x2, y2], "drag": True}},
+                                        timeout=60)
                             if isinstance(r1, dict) and r1.get("isError"):
                                 result = r1
                             else:

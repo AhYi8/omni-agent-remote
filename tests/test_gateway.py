@@ -104,7 +104,7 @@ def main():
         code, r = post(18798, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
                        token="tok-full")
         names = [t["name"] for t in r["result"]["tools"]]
-        assert names == ["ssh_exec", "gateway_status", "upload_file", "download_file", "list_devices"], names
+        assert names == ["Drag", "ssh_exec", "gateway_status", "upload_file", "download_file", "list_devices"], names
 
         code, r = post(18798, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
                        token="tok-ro")
