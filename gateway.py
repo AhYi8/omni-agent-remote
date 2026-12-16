@@ -1,0 +1,1820 @@
+#!/usr/bin/env python3
+"""MCP gateway for Windows PCs.
+
+Exposes the home Windows PC (Windows-MCP desktop tools + SSH command
+execution) as a remote Streamable-HTTP MCP server, so that ephemeral
+agents with no persistent workspace can control it with just a URL and
+a bearer token. All long-lived secrets (SSH key to the PC, Windows-MCP
+auth key) stay on this gateway host; agents never receive them.
+
+Stdlib only. Run under systemd; see deploy/ for units and OpenResty vhost.
+"""
+import argparse
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import urllib.error
+import urllib.request
+from collections import defaultdict, deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+VERSION = "0.2.0"
+SUPPORTED_PROTOCOLS = {"2025-06-18", "2025-03-26", "2024-11-05"}
+READONLY_TOOLS = {
+    "ControlStatus", "DisplayInventory", "Snapshot", "Screenshot",
+    "Scrape", "Wait", "WaitFor", "gateway_status", "list_devices",
+}
+DEVICE_ID_PROP = {
+    "type": "string",
+    "description": (
+        "Which PC to control, by device name from list_devices "
+        "(see list_devices). Omit to use the owner's default device."),
+}
+LOCAL_TOOLS = [
+    {
+        "name": "ssh_exec",
+        "description": (
+            "Run a command on the Windows PC over SSH and return stdout, "
+            "stderr and exit code. Default shell is PowerShell. Use this "
+            "for file operations, running programs, and anything the "
+            "desktop tools cannot do."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "Command to run"},
+                "shell": {"type": "string", "enum": ["powershell", "cmd"],
+                          "default": "powershell"},
+                "timeout_sec": {"type": "integer", "minimum": 1,
+                                "maximum": 300, "default": 60},
+                "device_id": DEVICE_ID_PROP,
+            },
+            "required": ["command"],
+        },
+    },
+    {
+        "name": "gateway_status",
+        "description": (
+            "Report gateway health for a device: whether it is reachable. "
+            "Omit device_id for the default device."
+        ),
+        "inputSchema": {"type": "object",
+                        "properties": {"device_id": DEVICE_ID_PROP}},
+    },
+    {
+        "name": "upload_file",
+        "description": (
+            "Write a file on the PC from base64 content (max 10MB). "
+            "Parent directories are created."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string",
+                         "description": "Absolute Windows path, e.g. C:\\\\Users\\\\me\\\\file.txt"},
+                "content_base64": {"type": "string"},
+                "device_id": DEVICE_ID_PROP,
+            },
+            "required": ["path", "content_base64"],
+        },
+    },
+    {
+        "name": "download_file",
+        "description": (
+            "Read a file from the PC (max 10MB) and return it as base64 "
+            "plus a short-lived download link."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string",
+                         "description": "Absolute Windows path"},
+                "device_id": DEVICE_ID_PROP,
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "list_devices",
+        "description": (
+            "List all PCs this gateway can control, with online status and "
+            "which one is the default. Pass a device's name as device_id "
+            "to any other tool to control that PC."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
+MAX_BODY = 10 * 1024 * 1024
+MAX_OUTPUT = 200 * 1024
+
+
+STATE_LOCK = threading.RLock()
+
+
+def atomic_write_json(path, data):
+    path = Path(path)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False))
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def log(msg):
+    print(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {msg}", flush=True)
+
+
+class Config:
+    def __init__(self, path=None):
+        # Zero-config: no config file needed. Defaults come from the
+        # environment; state lives in DATA_DIR (mount a volume there to
+        # persist, or leave unmounted for an ephemeral instance).
+        raw = {}
+        if path and Path(path).exists():
+            raw = json.loads(Path(path).read_text())
+        data_dir = os.environ.get("DATA_DIR") or raw.get(
+            "data_dir", "/state" if Path("/state").is_dir() else "./data")
+        Path(data_dir).mkdir(parents=True, exist_ok=True)
+        self.data_dir = data_dir
+        self.listen_host = os.environ.get(
+            "LISTEN_HOST", raw.get("listen_host", "0.0.0.0"))
+        self.listen_port = int(os.environ.get(
+            "LISTEN_PORT", raw.get("listen_port", 8766)))
+        self.tokens_file = raw.get(
+            "tokens_file", f"{data_dir}/tokens.json")
+        self.audit_log = raw.get("audit_log", f"{data_dir}/audit.log")
+        self.disabled_file = raw.get(
+            "disabled_file", f"{data_dir}/DISABLED")
+        self.allowed_origins = set(raw.get("allowed_origins", []))
+        self.admin_file = raw.get("admin_file", f"{data_dir}/admin.json")
+        self.admin_html = raw.get(
+            "admin_html", str(Path(__file__).with_name("admin.html")))
+        self.cert_path = raw.get("cert_path", "")
+        self.public_url = raw.get("public_url", "")
+        self.webhook_url = raw.get("webhook_url", "")
+        state_dir = str(Path(self.tokens_file).parent)
+        self.hosts_file = raw.get("hosts_file", f"{state_dir}/hosts.json")
+        self.enroll_file = raw.get("enroll_file", f"{state_dir}/enroll.json")
+        self.settings_file = raw.get("settings_file",
+                                     f"{state_dir}/settings.json")
+        base = Path(__file__).parent
+        self.client_ps1 = raw.get("client_ps1", str(base / "agent.ps1"))
+        self.install_ps1 = raw.get("install_ps1", str(base / "install.ps1"))
+        self.uninstall_ps1 = raw.get("uninstall_ps1",
+                                     str(base / "uninstall.ps1"))
+
+    def tokens(self):
+        try:
+            return json.loads(Path(self.tokens_file).read_text())
+        except Exception:
+            return []
+
+
+class Audit:
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+
+    def write(self, entry):
+        if not self.path:
+            return
+        entry = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **entry}
+        with self.lock:
+            try:
+                with open(self.path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            except Exception as e:
+                log(f"audit write failed: {e}")
+
+
+def summarize_args(tool, args):
+    """Audit-safe arg summary: never log typed text / clipboard bodies."""
+    if not isinstance(args, dict):
+        return {}
+    out = {}
+    for k, v in args.items():
+        if k in ("text", "content_base64") or (
+                tool in ("Type", "Clipboard", "MultiEdit")
+                and isinstance(v, str)):
+            out[k] = f"<{len(str(v))} chars>"
+        elif tool == "ssh_exec" and k == "command":
+            out[k] = str(v)[:1000]
+        elif isinstance(v, str):
+            out[k] = v[:80] + ("…" if len(v) > 80 else "")
+        elif isinstance(v, (int, float, bool)) or v is None:
+            out[k] = v
+        else:
+            out[k] = f"<{type(v).__name__}>"
+    return out
+
+
+class AuthGuard:
+    """Bearer-token auth with per-IP failure throttling."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.failures = defaultdict(deque)
+        self.lock = threading.Lock()
+        self._touched = {}
+
+    def _touch(self, name, now):
+        # Persist last_used at most once a minute per token.
+        if now - self._touched.get(name, 0) < 60:
+            return
+        self._touched[name] = now
+        try:
+            with STATE_LOCK:
+                records = self.cfg.tokens()
+                for rec in records:
+                    if rec["name"] == name:
+                        rec["last_used"] = time.strftime(
+                            "%Y-%m-%dT%H:%M:%S%z", time.localtime(now))
+                atomic_write_json(self.cfg.tokens_file, records)
+        except Exception:
+            pass
+
+    def check(self, ip, header):
+        """Return token record dict or None. Raises PermissionError if banned."""
+        now = time.time()
+        with self.lock:
+            dq = self.failures[ip]
+            while dq and dq[0] < now - 600:
+                dq.popleft()
+            if len(dq) >= 20:
+                raise PermissionError("too many failed auth attempts")
+        token = ""
+        if header and header.lower().startswith("bearer "):
+            token = header[7:].strip()
+        digest = hashlib.sha256(token.encode()).hexdigest() if token else ""
+        for rec in self.cfg.tokens():
+            if token and hmac.compare_digest(digest, rec.get("sha256", "")):
+                if rec.get("expires_at") and rec["expires_at"] < now:
+                    break
+                allow = rec.get("ip_allowlist") or []
+                if allow:
+                    import ipaddress
+                    try:
+                        addr = ipaddress.ip_address(ip)
+                        if not any(addr in ipaddress.ip_network(c, strict=False)
+                                   for c in allow):
+                            break
+                    except ValueError:
+                        break
+                self._touch(rec["name"], now)
+                return rec
+        with self.lock:
+            self.failures[ip].append(now)
+        return None
+
+
+STARTED_AT = time.time()
+
+
+def hash_password(salt, password):
+    return hashlib.sha256(f"{salt}:{password}".encode()).hexdigest()
+
+
+class Admin:
+    """Password login + in-memory sessions for the web console."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.sessions = {}  # sid -> {csrf, expires}
+        self.failures = defaultdict(deque)
+        self.lock = threading.Lock()
+
+    def enabled(self):
+        return bool(self.cfg.admin_file and Path(self.cfg.admin_file).exists())
+
+    def check_password(self, password):
+        try:
+            rec = json.loads(Path(self.cfg.admin_file).read_text())
+        except Exception:
+            return False
+        return hmac.compare_digest(
+            hash_password(rec.get("salt", ""), password), rec.get("sha256", ""))
+
+    def set_password(self, password):
+        salt = secrets.token_hex(16)
+        Path(self.cfg.admin_file).write_text(json.dumps(
+            {"salt": salt, "sha256": hash_password(salt, password)}))
+        os.chmod(self.cfg.admin_file, 0o600)
+
+    def login(self, ip, password):
+        now = time.time()
+        with self.lock:
+            dq = self.failures[ip]
+            while dq and dq[0] < now - 600:
+                dq.popleft()
+            if len(dq) >= 10:
+                raise PermissionError("too many failed logins")
+        if not self.check_password(password):
+            with self.lock:
+                self.failures[ip].append(now)
+            return None
+        sid = secrets.token_urlsafe(32)
+        csrf = secrets.token_urlsafe(24)
+        with self.lock:
+            self.sessions[sid] = {"csrf": csrf, "expires": now + 12 * 3600}
+        return sid, csrf
+
+    def session(self, cookie_header):
+        sid = ""
+        for part in (cookie_header or "").split(";"):
+            part = part.strip()
+            if part.startswith("lgw_admin="):
+                sid = part[len("lgw_admin="):]
+        with self.lock:
+            rec = self.sessions.get(sid)
+            if rec and rec["expires"] > time.time():
+                return sid, rec
+            self.sessions.pop(sid, None)
+        return None, None
+
+    def logout(self, sid):
+        with self.lock:
+            self.sessions.pop(sid, None)
+
+
+# ---------------------------------------------------------------------------
+# WebSocket agent hosts (v2): PCs connect out to wss://<domain>/agent and
+# receive tool-call RPCs over that connection. No reverse SSH tunnel and
+# no sshd on the PC; only outbound 443 is needed.
+# ---------------------------------------------------------------------------
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+WS_MAX_MESSAGE = 32 * 1024 * 1024
+
+
+class WSConnection:
+    """Minimal RFC6455 server-side connection over a hijacked socket."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.send_lock = threading.Lock()
+        self.closed = False
+
+    def _recv_exact(self, n):
+        buf = b""
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                raise ConnectionError("socket closed")
+            buf += chunk
+        return buf
+
+    def recv_message(self):
+        """Return (opcode, payload bytes). Handles fragmentation/ping."""
+        payload = b""
+        msg_opcode = None
+        while True:
+            head = self._recv_exact(2)
+            fin = head[0] & 0x80
+            opcode = head[0] & 0x0F
+            masked = head[1] & 0x80
+            length = head[1] & 0x7F
+            if length == 126:
+                length = struct.unpack(">H", self._recv_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack(">Q", self._recv_exact(8))[0]
+            if length > WS_MAX_MESSAGE:
+                raise ConnectionError("message too large")
+            mask = self._recv_exact(4) if masked else None
+            data = self._recv_exact(length) if length else b""
+            if mask:
+                data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+            if opcode == 0x9:  # ping -> pong
+                self._send_frame(0xA, data)
+                continue
+            if opcode == 0xA:  # pong
+                continue
+            if opcode == 0x8:  # close
+                raise ConnectionError("client closed")
+            if opcode in (0x1, 0x2):
+                msg_opcode = opcode
+                payload = data
+            elif opcode == 0x0:
+                payload += data
+            if len(payload) > WS_MAX_MESSAGE:
+                raise ConnectionError("message too large")
+            if fin:
+                return msg_opcode or 0x1, payload
+
+    def _send_frame(self, opcode, data):
+        if isinstance(data, str):
+            data = data.encode()
+        head = bytes([0x80 | opcode])
+        n = len(data)
+        if n < 126:
+            head += bytes([n])
+        elif n < 65536:
+            head += bytes([126]) + struct.pack(">H", n)
+        else:
+            head += bytes([127]) + struct.pack(">Q", n)
+        with self.send_lock:
+            self.sock.sendall(head + data)
+
+    def send_json(self, obj):
+        self._send_frame(0x1, json.dumps(obj, ensure_ascii=False))
+
+    def close(self):
+        self.closed = True
+        try:
+            self._send_frame(0x8, b"")
+        except Exception:
+            pass
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+class AgentHost:
+    """One connected PC agent; RPC over its WebSocket."""
+
+    def __init__(self, record, ws):
+        self.record = record
+        self.ws = ws
+        self.pending = {}
+        self.lock = threading.Lock()
+        self._id = 0
+        self.tools_cache = None
+        self.tools_at = 0.0
+        self.connected_at = time.time()
+        self.last_seen = time.time()
+
+    def call(self, method, params=None, timeout=180):
+        with self.lock:
+            self._id += 1
+            req_id = self._id
+            event = threading.Event()
+            self.pending[req_id] = (event, {})
+        try:
+            self.ws.send_json({"type": "req", "id": req_id,
+                               "method": method, "params": params or {}})
+        except Exception as e:
+            with self.lock:
+                self.pending.pop(req_id, None)
+            raise RuntimeError(f"host {self.record['name']} send failed: {e}")
+        if not event.wait(timeout):
+            with self.lock:
+                self.pending.pop(req_id, None)
+            raise RuntimeError(f"host {self.record['name']} timed out")
+        with self.lock:
+            _, box = self.pending.pop(req_id, (None, {}))
+        if not box.get("ok"):
+            raise RuntimeError(box.get("error", "agent error"))
+        return box.get("result")
+
+    def deliver(self, msg):
+        req_id = msg.get("id")
+        with self.lock:
+            entry = self.pending.get(req_id)
+        if entry:
+            event, box = entry
+            box.update(msg)
+            event.set()
+        self.last_seen = time.time()
+
+    def tools(self, max_age=60):
+        now = time.time()
+        if self.tools_cache is not None and now - self.tools_at < max_age:
+            return self.tools_cache
+        result = self.call("tools_list", {}, timeout=30)
+        tools = result["tools"] if isinstance(result, dict) else result
+        self.tools_cache = tools
+        self.tools_at = now
+        return tools
+
+
+class HostRegistry:
+    """Persisted host records + enrollment codes + live connections."""
+
+    def __init__(self, cfg, audit):
+        self.cfg = cfg
+        self.audit = audit
+        self.lock = threading.Lock()
+        self.online = {}  # host_id -> AgentHost
+
+    # -- persistence ---------------------------------------------------
+    def _load(self, path):
+        try:
+            return json.loads(Path(path).read_text())
+        except Exception:
+            return []
+
+    def _save(self, path, records):
+        with STATE_LOCK:
+            atomic_write_json(path, records)
+
+    def hosts(self):
+        return self._load(self.cfg.hosts_file)
+
+    def host_by_name(self, name):
+        for h in self.hosts():
+            if h["name"] == name:
+                return h
+        return None
+
+    # -- enrollment ------------------------------------------------------
+    def create_enroll_code(self, name_hint="", ttl=600):
+        code = secrets.token_urlsafe(24)
+        records = [r for r in self._load(self.cfg.enroll_file)
+                   if r.get("expires", 0) > time.time()]
+        records.append({
+            "sha256": hashlib.sha256(code.encode()).hexdigest(),
+            "name_hint": name_hint,
+            "expires": time.time() + ttl,
+            "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        })
+        self._save(self.cfg.enroll_file, records)
+        return code
+
+    def redeem_enroll_code(self, code):
+        digest = hashlib.sha256((code or "").encode()).hexdigest()
+        with self.lock:
+            records = self._load(self.cfg.enroll_file)
+            kept, found = [], None
+            for r in records:
+                if (found is None and r.get("expires", 0) > time.time()
+                        and hmac.compare_digest(digest, r.get("sha256", ""))):
+                    found = r
+                elif r.get("expires", 0) > time.time():
+                    kept.append(r)
+            self._save(self.cfg.enroll_file, kept)
+            return found
+
+    def register_host(self, name, hostname, username):
+        base = "".join(c if c.isalnum() or c in "-_" else "-"
+                       for c in (name or hostname or "pc").strip().lower())
+        base = base.strip("-") or "pc"
+        with self.lock:
+            records = self.hosts()
+            taken = {h["name"] for h in records}
+            name, i = base, 2
+            while name in taken:
+                name = f"{base}-{i}"
+                i += 1
+            credential = "lgh_" + secrets.token_urlsafe(32)
+            record = {
+                "id": uuid.uuid4().hex[:12],
+                "name": name,
+                "hostname": hostname or "",
+                "username": username or "",
+                "credential_sha256": hashlib.sha256(
+                    credential.encode()).hexdigest(),
+                "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                "last_seen": "",
+            }
+            records.append(record)
+            self._save(self.cfg.hosts_file, records)
+            return record, credential
+
+    def authenticate(self, host_id, credential):
+        digest = hashlib.sha256((credential or "").encode()).hexdigest()
+        for h in self.hosts():
+            if h["id"] == host_id and hmac.compare_digest(
+                    digest, h.get("credential_sha256", "")):
+                return h
+        return None
+
+    def revoke(self, name):
+        with self.lock:
+            records = self.hosts()
+            target = [h for h in records if h["name"] == name]
+            self._save(self.cfg.hosts_file,
+                       [h for h in records if h["name"] != name])
+            for h in target:
+                agent = self.online.pop(h["id"], None)
+                if agent:
+                    agent.ws.close()
+            return bool(target)
+
+    # -- live connections --------------------------------------------------
+    def attach(self, record, ws):
+        agent = AgentHost(record, ws)
+        with self.lock:
+            old = self.online.get(record["id"])
+            self.online[record["id"]] = agent
+            records = self.hosts()
+            for h in records:
+                if h["id"] == record["id"]:
+                    h["last_seen"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            self._save(self.cfg.hosts_file, records)
+        if old:
+            old.ws.close()
+        return agent
+
+    def detach(self, agent):
+        with self.lock:
+            if self.online.get(agent.record["id"]) is agent:
+                self.online.pop(agent.record["id"], None)
+        # persist last_seen
+        try:
+            with self.lock:
+                records = self.hosts()
+                for h in records:
+                    if h["id"] == agent.record["id"]:
+                        h["last_seen"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+                self._save(self.cfg.hosts_file, records)
+        except Exception:
+            pass
+
+    def agent_for_name(self, name):
+        record = self.host_by_name(name)
+        if not record:
+            return None, None
+        with self.lock:
+            return record, self.online.get(record["id"])
+
+    # -- default device ----------------------------------------------------
+    def default_device(self):
+        try:
+            rec = json.loads(Path(self.cfg.settings_file).read_text())
+            return rec.get("default_device") or ""
+        except Exception:
+            return ""
+
+    def settings(self):
+        try:
+            return json.loads(Path(self.cfg.settings_file).read_text())
+        except Exception:
+            return {}
+
+    def save_settings(self, **kw):
+        with STATE_LOCK:
+            rec = self.settings()
+            rec.update(kw)
+            atomic_write_json(self.cfg.settings_file, rec)
+
+    def set_default_device(self, name):
+        self.save_settings(default_device=name)
+
+    def webhook_url(self):
+        return self.settings().get("webhook_url") or self.cfg.webhook_url
+
+    def notify(self, event, **kw):
+        url = self.webhook_url()
+        if not url:
+            return
+        payload = {"event": event, "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                   **kw}
+
+        def send():
+            try:
+                req = urllib.request.Request(
+                    url, data=json.dumps(payload).encode(),
+                    headers={"Content-Type": "application/json"})
+                urllib.request.urlopen(req, timeout=10).read()
+            except Exception as e:
+                log(f"webhook failed: {e}")
+        threading.Thread(target=send, daemon=True).start()
+
+    def set_disabled(self, name, disabled):
+        with self.lock:
+            records = self.hosts()
+            found = False
+            for h in records:
+                if h["name"] == name:
+                    h["disabled"] = bool(disabled)
+                    found = True
+                    if disabled:
+                        agent = self.online.pop(h["id"], None)
+                        if agent:
+                            agent.ws.close()
+            if found:
+                self._save(self.cfg.hosts_file, records)
+            return found
+
+    def status_list(self):
+        out = []
+        with self.lock:
+            online = dict(self.online)
+        for h in self.hosts():
+            agent = online.get(h["id"])
+            out.append({
+                "id": h["id"], "name": h["name"],
+                "hostname": h.get("hostname", ""),
+                "username": h.get("username", ""),
+                "created": h.get("created", ""),
+                "last_seen": h.get("last_seen", ""),
+                "online": agent is not None,
+                "disabled": bool(h.get("disabled")),
+                "connected_sec": (round(time.time() - agent.connected_at)
+                                  if agent else None),
+            })
+        return out
+
+
+def make_handler(cfg, audit, guard, admin, registry=None):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        server_version = f"win-agent-remote/{VERSION}"
+
+        def log_message(self, fmt, *args):
+            log(f"{self.client_address[0]} {fmt % args}")
+
+        # -- helpers -----------------------------------------------------
+        def _send_json(self, code, obj, extra_headers=None):
+            body = json.dumps(obj, ensure_ascii=False).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _rpc_error(self, code, rpc_code, message, req_id=None):
+            self._send_json(code, {
+                "jsonrpc": "2.0", "id": req_id,
+                "error": {"code": rpc_code, "message": message},
+            })
+
+        def _client_ip(self):
+            # Behind OpenResty on loopback: trust X-Real-IP only from local proxy
+            if self.client_address[0] in ("127.0.0.1", "::1"):
+                real = self.headers.get("X-Real-IP")
+                if real:
+                    return real.strip()
+            return self.client_address[0]
+
+        # -- routes ------------------------------------------------------
+        def do_GET(self):
+            path = self.path.split("?")[0].rstrip("/")
+            if path in ("/healthz", "/health"):
+                self._send_json(200, {"ok": True})
+            elif path == "/agent":
+                self._agent_ws()
+            elif path == "/client.ps1":
+                self._serve_file(cfg.client_ps1)
+            elif path == "/install.ps1":
+                self._serve_install()
+            elif path == "/uninstall.ps1":
+                self._serve_uninstall()
+            elif path == "/downloads/manifest.json":
+                vendor = Path(__file__).parent / "vendor"
+                wheels = sorted(vendor.glob("windows_mcp-*.whl"))
+                wheel = wheels[-1] if wheels else None
+                wmcp_version = ""
+                wheel_sha = ""
+                if wheel:
+                    wmcp_version = wheel.name.split("-")[1].replace("_", ".")
+                    wheel_sha = hashlib.sha256(
+                        wheel.read_bytes()).hexdigest()
+                client = Path(cfg.client_ps1)
+                client_version = ""
+                client_sha = ""
+                if client.exists():
+                    text = client.read_text(errors="ignore")
+                    client_sha = hashlib.sha256(
+                        client.read_bytes()).hexdigest()
+                    for line in text.splitlines():
+                        if "ClientVersion" in line and "'" in line:
+                            client_version = line.split("'")[1]
+                            break
+                self._send_json(200, {
+                    "client_version": client_version,
+                    "client_sha256": client_sha,
+                    "windows_mcp_version": wmcp_version,
+                    "wheel": wheel.name if wheel else "",
+                    "wheel_sha256": wheel_sha,
+                    "gateway_version": VERSION,
+                })
+            elif path == "/update.ps1":
+                proto = self.headers.get("X-Forwarded-Proto", "https")
+                host = self.headers.get("Host", "")
+                body = (
+                    "# McpGatewayAgent one-click update: re-runs the "
+                    "installer without an enrollment code, keeping the "
+                    "existing registration.\n"
+                    f"irm '{proto}://{host}/install.ps1' | iex\n"
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type",
+                                 "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif path.startswith("/shots/"):
+                name = path[len("/shots/"):]
+                shots = (Path(cfg.tokens_file).parent / "shots").resolve()
+                target = (shots / name).resolve()
+                if (name.rsplit(".",1)[-1] in ("png","jpg") and "/" not in name
+                        and target.parent == shots and target.is_file()
+                        and time.time() - target.stat().st_mtime <= 3600):
+                    self._serve_file(str(target), "image/jpeg" if name.endswith(".jpg") else "image/png")
+                else:
+                    self._send_json(404, {"error": "screenshot expired"})
+            elif path.startswith("/files/"):
+                from urllib.parse import unquote
+                name = unquote(path[len("/files/"):])
+                files = (Path(cfg.tokens_file).parent / "files").resolve()
+                target = (files / name).resolve()
+                if ("/" not in name and "\\" not in name
+                        and target.parent == files and target.is_file()
+                        and time.time() - target.stat().st_mtime <= 3600):
+                    self._serve_file(str(target),
+                                     "application/octet-stream")
+                else:
+                    self._send_json(404, {"error": "file expired"})
+            elif path.startswith("/downloads/"):
+                name = path[len("/downloads/"):]
+                vendor = Path(__file__).parent / "vendor"
+                target = (vendor / name).resolve()
+                if (name and "/" not in name and "\\" not in name
+                        and target.parent == vendor.resolve()
+                        and target.is_file()):
+                    self._serve_file(str(target),
+                                     "application/octet-stream")
+                else:
+                    self._send_json(404, {"error": "not found"})
+            elif path in ("/admin", "") and self.path.startswith("/admin"):
+                self._admin_page()
+            elif path.startswith("/admin/api/"):
+                self._admin_api("GET", path)
+            else:
+                self._send_json(405, {"error": "method not allowed; POST MCP JSON-RPC to /mcp"},
+                                {"Allow": "POST"})
+
+        # -- agent websocket ---------------------------------------------
+        def _serve_file(self, filepath,
+                        content_type="text/plain; charset=utf-8"):
+            try:
+                body = Path(filepath).read_bytes()
+            except Exception:
+                self._send_json(404, {"error": "file not available"})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _safe_host(self):
+            host = (self.headers.get("Host") or "").strip()
+            if not re.fullmatch(r"[A-Za-z0-9.\-]+(:[0-9]{1,5})?", host):
+                return None
+            return host
+
+        def _serve_install(self):
+            from urllib.parse import urlparse, parse_qs
+            qs = parse_qs(urlparse(self.path).query)
+            code = (qs.get("code") or [""])[0]
+            if code and not re.fullmatch(r"[A-Za-z0-9_\-]{1,128}", code):
+                self._send_json(400, {"error": "invalid code"})
+                return
+            host = self._safe_host()
+            if host is None:
+                self._send_json(400, {"error": "invalid host"})
+                return
+            proto = self.headers.get("X-Forwarded-Proto", "https")
+            ws_proto = "wss" if proto == "https" else "ws"
+            try:
+                script = Path(cfg.install_ps1).read_text(encoding="utf-8")
+            except Exception:
+                self._send_json(404, {"error": "installer not available"})
+                return
+            script = (script
+                      .replace("__SERVER__", f"{ws_proto}://{host}/agent")
+                      .replace("__CODE__", code)
+                      .replace("__CLIENT_URL__",
+                               f"{proto}://{host}/client.ps1"))
+            body = script.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _serve_uninstall(self):
+            host = self._safe_host()
+            if host is None:
+                self._send_json(400, {"error": "invalid host"})
+                return
+            proto = self.headers.get("X-Forwarded-Proto", "https")
+            try:
+                script = Path(cfg.uninstall_ps1).read_text(encoding="utf-8")
+            except Exception:
+                self._send_json(404, {"error": "uninstaller not available"})
+                return
+            script = script.replace("__SERVER_HTTPS__", f"{proto}://{host}")
+            body = script.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _agent_ws(self):
+            if registry is None:
+                self._send_json(503, {"error": "agent hosts not enabled"})
+                return
+            key = self.headers.get("Sec-WebSocket-Key", "")
+            if self.headers.get("Upgrade", "").lower() != "websocket" or not key:
+                self._send_json(400, {"error": "websocket upgrade required"})
+                return
+            accept = base64.b64encode(hashlib.sha1(
+                (key + WS_GUID).encode()).digest()).decode()
+            self.send_response(101, "Switching Protocols")
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", accept)
+            self.end_headers()
+            self.close_connection = True
+            ip = self._client_ip()
+            ws = WSConnection(self.connection)
+            agent = None
+            try:
+                self.connection.settimeout(30)
+                _, payload = ws.recv_message()
+                hello = json.loads(payload.decode())
+                if hello.get("type") == "enroll":
+                    found = registry.redeem_enroll_code(hello.get("code", ""))
+                    if not found:
+                        ws.send_json({"type": "error",
+                                      "message": "invalid or expired enroll code"})
+                        return
+                    record, credential = registry.register_host(
+                        found.get("name_hint") or hello.get("hostname", ""),
+                        hello.get("hostname", ""), hello.get("username", ""))
+                    ws.send_json({"type": "enrolled", "host_id": record["id"],
+                                  "host_name": record["name"],
+                                  "credential": credential})
+                    audit.write({"event": "host_enrolled", "ip": ip,
+                                 "host": record["name"]})
+                elif hello.get("type") == "hello":
+                    record = registry.authenticate(
+                        hello.get("host_id", ""), hello.get("credential", ""))
+                    if not record:
+                        ws.send_json({"type": "error",
+                                      "message": "invalid host credential"})
+                        return
+                    if record.get("disabled"):
+                        ws.send_json({"type": "error",
+                                      "message": "host disabled by owner"})
+                        return
+                    ws.send_json({"type": "hello_ok",
+                                  "host_name": record["name"]})
+                else:
+                    ws.send_json({"type": "error",
+                                  "message": "expected hello or enroll"})
+                    return
+                agent = registry.attach(record, ws)
+                audit.write({"event": "host_connected", "ip": ip,
+                             "host": record["name"]})
+                registry.notify("host_connected", host=record["name"], ip=ip)
+                log(f"agent host connected: {record['name']} from {ip}")
+                self.connection.settimeout(None)
+                while True:
+                    _, payload = ws.recv_message()
+                    msg = json.loads(payload.decode())
+                    if msg.get("type") == "res":
+                        agent.deliver(msg)
+                    elif msg.get("type") == "ping":
+                        agent.last_seen = time.time()
+                        ws.send_json({"type": "pong"})
+            except Exception as e:
+                log(f"agent ws closed ({ip}): {e}")
+            finally:
+                if agent:
+                    registry.detach(agent)
+                    audit.write({"event": "host_disconnected", "ip": ip,
+                                 "host": agent.record["name"]})
+                    registry.notify("host_disconnected",
+                                    host=agent.record["name"], ip=ip)
+                ws.close()
+
+        def do_DELETE(self):
+            self._send_json(405, {"error": "stateless server; no session to delete"},
+                            {"Allow": "POST"})
+
+        def do_POST(self):
+            path = self.path.split("?")[0].rstrip("/")
+            if path == "/api/host/unregister":
+                body = self._read_json_body()
+                record = (registry.authenticate(body.get("host_id", ""),
+                                                body.get("credential", ""))
+                          if registry else None)
+                if not record:
+                    self._send_json(401, {"error": "invalid host credential"})
+                    return
+                registry.revoke(record["name"])
+                audit.write({"event": "host_unregistered",
+                             "ip": self._client_ip(),
+                             "host": record["name"]})
+                self._send_json(200, {"ok": True})
+                return
+            if path.startswith("/admin/api/"):
+                self._admin_api("POST", path)
+                return
+            host_name = None
+            if path not in ("/mcp", ""):
+                self._send_json(404, {"error": "not found; MCP endpoint is /mcp "
+                                               "(pick a PC with device_id)"})
+                return
+            if cfg.disabled_file and Path(cfg.disabled_file).exists():
+                self._send_json(503, {"error": "gateway disabled by owner"})
+                return
+            origin = self.headers.get("Origin")
+            if origin and origin not in cfg.allowed_origins:
+                self._send_json(403, {"error": "origin not allowed"})
+                return
+            ip = self._client_ip()
+            try:
+                token = guard.check(ip, self.headers.get("Authorization"))
+            except PermissionError:
+                self._send_json(429, {"error": "too many failed auth attempts; retry later"})
+                return
+            if token is None:
+                audit.write({"event": "auth_fail", "ip": ip})
+                self._send_json(401, {"error": "missing or invalid bearer token"},
+                                {"WWW-Authenticate": 'Bearer realm="mcp-gateway"'})
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0 or length > MAX_BODY:
+                self._send_json(413, {"error": "body size not accepted"})
+                return
+            try:
+                req = json.loads(self.rfile.read(length))
+            except Exception:
+                self._rpc_error(400, -32700, "parse error")
+                return
+            # token may be bound to a host; URL host wins, mismatch denied
+            bound = token.get("host")
+            if bound and host_name and bound != host_name:
+                self._send_json(403, {"error": "token not allowed for this host"})
+                return
+            self._dispatch(req, token, ip, host_name or bound)
+
+        # -- admin console -------------------------------------------------
+        def _admin_page(self):
+            if not admin.enabled():
+                self._send_json(404, {"error": "admin console not configured"})
+                return
+            try:
+                body = Path(cfg.admin_html).read_bytes()
+            except Exception:
+                self._send_json(500, {"error": "admin page missing"})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json_body(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0 or length > MAX_BODY:
+                return {}
+            try:
+                return json.loads(self.rfile.read(length))
+            except Exception:
+                return {}
+
+        def _admin_api(self, method, path):
+            if not admin.enabled():
+                self._send_json(404, {"error": "admin console not configured"})
+                return
+            ip = self._client_ip()
+            if path == "/admin/api/login" and method == "POST":
+                body = self._read_json_body()
+                try:
+                    res = admin.login(ip, str(body.get("password", "")))
+                except PermissionError:
+                    self._send_json(429, {"error": "登录失败次数过多，稍后再试"})
+                    return
+                if res is None:
+                    audit.write({"event": "admin_login_fail", "ip": ip})
+                    self._send_json(401, {"error": "密码错误"})
+                    return
+                sid, csrf = res
+                audit.write({"event": "admin_login", "ip": ip})
+                self._send_json(200, {"ok": True, "csrf": csrf}, {
+                    "Set-Cookie": f"lgw_admin={sid}; Path=/admin; HttpOnly; "
+                                  f"Secure; SameSite=Strict; Max-Age=43200"})
+                return
+            sid, sess = admin.session(self.headers.get("Cookie"))
+            if sess is None:
+                self._send_json(401, {"error": "未登录"})
+                return
+            if method == "POST" and not hmac.compare_digest(
+                    self.headers.get("X-Admin-CSRF", ""), sess["csrf"]):
+                self._send_json(403, {"error": "CSRF 校验失败"})
+                return
+            body = self._read_json_body() if method == "POST" else {}
+            try:
+                self._admin_dispatch(method, path, body, ip, sid)
+            except Exception as e:
+                log(f"admin api error {path}: {e}")
+                self._send_json(500, {"error": str(e)})
+
+        def _audit_entries(self, limit=5000):
+            entries = []
+            if cfg.audit_log and Path(cfg.audit_log).exists():
+                lines = Path(cfg.audit_log).read_text(
+                    errors="ignore").splitlines()[-limit:]
+                for line in lines:
+                    try:
+                        entries.append(json.loads(line))
+                    except Exception:
+                        pass
+            return entries
+
+        def _public_url(self):
+            """Derive MCP endpoint from the Host the admin was reached on,
+            so a user-managed domain/reverse-proxy just works."""
+            host = (self.headers.get("Host") or "").strip()
+            if host and not host.startswith(("127.0.0.1", "localhost")):
+                proto = self.headers.get("X-Forwarded-Proto", "https")
+                return f"{proto}://{host}/mcp"
+            return cfg.public_url
+
+        def _cert_info(self):
+            if not cfg.cert_path or not Path(cfg.cert_path).exists():
+                return None
+            try:
+                out = subprocess.run(
+                    ["openssl", "x509", "-in", cfg.cert_path,
+                     "-noout", "-enddate"],
+                    capture_output=True, text=True, timeout=10).stdout.strip()
+                return {"enddate": out.split("=", 1)[-1]}
+            except Exception:
+                return None
+
+        def _admin_dispatch(self, method, path, body, ip, sid):
+            if path == "/admin/api/logout":
+                admin.logout(sid)
+                self._send_json(200, {"ok": True}, {
+                    "Set-Cookie": "lgw_admin=; Path=/admin; HttpOnly; "
+                                  "Secure; SameSite=Strict; Max-Age=0"})
+            elif path == "/admin/api/status" and method == "GET":
+                entries = self._audit_entries()
+                today = time.strftime("%Y-%m-%d")
+                todays = [e for e in entries
+                          if str(e.get("ts", "")).startswith(today)]
+                self._send_json(200, {
+                    "version": VERSION,
+                    "uptime_sec": round(time.time() - STARTED_AT),
+                    "disabled": bool(cfg.disabled_file
+                                     and Path(cfg.disabled_file).exists()),
+                    "tools_count": 23,
+                    "public_url": self._public_url(),
+                    "cert": self._cert_info(),
+                    "tokens": [{"name": t["name"], "scope": t["scope"],
+                                "host": t.get("host", ""),
+                                "token": t.get("token", ""),
+                                "last_used": t.get("last_used", ""),
+                                "ip_allowlist": t.get("ip_allowlist", []),
+                                "allowed_tools": t.get("allowed_tools"),
+                                "expires_at": t.get("expires_at"),
+                                "created": t.get("created", "")}
+                               for t in cfg.tokens()],
+                    "hosts": registry.status_list() if registry else [],
+                    "default_device": (registry.default_device()
+                                       if registry else ""),
+                    "webhook_url": (registry.webhook_url()
+                                    if registry else ""),
+                    "stats": {
+                        "today_calls": sum(
+                            1 for e in todays if e.get("event") == "tool_call"),
+                        "today_errors": sum(
+                            1 for e in todays if e.get("event") == "tool_call"
+                            and e.get("is_error")),
+                        "today_auth_fails": sum(
+                            1 for e in todays
+                            if e.get("event") in ("auth_fail",
+                                                  "admin_login_fail")),
+                    },
+                })
+            elif path == "/admin/api/audit" and method == "GET":
+                entries = self._audit_entries()
+                self._send_json(200, {"entries": entries[-200:][::-1]})
+            elif path == "/admin/api/tokens" and method == "POST":
+                name = str(body.get("name", "")).strip()
+                scope = body.get("scope", "full")
+                if not name or scope not in ("full", "readonly"):
+                    self._send_json(400, {"error": "名字为空或 scope 不合法"})
+                    return
+                records = cfg.tokens()
+                if any(r["name"] == name for r in records):
+                    self._send_json(409, {"error": "同名 token 已存在"})
+                    return
+                token = "lgw_" + secrets.token_urlsafe(32)
+                rec = {
+                    "name": name, "scope": scope,
+                    "sha256": hashlib.sha256(token.encode()).hexdigest(),
+                    "token": token,
+                    "created": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+                if str(body.get("host", "")).strip():
+                    rec["host"] = str(body["host"]).strip()
+                days = int(body.get("expires_days") or 0)
+                if days > 0:
+                    rec["expires_at"] = time.time() + days * 86400
+                allow = [c.strip() for c in
+                         str(body.get("ip_allowlist", "")).split(",")
+                         if c.strip()]
+                if allow:
+                    import ipaddress
+                    try:
+                        for c in allow:
+                            ipaddress.ip_network(c, strict=False)
+                    except ValueError:
+                        self._send_json(400, {"error": "IP 白名单格式不对，用 IP 或 CIDR，逗号分隔"})
+                        return
+                    rec["ip_allowlist"] = allow
+                with STATE_LOCK:
+                    records = cfg.tokens()
+                    records.append(rec)
+                    atomic_write_json(cfg.tokens_file, records)
+                audit.write({"event": "admin_token_add", "ip": ip,
+                             "name": name, "scope": scope})
+                self._send_json(200, {"ok": True, "token": token})
+            elif path == "/admin/api/tokens/revoke" and method == "POST":
+                name = str(body.get("name", ""))
+                with STATE_LOCK:
+                    records = [r for r in cfg.tokens() if r["name"] != name]
+                    atomic_write_json(cfg.tokens_file, records)
+                audit.write({"event": "admin_token_revoke", "ip": ip,
+                             "name": name})
+                self._send_json(200, {"ok": True})
+            elif path == "/admin/api/tokens/config" and method == "POST":
+                name = str(body.get("name", ""))
+                records = cfg.tokens()
+                rec = next((r for r in records if r["name"] == name), None)
+                if rec is None:
+                    self._send_json(404, {"error": "token 不存在"})
+                    return
+                scope = body.get("scope", rec["scope"])
+                if scope not in ("full", "readonly"):
+                    self._send_json(400, {"error": "scope 不合法"})
+                    return
+                rec["scope"] = scope
+                host = str(body.get("host", "")).strip()
+                if host:
+                    rec["host"] = host
+                else:
+                    rec.pop("host", None)
+                allow = [c.strip() for c in
+                         str(body.get("ip_allowlist", "")).split(",")
+                         if c.strip()]
+                if allow:
+                    import ipaddress
+                    try:
+                        for c in allow:
+                            ipaddress.ip_network(c, strict=False)
+                    except ValueError:
+                        self._send_json(400, {"error": "IP 白名单格式不对"})
+                        return
+                    rec["ip_allowlist"] = allow
+                else:
+                    rec.pop("ip_allowlist", None)
+                if "expires_days" in body:
+                    days = int(body.get("expires_days") or 0)
+                    if days > 0:
+                        rec["expires_at"] = time.time() + days * 86400
+                    elif days == 0:
+                        rec.pop("expires_at", None)
+                if "allowed_tools" in body:
+                    tools = body["allowed_tools"]
+                    if tools is None:
+                        rec.pop("allowed_tools", None)
+                    else:
+                        rec["allowed_tools"] = [str(t) for t in tools]
+                with STATE_LOCK:
+                    atomic_write_json(cfg.tokens_file, records)
+                audit.write({"event": "admin_token_config", "ip": ip,
+                             "name": name})
+                self._send_json(200, {"ok": True})
+            elif path == "/admin/api/toggle" and method == "POST":
+                disabled = bool(body.get("disabled"))
+                if disabled:
+                    Path(cfg.disabled_file).write_text("disabled by admin\n")
+                elif cfg.disabled_file and Path(cfg.disabled_file).exists():
+                    Path(cfg.disabled_file).unlink()
+                audit.write({"event": "admin_toggle", "ip": ip,
+                             "disabled": disabled})
+                self._send_json(200, {"ok": True, "disabled": disabled})
+            elif path == "/admin/api/tool" and method == "POST":
+                name = str(body.get("name", ""))
+                args = body.get("arguments") or {}
+                host_name = str(body.get("host", "")).strip() or None
+                started = time.time()
+                agent = self._agent(host_name)
+                if name == "ssh_exec":
+                    result = agent.call("exec", args, timeout=330)
+                elif name == "gateway_status":
+                    pong = agent.call("ping", {}, timeout=15)
+                    result = {"content": [{"type": "text",
+                                            "text": json.dumps(
+                        {"host": host_name, "transport": "websocket",
+                         "agent": pong})}],
+                        "isError": False}
+                else:
+                    result = agent.call(
+                        "mcp_call", {"name": name, "arguments": args},
+                        timeout=300)
+                audit.write({
+                    "event": "admin_tool", "ip": ip, "tool": name,
+                    "host": host_name or "",
+                    "args": summarize_args(name, args),
+                    "is_error": bool(result.get("isError")),
+                    "duration_ms": round((time.time() - started) * 1000)})
+                self._send_json(200, {"result": result})
+            elif path == "/admin/api/hosts/enroll" and method == "POST":
+                if registry is None:
+                    self._send_json(503, {"error": "agent hosts not enabled"})
+                    return
+                code = registry.create_enroll_code(
+                    str(body.get("name", "")).strip())
+                host_hdr = (self.headers.get("Host") or "").strip()
+                proto = self.headers.get("X-Forwarded-Proto", "https")
+                install_url = (f"{proto}://{host_hdr}/install.ps1"
+                               f"?code={code}")
+                audit.write({"event": "admin_enroll_code", "ip": ip})
+                self._send_json(200, {
+                    "ok": True, "code": code, "expires_in_sec": 600,
+                    "install_command": (
+                        f"powershell -ExecutionPolicy Bypass -Command "
+                        f"\"irm '{install_url}' | iex\""),
+                })
+            elif path == "/admin/api/hosts/revoke" and method == "POST":
+                if registry is None:
+                    self._send_json(503, {"error": "agent hosts not enabled"})
+                    return
+                name = str(body.get("name", ""))
+                ok = registry.revoke(name)
+                if ok and registry.default_device() == name:
+                    registry.set_default_device("")
+                audit.write({"event": "admin_host_revoke", "ip": ip,
+                             "host": name})
+                self._send_json(200, {"ok": ok})
+            elif path == "/admin/api/hosts/update" and method == "POST":
+                if registry is None:
+                    self._send_json(503, {"error": "agent hosts not enabled"})
+                    return
+                name = str(body.get("name", ""))
+                record, agent = registry.agent_for_name(name)
+                if record is None:
+                    self._send_json(404, {"error": "未知设备"})
+                    return
+                if agent is None:
+                    self._send_json(409, {"error": "设备离线，下次连入时会自动更新"})
+                    return
+                try:
+                    out = agent.call("update", {}, timeout=180)
+                except Exception as e:
+                    out = {"note": f"更新指令已下发或连接已断开重连中: {e}"}
+                audit.write({"event": "admin_host_update", "ip": ip,
+                             "host": name})
+                self._send_json(200, {"ok": True, "result": out})
+            elif path == "/admin/api/hosts/toggle" and method == "POST":
+                if registry is None:
+                    self._send_json(503, {"error": "agent hosts not enabled"})
+                    return
+                name = str(body.get("name", ""))
+                disabled = bool(body.get("disabled"))
+                ok = registry.set_disabled(name, disabled)
+                audit.write({"event": "admin_host_toggle", "ip": ip,
+                             "host": name, "disabled": disabled})
+                self._send_json(200, {"ok": ok, "disabled": disabled})
+            elif path == "/admin/api/default-device" and method == "POST":
+                if registry is None:
+                    self._send_json(503, {"error": "agent hosts not enabled"})
+                    return
+                name = str(body.get("name", "")).strip()
+                if name and not registry.host_by_name(name):
+                    self._send_json(400, {"error": "未知设备"})
+                    return
+                registry.set_default_device(name)
+                audit.write({"event": "admin_default_device", "ip": ip,
+                             "host": name})
+                self._send_json(200, {"ok": True, "default_device": name})
+            elif path == "/admin/api/webhook" and method == "POST":
+                if registry is None:
+                    self._send_json(503, {"error": "agent hosts not enabled"})
+                    return
+                url = str(body.get("url", "")).strip()
+                if url and not url.startswith(("http://", "https://")):
+                    self._send_json(400, {"error": "webhook 必须是 http(s) 地址"})
+                    return
+                registry.save_settings(webhook_url=url)
+                if body.get("test") and url:
+                    registry.notify("webhook_test")
+                self._send_json(200, {"ok": True})
+            elif path == "/admin/api/password" and method == "POST":
+                if not admin.check_password(str(body.get("current", ""))):
+                    self._send_json(401, {"error": "当前密码错误"})
+                    return
+                new = str(body.get("new", ""))
+                if len(new) < 8:
+                    self._send_json(400, {"error": "新密码至少 8 位"})
+                    return
+                admin.set_password(new)
+                audit.write({"event": "admin_password_change", "ip": ip})
+                self._send_json(200, {"ok": True})
+            else:
+                self._send_json(404, {"error": "unknown admin api"})
+
+        # -- JSON-RPC dispatch -------------------------------------------
+        def _dispatch(self, req, token, ip, host_name=None):
+            method = req.get("method", "")
+            req_id = req.get("id")
+            params = req.get("params") or {}
+            if req_id is None:  # notification
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if method == "initialize":
+                want = params.get("protocolVersion", "")
+                proto = want if want in SUPPORTED_PROTOCOLS else "2025-03-26"
+                self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "result": {
+                    "protocolVersion": proto,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "win-agent-remote",
+                                   "version": VERSION},
+                    "instructions": (
+                        "Desktop control of the owner's Windows PCs plus "
+                        "ssh_exec for commands and upload_file/download_file "
+                        "for file transfer (10MB max). Call list_devices to "
+                        "see available PCs; pass device_id to any tool to "
+                        "pick one, or omit it for the default device. Start "
+                        "with gateway_status or Snapshot. Screenshot results "
+                        "include a screenshot_url: show it to the user as a "
+                        "markdown image instead of re-saving the file."),
+                }})
+            elif method == "ping":
+                self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "result": {}})
+            elif method == "tools/list":
+                self._tools_list(req_id, token, host_name)
+            elif method == "tools/call":
+                self._tools_call(req_id, params, token, ip, host_name)
+            else:
+                self._rpc_error(200, -32601, f"method not found: {method}", req_id)
+
+        def _agent(self, host_name):
+            """Return AgentHost for a named host."""
+            if registry is None:
+                raise RuntimeError("agent hosts not enabled")
+            if not host_name:
+                raise RuntimeError(
+                    "no device selected: pass device_id or set a "
+                    "default device in the admin console")
+            record, agent = registry.agent_for_name(host_name)
+            if record is None:
+                raise RuntimeError(f"unknown host: {host_name}")
+            if record.get("disabled"):
+                raise RuntimeError(f"host {host_name} is disabled by owner")
+            if agent is None:
+                raise RuntimeError(f"host {host_name} is offline")
+            return agent
+
+        def _visible_tools(self, token, host_name=None):
+            raw_tools = []
+            try:
+                if host_name:
+                    raw_tools = list(self._agent(host_name).tools())
+                elif registry is not None:
+                    # No device chosen yet: advertise the desktop tools
+                    # of any online computer so agents know they exist.
+                    default = registry.default_device()
+                    candidates = []
+                    if default:
+                        try:
+                            candidates.append(self._agent(default))
+                        except Exception:
+                            pass
+                    with registry.lock:
+                        candidates += list(registry.online.values())
+                    for agent in candidates:
+                        try:
+                            raw_tools = list(agent.tools())
+                            break
+                        except Exception:
+                            continue
+            except Exception as e:
+                log(f"tools/list failed: {e}")
+                raw_tools = []
+            tools = []
+            for t in raw_tools:
+                t = json.loads(json.dumps(t))  # copy before mutating schema
+                schema = t.setdefault("inputSchema",
+                                      {"type": "object", "properties": {}})
+                schema.setdefault("properties", {})["device_id"] = DEVICE_ID_PROP
+                if t.get("name") in ("Screenshot", "Snapshot"):
+                    schema["properties"]["max_width"] = {
+                        "type": "integer", "minimum": 320, "maximum": 3840,
+                        "description": "Downscale screenshot to this width "
+                                       "(default 1600; 0 = original size)"}
+                    schema["properties"]["quality"] = {
+                        "type": "integer", "minimum": 30, "maximum": 95,
+                        "description": "JPEG quality (default 80)"}
+                tools.append(t)
+            tools = tools + LOCAL_TOOLS
+            if token.get("scope") == "readonly":
+                tools = [t for t in tools if t["name"] in READONLY_TOOLS]
+            allowed = token.get("allowed_tools")
+            if allowed is not None:
+                tools = [t for t in tools if t["name"] in allowed]
+            return tools
+
+        def _tools_list(self, req_id, token, host_name=None):
+            self._send_json(200, {"jsonrpc": "2.0", "id": req_id,
+                                  "result": {"tools": self._visible_tools(
+                                      token, host_name)}})
+
+        def _file_transfer(self, name, args, agent):
+            path = str(args.get("path", ""))
+            if not path:
+                raise RuntimeError("path is required")
+            if name == "upload_file":
+                content = str(args.get("content_base64", ""))
+                raw = base64.b64decode(content, validate=True)
+                if len(raw) > 10 * 1024 * 1024:
+                    raise RuntimeError("file too large (max 10MB)")
+                out = agent.call("file_write",
+                                 {"path": path, "content_base64": content},
+                                 timeout=120)
+                return {"content": [{"type": "text",
+                                      "text": json.dumps(out)}],
+                        "isError": False}
+            # download_file
+            out = agent.call("file_read", {"path": path}, timeout=120)
+            content = out["content_base64"]
+            size = out["size"]
+            raw = base64.b64decode(content)
+            files = Path(cfg.tokens_file).parent / "files"
+            files.mkdir(parents=True, exist_ok=True)
+            for old in files.iterdir():
+                if time.time() - old.stat().st_mtime > 3600:
+                    old.unlink(missing_ok=True)
+            fid = secrets.token_urlsafe(18)
+            fname = Path(path.replace("\\", "/")).name or "file.bin"
+            (files / f"{fid}__{fname}").write_bytes(raw)
+            base = self._public_url().rsplit("/mcp", 1)[0]
+            return {"content": [{"type": "text", "text": json.dumps({
+                "path": path, "size": size,
+                "download_url": f"{base}/files/{fid}__{fname}",
+                "note": "link expires in 1h",
+                "content_base64": content if size <= 1024 * 1024 else
+                "(omitted, >1MB; use download_url)",
+            })}], "isError": False}
+
+        def _tools_call(self, req_id, params, token, ip, host_name=None):
+            name = params.get("name", "")
+            args = dict(params.get("arguments") or {})
+            started = time.time()
+            # device resolution: token binding > explicit device_id >
+            # owner default device
+            explicit = str(args.pop("device_id", "") or "").strip() or None
+            shot_max_width = args.pop("max_width", 1600)
+            shot_quality = args.pop("quality", 80)
+            bound = token.get("host")
+            if bound and explicit and bound != explicit:
+                self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "result": {
+                    "content": [{"type": "text",
+                                 "text": "token is bound to device "
+                                         f"{bound}, cannot use {explicit}"}],
+                    "isError": True}})
+                return
+            host_name = (bound or explicit or host_name
+                         or (registry.default_device() if registry
+                             else None))
+            if registry is not None and host_name and not bound \
+                    and not explicit \
+                    and not registry.host_by_name(host_name):
+                host_name = None  # stale default pointing nowhere
+            if not host_name and registry is not None:
+                online = [h for h in registry.status_list()
+                          if h["online"] and not h.get("disabled")]
+                if len(online) == 1:
+                    host_name = online[0]["name"]
+            allowed = token.get("allowed_tools")
+            if ((token.get("scope") == "readonly"
+                    and name not in READONLY_TOOLS)
+                    or (allowed is not None and name not in allowed)):
+                audit.write({"event": "tool_denied", "ip": ip,
+                             "token": token.get("name"), "tool": name})
+                self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "result": {
+                    "content": [{"type": "text",
+                                 "text": f"tool {name} not allowed for this token"}],
+                    "isError": True}})
+                return
+            try:
+                agent = self._agent(host_name)
+                if name == "list_devices":
+                    default = (registry.default_device() if registry
+                               else "")
+                    devices = []
+                    for h in (registry.status_list() if registry else []):
+                        devices.append({
+                            "device_id": h["name"], "name": h["name"],
+                            "hostname": h["hostname"],
+                            "transport": "websocket",
+                            "online": h["online"],
+                            "disabled": h.get("disabled", False),
+                            "is_default": default == h["name"],
+                        })
+                    result = {"content": [{"type": "text", "text": json.dumps(
+                        {"default_device": default, "devices": devices},
+                        ensure_ascii=False)}], "isError": False}
+                elif name in ("upload_file", "download_file"):
+                    result = self._file_transfer(
+                        name, args, self._agent(host_name))
+                elif name == "ssh_exec":
+                    result = self._agent(host_name).call(
+                        "exec", args, timeout=330)
+                elif name == "gateway_status":
+                    pong = self._agent(host_name).call(
+                        "ping", {}, timeout=15)
+                    result = {"content": [{"type": "text",
+                                            "text": json.dumps({
+                        "gateway": "ok", "version": VERSION,
+                        "host": host_name, "transport": "websocket",
+                        "windows_mcp_reachable": True,
+                        "agent": pong,
+                    })}], "isError": False}
+                else:
+                    result = self._agent(host_name).call(
+                        "mcp_call", {"name": name, "arguments": args},
+                        timeout=300)
+            except Exception as e:
+                result = {"content": [{"type": "text",
+                                        "text": f"gateway error: {e}"}],
+                          "isError": True}
+            # Some agent UIs never render MCP image content to the user;
+            # also hand back a short-lived link the agent can paste.
+            try:
+                for part in result.get("content", []):
+                    if part.get("type") == "image" and part.get("data"):
+                        ext = "png"
+                        try:
+                            if shot_max_width:
+                                from io import BytesIO
+                                from PIL import Image
+                                img = Image.open(BytesIO(
+                                    base64.b64decode(part["data"])))
+                                if img.width > int(shot_max_width):
+                                    img = img.resize(
+                                        (int(shot_max_width),
+                                         round(img.height
+                                               * int(shot_max_width)
+                                               / img.width)))
+                                buf = BytesIO()
+                                img.convert("RGB").save(
+                                    buf, "JPEG",
+                                    quality=int(shot_quality))
+                                part["data"] = base64.b64encode(
+                                    buf.getvalue()).decode()
+                                part["mimeType"] = "image/jpeg"
+                                ext = "jpg"
+                        except Exception as e:
+                            log(f"screenshot compress failed: {e}")
+                        shots = Path(cfg.tokens_file).parent / "shots"
+                        shots.mkdir(parents=True, exist_ok=True)
+                        for old in list(shots.glob("*.png"))+list(shots.glob("*.jpg")):
+                            if time.time() - old.stat().st_mtime > 3600:
+                                old.unlink(missing_ok=True)
+                        shot_id = secrets.token_urlsafe(18)
+                        (shots / f"{shot_id}.{ext}").write_bytes(
+                            base64.b64decode(part["data"]))
+                        base = self._public_url().rsplit("/mcp", 1)[0]
+                        result["content"].append({
+                            "type": "text",
+                            "text": f"screenshot_url: {base}/shots/"
+                                    f"{shot_id}.{ext} (link expires in 1h; "
+                                    "paste it as a markdown image so the "
+                                    "user can see the screenshot)"})
+                        break
+            except Exception as e:
+                log(f"screenshot link failed: {e}")
+            audit.write({
+                "event": "tool_call", "ip": ip, "token": token.get("name"),
+                "host": host_name,
+                "tool": name, "args": summarize_args(name, args),
+                "is_error": bool(result.get("isError")),
+                "duration_ms": round((time.time() - started) * 1000),
+            })
+            self._send_json(200, {"jsonrpc": "2.0", "id": req_id,
+                                  "result": result})
+
+    return Handler
+
+
+def bootstrap(cfg):
+    """First-run initialization so the image starts with zero config:
+    create the admin password and an initial full token if missing.
+    Values come from ADMIN_PASSWORD / INITIAL_TOKEN env vars when set,
+    otherwise they are generated and printed once to the log."""
+    admin = Admin(cfg)
+    if not admin.enabled():
+        password = os.environ.get("ADMIN_PASSWORD") or secrets.token_urlsafe(12)
+        admin.set_password(password)
+        log("=" * 60)
+        log(f"admin console password: {password}")
+        log("(set ADMIN_PASSWORD to choose your own; change it in "
+            "the console after first login)")
+        log("=" * 60)
+    if not cfg.tokens():
+        token = os.environ.get("INITIAL_TOKEN") or (
+            "lgw_" + secrets.token_urlsafe(32))
+        atomic_write_json(cfg.tokens_file, [{
+            "name": "default", "scope": "full",
+            "sha256": hashlib.sha256(token.encode()).hexdigest(),
+            "token": token,
+            "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        }])
+        log("=" * 60)
+        log(f"initial MCP token (full): {token}")
+        log("=" * 60)
+
+
+def cmd_serve(args):
+    cfg = Config(args.config)
+    bootstrap(cfg)
+    audit = Audit(cfg.audit_log)
+    guard = AuthGuard(cfg)
+    registry = HostRegistry(cfg, audit)
+    handler = make_handler(cfg, audit, guard,
+                           Admin(cfg), registry)
+    server = ThreadingHTTPServer((cfg.listen_host, cfg.listen_port), handler)
+    log(f"win-agent-remote {VERSION} listening on "
+        f"{cfg.listen_host}:{cfg.listen_port}")
+    server.serve_forever()
+
+
+def cmd_token(args):
+    """Create/revoke/list bearer tokens (plaintext kept for admin copy)."""
+    path = Path(args.tokens_file)
+    records = json.loads(path.read_text()) if path.exists() else []
+    if args.action == "add":
+        if any(r["name"] == args.name for r in records):
+            sys.exit(f"token name already exists: {args.name}")
+        token = "lgw_" + secrets.token_urlsafe(32)
+        records.append({
+            "name": args.name, "scope": args.scope,
+            "sha256": hashlib.sha256(token.encode()).hexdigest(),
+            "token": token,
+            "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        })
+        path.write_text(json.dumps(records, indent=2))
+        os.chmod(path, 0o600)
+        print(token)
+    elif args.action == "revoke":
+        records = [r for r in records if r["name"] != args.name]
+        path.write_text(json.dumps(records, indent=2))
+        os.chmod(path, 0o600)
+        print(f"revoked {args.name}")
+    elif args.action == "list":
+        for r in records:
+            print(f"{r['name']}\t{r['scope']}\t{r.get('created', '')}")
+
+
+def cmd_admin_password(args):
+    """Generate (or set via stdin) the admin console password."""
+    cfg = Config(args.config)
+    admin = Admin(cfg)
+    if args.stdin:
+        password = sys.stdin.readline().strip()
+    else:
+        password = secrets.token_urlsafe(18)
+    admin.set_password(password)
+    print(password)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("serve")
+    p.add_argument("--config", default="",
+                   help="optional; zero-config defaults apply without it")
+    p.set_defaults(fn=cmd_serve)
+    p = sub.add_parser("token")
+    p.add_argument("action", choices=["add", "revoke", "list"])
+    p.add_argument("--tokens-file", required=True)
+    p.add_argument("--name", default="")
+    p.add_argument("--scope", choices=["full", "readonly"], default="full")
+    p.set_defaults(fn=cmd_token)
+    p = sub.add_parser("admin-password")
+    p.add_argument("--config", required=True)
+    p.add_argument("--stdin", action="store_true",
+                   help="read password from stdin instead of generating")
+    p.set_defaults(fn=cmd_admin_password)
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,15 @@
+services:
+  win-agent-remote:
+    image: ghcr.io/ahyi8/win-agent-remote:latest
+    container_name: win-agent-remote
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8766:8766"
+    environment:
+      # Optional: set your own admin password / initial token.
+      # Leave unset to have them generated and printed to the log once.
+      # ADMIN_PASSWORD: "change-me"
+      # INITIAL_TOKEN: "lgw_change-me"
+    volumes:
+      # Optional but recommended: persist state across restarts.
+      - ./state:/state

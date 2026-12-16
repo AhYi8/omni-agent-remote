@@ -1,0 +1,13 @@
+{
+  "admin_file": "/state/admin.json",
+  "allowed_origins": [],
+  "audit_log": "/logs/audit.log",
+  "disabled_file": "/state/DISABLED",
+  "enroll_file": "/state/enroll.json",
+  "hosts_file": "/state/hosts.json",
+  "listen_host": "127.0.0.1",
+  "listen_port": 8766,
+  "public_url": "https://mcp.example.com/mcp",
+  "settings_file": "/state/settings.json",
+  "tokens_file": "/state/tokens.json"
+}

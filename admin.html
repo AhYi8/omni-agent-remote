@@ -1,0 +1,670 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/png;base64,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">
+<title>Win Agent Remote 控制台</title>
+<style>
+:root{--bg:#0f1115;--card:#1a1e27;--card2:#222836;--text:#e8ebf2;--muted:#9aa3b5;
+--accent:#4f8cff;--green:#34c77b;--red:#f0564f;--amber:#f5a623;--border:#2c3345}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);
+font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;font-size:15px}
+header{display:flex;align-items:center;gap:14px;padding:16px 24px;border-bottom:1px solid var(--border)}
+header h1{font-size:19px;margin:0}header .sp{flex:1}
+main{max-width:1080px;margin:0 auto;padding:22px 18px 60px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:18px;margin-bottom:16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px}
+.stat .label{color:var(--muted);font-size:13px}.stat .value{font-size:24px;font-weight:650;margin-top:6px}
+.stat .sub{color:var(--muted);font-size:13px;margin-top:4px;word-break:break-all}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:7px}
+.ok{background:var(--green)}.bad{background:var(--red)}.warn{background:var(--amber)}
+button{background:var(--accent);color:#fff;border:0;border-radius:9px;padding:9px 16px;
+font-size:14px;cursor:pointer}button:hover{filter:brightness(1.12)}
+button.ghost{background:var(--card2);color:var(--text);border:1px solid var(--border)}
+button.danger{background:var(--red)}button:disabled{opacity:.5;cursor:default}
+input,select,textarea{background:var(--card2);color:var(--text);border:1px solid var(--border);
+border-radius:9px;padding:9px 12px;font-size:14px;width:100%}
+textarea{font-family:ui-monospace,Consolas,monospace;min-height:74px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.row>*{flex:0 0 auto}
+.row .grow{flex:1 1 200px}
+table{width:100%;border-collapse:collapse;font-size:13.5px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border);vertical-align:top}
+th{color:var(--muted);font-weight:600}td{word-break:break-word}
+#auditList table{table-layout:auto}
+#auditList td:nth-child(1),#auditList td:nth-child(2),#auditList td:nth-child(3){white-space:nowrap}
+#auditList td:nth-child(4){word-break:break-all}
+.badge{padding:2px 9px;border-radius:99px;font-size:12px;background:var(--card2);border:1px solid var(--border)}
+.badge.full{color:#ffb59d}.badge.readonly{color:#9fd8ff}
+.tabs{display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap}
+.tabs button{background:transparent;color:var(--muted);border:1px solid var(--border)}
+.tabs button.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+pre{background:#0b0d11;border:1px solid var(--border);border-radius:10px;padding:13px;
+overflow:auto;font-size:13px;white-space:pre-wrap;word-break:break-all;max-height:420px}
+img.shot{max-width:100%;border-radius:10px;border:1px solid var(--border)}
+#login{max-width:380px;margin:12vh auto}
+.muted{color:var(--muted)}.hidden{display:none}
+.switch{position:relative;width:52px;height:28px;flex:0 0 auto}
+.switch input{opacity:0;width:100%;height:100%;position:absolute;margin:0;cursor:pointer;z-index:2}
+.switch .track{position:absolute;inset:0;background:var(--card2);border:1px solid var(--border);border-radius:99px}
+.switch .thumb{position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:var(--muted);transition:.2s}
+.switch input:checked~.track{background:var(--green)}
+.switch input:checked~.thumb{left:26px;background:#fff}
+.toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:var(--card2);
+border:1px solid var(--border);padding:11px 20px;border-radius:11px;opacity:0;transition:.25s;pointer-events:none;z-index:9}
+.toast.show{opacity:1}
+h2{font-size:16px;margin:0 0 14px}
+</style>
+</head>
+<body>
+<div id="login" class="card hidden">
+  <h2>Win Agent Remote 控制台</h2>
+  <p class="muted">输入管理员密码登录。登录后可管理 token、查看审计、测试工具、启停网关。</p>
+  <input id="pw" type="password" placeholder="管理员密码" autocomplete="current-password">
+  <div style="height:12px"></div>
+  <button id="loginBtn" style="width:100%">登录</button>
+  <p id="loginErr" style="color:var(--red)"></p>
+</div>
+
+<div id="app" class="hidden">
+<header>
+  <h1>Win Agent Remote 控制台</h1><span class="badge" id="ver"></span><div class="sp"></div>
+  <button class="ghost" id="refreshBtn">刷新</button>
+  <button class="ghost" id="logoutBtn">退出</button>
+</header>
+<main>
+  <div class="tabs">
+    <button data-tab="dash" class="on">概览</button>
+    <button data-tab="hosts">电脑管理</button>
+    <button data-tab="tokens">Token 管理</button>
+    <button data-tab="audit">审计日志</button>
+    <button data-tab="tools">工具测试</button>
+    <button data-tab="access">接入说明</button>
+    <button data-tab="settings">设置</button>
+  </div>
+
+  <section id="tab-dash">
+    <div class="grid" id="stats"></div>
+    <div style="height:14px"></div>
+    <div class="card"><div class="row">
+      <div class="grow"><b>网关开关</b><div class="muted">关闭后所有 Agent 立即无法控制电脑（管理后台不受影响）</div></div>
+      <label class="switch"><input type="checkbox" id="gwSwitch"><span class="track"></span><span class="thumb"></span></label>
+      <span id="gwState"></span>
+    </div></div>
+    <div class="card"><h2>设备状态</h2><div id="deviceCards"></div></div>
+    <div class="card"><h2>当前桌面</h2>
+      <div class="row">
+        <select id="shotHost" style="width:230px"></select>
+        <button id="shotBtn">截取屏幕</button><span class="muted" id="shotInfo"></span>
+      </div>
+      <div style="height:12px"></div><div id="shotBox"><span class="muted">选择电脑后点上方按钮查看当前屏幕</span></div>
+    </div>
+  </section>
+
+  <section id="tab-hosts" class="hidden">
+    <div class="card"><h2>添加电脑</h2>
+      <div class="row">
+        <div class="grow"><input id="hostName" placeholder="电脑名字，如 office-pc（可留空用主机名）"></div>
+        <button id="hostAdd">生成安装命令</button>
+      </div>
+      <div id="hostNew" style="margin-top:14px"></div>
+      <p class="muted">在新电脑上以管理员身份运行生成的命令即可：客户端单文件、后台隐藏运行、登录自启，只需能出站访问本站 443，不用开端口、不用装 sshd。安装命令 10 分钟内有效、只能用一次。Windows-MCP 会一并自动安装（无需预装 Python/Node），装好即可用桌面工具。</p>
+    </div>
+    <div class="card"><h2>默认设备</h2>
+      <div class="row">
+        <select id="defaultDevice" style="width:260px"></select>
+        <button id="defaultDeviceSave">保存</button>
+        <span class="muted">Agent 调用工具不带 device_id 时控制这台电脑</span>
+      </div>
+    </div>
+    <div class="card"><h2>已注册电脑</h2><div id="hostList"></div>
+      <p class="muted">Agent 用统一接入地址，调用工具时传 device_id=电脑名指定设备，不传走默认设备。吊销只在服务端删除该电脑的注册凭证并断开连接，不会动本地电脑上的客户端和 Windows-MCP；要彻底清除本地部署，用下面的卸载命令。</p>
+      <p class="muted">在某台电脑上卸载客户端（注销主机、删计划任务和文件）：以管理员运行
+      <code id="uninstallCmd"></code>
+      <button class="ghost" id="copyUninstall">复制卸载命令</button></p>
+      <p class="muted">客户端与 Windows-MCP 会在每次连入时自动检查更新；也可以点每行的「更新」立即下发，或在电脑上以管理员运行一键更新：
+      <code id="updateCmd"></code>
+      <button class="ghost" id="copyUpdate">复制更新命令</button></p>
+    </div>
+  </section>
+
+  <section id="tab-tokens" class="hidden">
+    <div class="card"><h2>新建 Token</h2>
+      <div class="row">
+        <div class="grow"><input id="tokName" placeholder="名字，如 sandbox-agent / my-claude"></div>
+        <select id="tokScope" style="width:170px">
+          <option value="full">full 完全控制</option>
+          <option value="readonly">readonly 只读</option>
+        </select>
+        <select id="tokHost" style="width:200px" title="绑定设备后该 token 只能控制这台电脑"></select>
+        <select id="tokExpiry" style="width:140px" title="过期后自动失效">
+          <option value="0">永不过期</option>
+          <option value="1">1 天过期</option>
+          <option value="7">7 天过期</option>
+          <option value="30">30 天过期</option>
+        </select>
+        <button id="tokAdd">生成</button>
+      </div>
+      <div id="tokNew" style="margin-top:14px"></div>
+      <p class="muted">token 明文保存在服务器上（仅登录后台可见），方便随时复制接入配置。full 等于电脑遥控器，只给可信的 Agent；readonly 只能看屏幕和状态。绑定设备后该 token 只能控制那台电脑，传别的 device_id 会被拒。</p>
+    </div>
+    <div class="card"><h2>现有 Token</h2><div id="tokList"></div></div>
+  </section>
+
+  <section id="tab-audit" class="hidden">
+    <div class="card"><h2>最近审计记录</h2>
+      <div class="row"><div class="grow"><input id="auditFilter" placeholder="过滤：工具名 / token 名 / IP / 事件"></div>
+      <button class="ghost" id="auditRefresh">刷新</button>
+      <button class="ghost" id="auditExport">导出 CSV</button></div>
+      <div style="height:12px"></div><div id="auditList"></div>
+    </div>
+  </section>
+
+  <section id="tab-tools" class="hidden">
+    <div class="card"><div class="row">
+      <b>目标电脑</b>
+      <select id="toolHost" style="width:230px"></select>
+      <span class="muted">命令与桌面工具都作用于所选电脑</span>
+    </div></div>
+    <div class="card"><h2>ssh_exec 命令测试</h2>
+      <textarea id="cmd" placeholder="whoami; hostname">whoami; hostname</textarea>
+      <div style="height:10px"></div>
+      <div class="row"><button id="cmdRun">执行</button><span class="muted">PowerShell，超时 60 秒</span></div>
+      <pre id="cmdOut" class="hidden"></pre>
+    </div>
+    <div class="card"><h2>桌面工具测试</h2>
+      <div class="row">
+        <select id="toolSel" style="width:230px">
+          <option>gateway_status</option><option>Snapshot</option>
+          <option>DisplayInventory</option><option>ControlStatus</option>
+          <option>Screenshot</option>
+        </select>
+        <button id="toolRun">调用</button>
+      </div>
+      <div style="height:12px"></div><div id="toolOut"><span class="muted">结果显示在这里</span></div>
+    </div>
+  </section>
+
+  <section id="tab-access" class="hidden">
+    <div class="card"><h2>给 Agent 的接入说明</h2>
+      <p class="muted">把下面这段发给任意在线 Agent（沙盒无持久化也可以），把 &lt;TOKEN&gt; 换成你在 Token 页生成的 token。</p>
+      <pre id="accessText"></pre>
+      <button id="copyAccess">复制</button>
+    </div>
+  </section>
+
+  <section id="tab-settings" class="hidden">
+    <div class="card"><h2>修改管理员密码</h2>
+      <div class="row">
+        <div class="grow"><input id="pwCur" type="password" placeholder="当前密码"></div>
+        <div class="grow"><input id="pwNew" type="password" placeholder="新密码（至少 8 位）"></div>
+        <button id="pwChange">修改</button>
+      </div>
+    </div>
+    <div class="card"><h2>Webhook 通知</h2>
+      <div class="row">
+        <div class="grow"><input id="webhookUrl" placeholder="https://… 电脑上下线时 POST JSON 到这里，留空关闭"></div>
+        <button id="webhookSave">保存</button>
+        <button class="ghost" id="webhookTest">保存并测试</button>
+      </div>
+      <p class="muted">事件：host_connected / host_disconnected，JSON 含 event、host、ip、ts。</p>
+    </div>
+    <div class="card"><h2>关于</h2><div id="about" class="muted"></div></div>
+  </section>
+</main>
+</div>
+<div class="toast" id="toast"></div>
+<div id="tokModal" class="hidden" style="position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:50;align-items:center;justify-content:center">
+  <div class="card" style="width:min(640px,92vw);max-height:90vh;overflow:auto">
+    <h2 id="tokModalTitle">Token 配置</h2>
+    <div class="row">
+      <select id="cfgScope" style="width:170px">
+        <option value="full">full 完全控制</option>
+        <option value="readonly">readonly 只读</option>
+      </select>
+      <select id="cfgHost" style="width:200px"></select>
+      <select id="cfgExpiry" style="width:160px">
+        <option value="-1">过期：不改</option>
+        <option value="0">永不过期</option>
+        <option value="1">1 天后过期</option>
+        <option value="7">7 天后过期</option>
+        <option value="30">30 天后过期</option>
+      </select>
+    </div>
+    <div style="height:10px"></div>
+    <input id="cfgIps" placeholder="IP 白名单：如 1.2.3.4, 10.0.0.0/8；留空 = 任何 IP 都行">
+    <div style="height:14px"></div>
+    <div class="row"><b>工具权限</b>
+      <button class="ghost" onclick="cfgToolsPreset('all')">全部</button>
+      <button class="ghost" onclick="cfgToolsPreset('readonly')">只读集</button>
+      <button class="ghost" onclick="cfgToolsPreset('none')">全不选</button>
+      <span class="muted">全选 = 不限制</span>
+    </div>
+    <div id="cfgTools" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:6px;margin-top:10px"></div>
+    <div style="height:16px"></div>
+    <div class="row">
+      <button id="cfgSave">保存配置</button>
+      <button class="ghost" onclick="closeTokConfig()">取消</button>
+    </div>
+  </div>
+</div>
+
+<script>
+let csrf = sessionStorage.getItem('lgw_csrf') || '';
+let status = null;
+const $ = id => document.getElementById(id);
+function toast(msg){ const t=$('toast'); t.textContent=msg; t.classList.add('show');
+  setTimeout(()=>t.classList.remove('show'),2600); }
+async function api(path, body){
+  const opt = {method: body===undefined?'GET':'POST',
+    headers:{'Content-Type':'application/json','X-Admin-CSRF':csrf}};
+  if(body!==undefined) opt.body = JSON.stringify(body);
+  const r = await fetch(path, opt);
+  const data = await r.json().catch(()=>({}));
+  if(r.status===401 && path!=='/admin/api/login'){ showLogin(); }
+  if(!r.ok) throw new Error(data.error || ('HTTP '+r.status));
+  return data;
+}
+function showLogin(){ $('app').classList.add('hidden'); $('login').classList.remove('hidden'); }
+function showApp(){ $('login').classList.add('hidden'); $('app').classList.remove('hidden'); }
+function esc(s){ return String(s??'').replace(/[&<>"']/g,
+  c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function fmtUptime(s){ if(s<3600) return Math.floor(s/60)+' 分钟';
+  if(s<86400) return (s/3600).toFixed(1)+' 小时'; return (s/86400).toFixed(1)+' 天'; }
+
+async function loadStatus(){
+  status = await api('/admin/api/status');
+  $('ver').textContent = 'v'+status.version;
+  const online = (status.hosts||[]).filter(h=>h.online && !h.disabled).length;
+  $('stats').innerHTML = [
+    ['电脑链路', online?'<span class="dot ok"></span>'+online+' 台在线':'<span class="dot bad"></span>无在线电脑',
+      '共注册 '+(status.hosts||[]).length+' 台 · 默认设备 '+(status.default_device||'未设置')],
+    ['MCP 工具', status.tools_count ?? '—', '桌面工具 + ssh_exec + gateway_status + list_devices + 文件传输'],
+    ['今日调用', status.stats.today_calls,
+      '错误 '+status.stats.today_errors+' · 鉴权失败 '+status.stats.today_auth_fails],
+    ['网关运行', fmtUptime(status.uptime_sec),
+      '入口 '+(status.public_url||'—')+(status.cert?' · 证书到期 '+status.cert.enddate:'')],
+  ].map(([l,v,s])=>`<div class="card stat"><div class="label">${l}</div>
+    <div class="value">${v}</div><div class="sub">${esc(s)}</div></div>`).join('');
+  $('gwSwitch').checked = !status.disabled;
+  $('gwState').textContent = status.disabled ? '已停用' : '运行中';
+  $('gwState').style.color = status.disabled ? 'var(--red)' : 'var(--green)';
+  renderTokens(); renderHosts(); renderAccess(); renderHostSelects(); renderDevices();
+  const ucmd = "powershell -ExecutionPolicy Bypass -Command \"irm '"+
+    location.origin+"/uninstall.ps1' | iex\"";
+  $('uninstallCmd').textContent = ucmd;
+  $('copyUninstall').onclick = ()=>
+    navigator.clipboard.writeText(ucmd).then(()=>toast('已复制'));
+  const upcmd = "powershell -ExecutionPolicy Bypass -Command \"irm '"+
+    location.origin+"/update.ps1' | iex\"";
+  $('updateCmd').textContent = upcmd;
+  $('copyUpdate').onclick = ()=>
+    navigator.clipboard.writeText(upcmd).then(()=>toast('已复制'));
+  if(document.activeElement !== $('webhookUrl'))
+    $('webhookUrl').value = status.webhook_url||'';
+  $('about').innerHTML = '网关版本 v'+esc(status.version)+' · 入口 '+esc(status.public_url||'')+
+    '<br>电脑凭证只保存在网关服务器上，Agent 只能拿到 URL + token。';
+}
+function renderDevices(){
+  const def = status.default_device||'';
+  const rows = (status.hosts||[]).map(h=>({
+      name:h.name,
+      state: h.disabled?'已停用':(h.online?'在线':'离线'),
+      ok: h.online && !h.disabled,
+      sub:(h.hostname||'')+(h.connected_sec!=null?' · 已连接 '+Math.floor(h.connected_sec/60)+' 分钟':'')}));
+  $('deviceCards').innerHTML = '<table><tr><th>设备</th><th>状态</th><th>说明</th><th></th></tr>'+
+    rows.map(r=>`<tr><td>${esc(r.name)}</td>
+      <td><span class="dot ${r.ok?'ok':'bad'}"></span>${esc(r.state)}</td>
+      <td class="muted">${esc(r.sub)}</td>
+      <td>${r.name===def?'<span class="badge">默认设备</span>':''}</td></tr>`).join('')+'</table>';
+}
+function renderTokens(){
+  if(!status.tokens.length){ $('tokList').innerHTML='<span class="muted">暂无 token</span>'; return; }
+  $('tokList').innerHTML = '<table><tr><th>名字</th><th>权限</th><th>绑定设备</th><th>最近使用</th><th>过期</th><th></th></tr>'+
+    status.tokens.map(t=>`<tr><td>${esc(t.name)}</td>
+      <td><span class="badge ${esc(t.scope)}">${esc(t.scope)}</span></td>
+      <td>${esc(t.host||'全部')}</td>
+      <td>${t.last_used?esc(fmtTime(t.last_used)):'从未'}</td>
+      <td>${t.expires_at?esc(fmtTime(new Date(t.expires_at*1000).toISOString())):'永久'}${(t.ip_allowlist&&t.ip_allowlist.length)?'<br><span class="muted">IP: '+esc(t.ip_allowlist.join(', '))+'</span>':''}</td>
+      <td>${t.token?`<button class="ghost" onclick="navigator.clipboard.writeText('${esc(t.token)}').then(()=>toast('已复制 token'))">复制 token</button>`:''}
+      <button class="ghost" onclick="copyTokConfig('${esc(t.name)}')">复制接入配置</button>
+      <button class="ghost" onclick="openTokConfig('${esc(t.name)}')">配置</button>
+      <button class="danger" onclick="revokeTok('${esc(t.name)}')">撤销</button></td></tr>`).join('')+'</table>';
+}
+const ALL_TOOLS = ['Snapshot','Screenshot','Click','Type','Scroll','Move',
+  'Shortcut','Wait','WaitFor','Scrape','MultiSelect','MultiEdit','Clipboard',
+  'App','Process','Notification','ControlStatus','DisplayInventory',
+  'ssh_exec','gateway_status','upload_file','download_file','list_devices'];
+const READONLY_SET = ['ControlStatus','DisplayInventory','Snapshot',
+  'Screenshot','Scrape','Wait','WaitFor','gateway_status','list_devices'];
+const TOOL_LABELS = {
+  Snapshot:'看屏幕（界面元素）', Screenshot:'截屏', Click:'点击鼠标',
+  Type:'输入文字', Scroll:'滚动页面', Move:'移动鼠标',
+  Shortcut:'按快捷键', Wait:'等待几秒', WaitFor:'等元素出现',
+  Scrape:'抓取网页内容', MultiSelect:'批量选择', MultiEdit:'批量编辑',
+  Clipboard:'读写剪贴板', App:'打开/关闭应用', Process:'查看/结束进程',
+  Notification:'发系统通知', ControlStatus:'查看控制状态',
+  DisplayInventory:'查看显示器信息', ssh_exec:'执行命令（最高权限）',
+  gateway_status:'查看网关状态', upload_file:'上传文件到电脑',
+  download_file:'从电脑下载文件', list_devices:'列出设备',
+};
+let cfgTokenName = '';
+function cfgToolsPreset(kind){
+  document.querySelectorAll('#cfgTools input[type=checkbox]').forEach(cb=>{
+    cb.checked = kind==='all' || (kind==='readonly' && READONLY_SET.includes(cb.value));
+  });
+}
+function openTokConfig(name){
+  const t = (status.tokens||[]).find(x=>x.name===name) || {};
+  cfgTokenName = name;
+  $('tokModalTitle').textContent = 'Token 配置：'+name;
+  $('cfgScope').value = t.scope||'full';
+  $('cfgHost').innerHTML = ['<option value="">不绑定（全部设备）</option>']
+    .concat((status.hosts||[]).map(h=>
+      `<option value="${esc(h.name)}">只绑 ${esc(h.name)}</option>`)).join('');
+  $('cfgHost').value = t.host||'';
+  $('cfgExpiry').value = '-1';
+  $('cfgIps').value = (t.ip_allowlist||[]).join(', ');
+  const allowed = t.allowed_tools ||
+    (t.scope==='readonly' ? READONLY_SET : null);
+  $('cfgTools').innerHTML = ALL_TOOLS.map(tool=>
+    `<label style="display:flex;gap:6px;align-items:flex-start" title="${tool}">
+       <input type="checkbox" value="${tool}" style="width:auto;margin-top:3px"
+         ${(!allowed || allowed.includes(tool))?'checked':''}>
+       <span>${TOOL_LABELS[tool]||tool}<br>
+       <span class="muted" style="font-size:11px">${tool}</span></span></label>`).join('');
+  const m = $('tokModal');
+  m.classList.remove('hidden'); m.style.display = 'flex';
+}
+$('cfgScope').onchange = ()=>{
+  cfgToolsPreset($('cfgScope').value==='readonly' ? 'readonly' : 'all');
+};
+function closeTokConfig(){
+  const m = $('tokModal');
+  m.classList.add('hidden'); m.style.display = 'none';
+}
+$('cfgSave').onclick = async ()=>{
+  const checked = [...document.querySelectorAll('#cfgTools input:checked')]
+    .map(cb=>cb.value);
+  const body = {
+    name: cfgTokenName, scope: $('cfgScope').value,
+    host: $('cfgHost').value, ip_allowlist: $('cfgIps').value.trim(),
+    allowed_tools: checked.length===ALL_TOOLS.length ? null : checked,
+  };
+  const days = Number($('cfgExpiry').value);
+  if(days >= 0) body.expires_days = days;
+  try{
+    await api('/admin/api/tokens/config', body);
+    toast('配置已保存'); closeTokConfig(); loadStatus();
+  }catch(e){ toast(e.message); }
+};
+function copyTokConfig(name){
+  const t = (status.tokens||[]).find(x=>x.name===name) || {};
+  const cfg = {
+    mcpServers: {
+      'windows-pc': {
+        type: 'streamable-http',
+        url: status.public_url || '',
+        headers: {Authorization: 'Bearer '+(t.token||'<旧 token 无明文，请重新生成>')}
+      }
+    }
+  };
+  navigator.clipboard.writeText(JSON.stringify(cfg, null, 2))
+    .then(()=>toast(t.token?'已复制接入配置（含 token）':'已复制，但该旧 token 无明文'));
+}
+function renderHostSelects(){
+  const opts = (status.hosts||[]).map(h=>
+      `<option value="${esc(h.name)}">${esc(h.name)}${h.disabled?'（已停用）':(h.online?'':'（离线）')}</option>`)
+    .join('');
+  for(const id of ['shotHost','toolHost']){
+    const sel = $(id), cur = sel.value;
+    sel.innerHTML = opts;
+    if([...sel.options].some(o=>o.value===cur)) sel.value = cur;
+  }
+  const th = $('tokHost'), thCur = th.value;
+  th.innerHTML = ['<option value="">不绑定（全部设备）</option>']
+    .concat((status.hosts||[]).map(h=>
+      `<option value="${esc(h.name)}">只绑 ${esc(h.name)}</option>`)).join('');
+  if([...th.options].some(o=>o.value===thCur)) th.value = thCur;
+  const dd = $('defaultDevice');
+  dd.innerHTML = ['<option value="">（未设置）</option>']
+    .concat((status.hosts||[]).map(h=>
+      `<option value="${esc(h.name)}">${esc(h.name)}${h.disabled?'（已停用）':(h.online?'':'（离线）')}</option>`))
+    .join('');
+  dd.value = status.default_device || '';
+}
+function renderHosts(){
+  const hosts = status.hosts||[];
+  if(!hosts.length){ $('hostList').innerHTML='<span class="muted">暂无注册电脑</span>'; return; }
+  $('hostList').innerHTML = '<table><tr><th>名字</th><th>状态</th><th>主机 / 用户</th><th>注册时间</th><th></th></tr>'+
+    hosts.map(h=>`<tr><td>${esc(h.name)}</td>
+      <td>${h.disabled?'<span class="dot bad"></span>已停用':(h.online?'<span class="dot ok"></span>在线':'<span class="dot bad"></span>离线')}</td>
+      <td>${esc(h.hostname)}<br><span class="muted">${esc(h.username)}</span></td>
+      <td>${esc(fmtTime(h.created))}</td>
+      <td><button class="ghost" onclick="updateHost('${esc(h.name)}')">更新</button>
+      <button class="ghost" onclick="toggleHost('${esc(h.name)}',${h.disabled?'false':'true'})">${h.disabled?'启用':'停用'}</button>
+      <button class="danger" onclick="revokeHost('${esc(h.name)}')">吊销</button></td></tr>`).join('')+'</table>';
+}
+async function updateHost(name){
+  toast('正在给 '+name+' 下发更新…');
+  try{
+    const r = await api('/admin/api/hosts/update',{name});
+    toast('更新结果：'+JSON.stringify(r.result||{}));
+    setTimeout(loadStatus, 3000);
+  }catch(e){ toast(e.message); }
+}
+async function toggleHost(name, disabled){
+  await api('/admin/api/hosts/toggle',{name, disabled});
+  toast((disabled?'已停用 ':'已启用 ')+name); loadStatus();
+}
+async function revokeHost(name){
+  if(!confirm('吊销电脑「'+name+'」？它的客户端会立即断开且无法再连入。')) return;
+  await api('/admin/api/hosts/revoke',{name}); toast('已吊销 '+name); loadStatus();
+}
+async function revokeTok(name){
+  if(!confirm('撤销 token「'+name+'」？使用它的 Agent 会立即失去控制权。')) return;
+  await api('/admin/api/tokens/revoke',{name}); toast('已撤销 '+name); loadStatus();
+}
+function renderAccess(){
+  $('accessText').textContent =
+`你可以通过远程 MCP 网关控制我的 Windows 电脑（可能有多台）：
+- MCP 端点（Streamable HTTP）：${status.public_url||'<网关地址>/mcp'}
+- 鉴权：Authorization: Bearer <TOKEN>
+- 如果你的平台支持添加远程 MCP 服务器，直接添加上面地址并填 Bearer token；
+  如果不支持，用 shell 里 curl 发 JSON-RPC 也行。
+- 工具：Windows-MCP 桌面工具（Screenshot、Snapshot、Click、Type、
+  Clipboard、App、Process 等）+ ssh_exec（跑 PowerShell/cmd 命令）
+  + gateway_status + list_devices
+  + upload_file / download_file（base64 传文件，单文件上限 10MB，
+  download_file 返回 1 小时有效的直链）。
+- 只有一个 MCP 端点，不要在地址后面加电脑名。先调 list_devices
+  看有哪些设备；每个工具都可传 device_id 指定控制哪台，
+  不传则控制默认设备。
+- 先调 gateway_status 确认链路，再用 Snapshot/Screenshot 看屏幕。
+  Screenshot 默认压缩（max_width 1600、quality 80），要原图传
+  max_width: 0；结果里带 screenshot_url 时，把它贴成 markdown
+  图片展示给我，不要自己转存文件。
+- 这是我的真实电脑：删除文件、关机、改系统设置等破坏性操作先问我。`;
+}
+const EVENT_LABELS = {
+  tool_call:'工具调用', admin_tool:'后台测试', auth_fail:'鉴权失败',
+  admin_login:'后台登录', admin_login_fail:'后台登录失败',
+  admin_logout:'后台退出', admin_token_add:'新建 Token',
+  admin_token_revoke:'撤销 Token', admin_host_revoke:'吊销电脑',
+  admin_host_toggle:'停用/启用电脑', admin_default_device:'设置默认设备',
+  admin_password:'修改密码', admin_toggle:'网关开关',
+  host_connected:'电脑连入', host_enrolled:'电脑注册',
+  host_unregistered:'电脑注销', enroll_created:'生成安装命令',
+};
+function fmtTime(ts){
+  const d = new Date(ts);
+  if(isNaN(d)) return ts||'';
+  const p = n=>String(n).padStart(2,'0');
+  return `${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+function auditDetail(e){
+  const parts = [];
+  if(e.tool) parts.push('工具 '+esc(e.tool));
+  if(e.host) parts.push('设备 '+esc(e.host));
+  if(e.name) parts.push('名称 '+esc(e.name));
+  if(e.disabled!=null) parts.push(e.disabled?'停用':'启用');
+  if(e.duration_ms!=null) parts.push('耗时 '+(e.duration_ms>=1000?(e.duration_ms/1000).toFixed(1)+'s':e.duration_ms+'ms'));
+  if(e.is_error) parts.push('<span style="color:var(--red)">出错</span>');
+  let s = parts.join(' · ');
+  const args = e.args||{};
+  const argText = Object.entries(args)
+    .map(([k,v])=>k+'='+(typeof v==='string'?v:JSON.stringify(v))).join('，');
+  if(argText) s += (s?'<br>':'')+'<span class="muted">'+esc(argText)+'</span>';
+  return s || '<span class="muted">—</span>';
+}
+let auditEntries = [];
+async function loadAudit(){
+  const {entries} = await api('/admin/api/audit');
+  auditEntries = entries;
+  const f = $('auditFilter').value.trim().toLowerCase();
+  const rows = entries.filter(e=>!f || JSON.stringify(e).toLowerCase().includes(f)
+    || (EVENT_LABELS[e.event]||'').includes(f));
+  $('auditList').innerHTML = rows.length ?
+    '<table><tr><th>时间</th><th>事件</th><th>来源</th><th>详情</th></tr>'+
+    rows.map(e=>`<tr><td>${esc(fmtTime(e.ts))}</td>
+      <td>${esc(EVENT_LABELS[e.event]||e.event)}</td>
+      <td>${esc(e.token||'')}${e.token&&e.ip?'<br>':''}<span class="muted">${esc(e.ip||'')}</span></td>
+      <td>${auditDetail(e)}</td></tr>`).join('')+'</table>'
+    : '<span class="muted">暂无记录</span>';
+}
+function renderToolResult(box, result){
+  const parts = (result.content||[]).map(c=>{
+    if(c.type==='image' && c.data)
+      return `<img class="shot" src="data:${esc(c.mimeType||'image/png')};base64,${c.data}">`;
+    return `<pre>${esc(c.text ?? JSON.stringify(c))}</pre>`;
+  });
+  box.innerHTML = parts.join('') || '<span class="muted">无内容</span>';
+}
+
+$('loginBtn').onclick = async ()=>{
+  try{
+    const r = await fetch('/admin/api/login',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({password:$('pw').value})});
+    const data = await r.json();
+    if(!r.ok) throw new Error(data.error||'登录失败');
+    csrf = data.csrf; sessionStorage.setItem('lgw_csrf', csrf);
+    showApp(); loadStatus(); loadAudit();
+  }catch(e){ $('loginErr').textContent = e.message; }
+};
+$('pw').addEventListener('keydown', e=>{ if(e.key==='Enter') $('loginBtn').click(); });
+$('logoutBtn').onclick = async ()=>{ await api('/admin/api/logout',{}).catch(()=>{});
+  sessionStorage.removeItem('lgw_csrf'); csrf=''; showLogin(); };
+$('refreshBtn').onclick = ()=>{ loadStatus(); loadAudit(); toast('已刷新'); };
+document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));
+  b.classList.add('on');
+  ['dash','hosts','tokens','audit','tools','access','settings'].forEach(t=>
+    $('tab-'+t).classList.toggle('hidden', t!==b.dataset.tab));
+  if(b.dataset.tab==='audit') loadAudit();
+});
+$('gwSwitch').onchange = async e=>{
+  const disabled = !e.target.checked;
+  if(disabled && !confirm('停用网关？所有 Agent 会立即无法控制电脑。')){ e.target.checked=true; return; }
+  await api('/admin/api/toggle',{disabled}); toast(disabled?'网关已停用':'网关已启用'); loadStatus();
+};
+$('shotBtn').onclick = async ()=>{
+  $('shotBtn').disabled = true; $('shotInfo').textContent = '截取中…';
+  try{
+    const {result} = await api('/admin/api/tool',
+      {name:'Screenshot', arguments:{}, host:$('shotHost').value});
+    renderToolResult($('shotBox'), result);
+    $('shotInfo').textContent = '截取于 '+new Date().toLocaleTimeString();
+  }catch(e){ $('shotInfo').textContent = e.message; }
+  $('shotBtn').disabled = false;
+};
+$('tokAdd').onclick = async ()=>{
+  try{
+    const {token} = await api('/admin/api/tokens',
+      {name:$('tokName').value.trim(), scope:$('tokScope').value,
+       host:$('tokHost').value, expires_days:Number($('tokExpiry').value)});
+    $('tokNew').innerHTML = `<div class="card" style="background:var(--card2)">
+      <b>新 token</b><pre>${esc(token)}</pre>
+      <button onclick="navigator.clipboard.writeText('${token}').then(()=>toast('已复制'))">复制 token</button></div>`;
+    $('tokName').value=''; loadStatus();
+  }catch(e){ toast(e.message); }
+};
+$('hostAdd').onclick = async ()=>{
+  try{
+    const r = await api('/admin/api/hosts/enroll',
+      {name:$('hostName').value.trim()});
+    $('hostNew').innerHTML = `<div class="card" style="background:var(--card2)">
+      <b>在新电脑上以管理员运行（10 分钟内有效）：</b><pre>${esc(r.install_command)}</pre>
+      <button id="copyInstall">复制安装命令</button></div>`;
+    $('copyInstall').onclick = ()=>
+      navigator.clipboard.writeText(r.install_command).then(()=>toast('已复制'));
+  }catch(e){ toast(e.message); }
+};
+$('defaultDeviceSave').onclick = async ()=>{
+  try{
+    await api('/admin/api/default-device', {name:$('defaultDevice').value});
+    toast('默认设备已设为 '+$('defaultDevice').value); loadStatus();
+  }catch(e){ toast(e.message); }
+};
+$('auditRefresh').onclick = loadAudit;
+$('auditExport').onclick = ()=>{
+  const q = v=>{let t=String(v??''); if(/^[=+\-@\t\r]/.test(t)) t="'"+t;
+    return '"'+t.replaceAll('"','""')+'"';};
+  const lines = ['时间,事件,来源IP,Token,设备,工具,耗时ms,出错,参数'];
+  for(const e of auditEntries)
+    lines.push([e.ts, EVENT_LABELS[e.event]||e.event, e.ip||'', e.token||'',
+      e.host||'', e.tool||'', e.duration_ms??'', e.is_error?'是':'',
+      JSON.stringify(e.args||{})].map(q).join(','));
+  const blob = new Blob(['\ufeff'+lines.join('\n')], {type:'text/csv'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'win-agent-remote-audit.csv';
+  a.click();
+  URL.revokeObjectURL(a.href);
+};
+$('auditFilter').addEventListener('input', loadAudit);
+$('cmdRun').onclick = async ()=>{
+  $('cmdRun').disabled = true;
+  try{
+    const {result} = await api('/admin/api/tool',
+      {name:'ssh_exec', host:$('toolHost').value,
+       arguments:{command:$('cmd').value, timeout_sec:60}});
+    $('cmdOut').classList.remove('hidden');
+    $('cmdOut').textContent = (result.content||[]).map(c=>c.text||'').join('\n');
+  }catch(e){ toast(e.message); }
+  $('cmdRun').disabled = false;
+};
+$('toolRun').onclick = async ()=>{
+  $('toolRun').disabled = true;
+  try{
+    const {result} = await api('/admin/api/tool',
+      {name:$('toolSel').value, arguments:{}, host:$('toolHost').value});
+    renderToolResult($('toolOut'), result);
+  }catch(e){ toast(e.message); }
+  $('toolRun').disabled = false;
+};
+$('copyAccess').onclick = ()=>
+  navigator.clipboard.writeText($('accessText').textContent).then(()=>toast('已复制'));
+async function saveWebhook(test){
+  try{
+    await api('/admin/api/webhook', {url:$('webhookUrl').value.trim(), test:!!test});
+    toast(test?'已保存并发送测试':'Webhook 已保存');
+  }catch(e){ toast(e.message); }
+}
+$('webhookSave').onclick = ()=>saveWebhook(false);
+$('webhookTest').onclick = ()=>saveWebhook(true);
+$('pwChange').onclick = async ()=>{
+  try{
+    await api('/admin/api/password',{current:$('pwCur').value, new:$('pwNew').value});
+    toast('密码已修改'); $('pwCur').value=''; $('pwNew').value='';
+  }catch(e){ toast(e.message); }
+};
+
+// 已有会话则直接进
+(async ()=>{
+  try{ await loadStatus(); showApp(); loadAudit(); }
+  catch(e){ showLogin(); }
+})();
+</script>
+</body>
+</html>
