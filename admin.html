@@ -293,6 +293,7 @@ function fmtUptime(s){ if(s<3600) return Math.floor(s/60)+' 分钟';
 
 async function loadStatus(){
   status = await api('/admin/api/status');
+  if(status.csrf) csrf = status.csrf;
   $('ver').textContent = 'v'+status.version;
   const online = (status.hosts||[]).filter(h=>h.online && !h.disabled).length;
   $('stats').innerHTML = [

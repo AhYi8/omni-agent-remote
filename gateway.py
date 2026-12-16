@@ -1188,7 +1188,7 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                 return
             body = self._read_json_body() if method == "POST" else {}
             try:
-                self._admin_dispatch(method, path, body, ip, sid)
+                self._admin_dispatch(method, path, body, ip, sid, sess)
             except Exception as e:
                 log(f"admin api error {path}: {e}")
                 self._send_json(500, {"error": str(e)})
@@ -1226,7 +1226,7 @@ def make_handler(cfg, audit, guard, admin, registry=None):
             except Exception:
                 return None
 
-        def _admin_dispatch(self, method, path, body, ip, sid):
+        def _admin_dispatch(self, method, path, body, ip, sid, session_rec=None):
             if path == "/admin/api/logout":
                 admin.logout(sid)
                 self._send_json(200, {"ok": True}, {
@@ -1238,6 +1238,7 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                 todays = [e for e in entries
                           if str(e.get("ts", "")).startswith(today)]
                 self._send_json(200, {
+                    "csrf": session_rec["csrf"] if session_rec else "",
                     "version": VERSION,
                     "uptime_sec": round(time.time() - STARTED_AT),
                     "disabled": bool(cfg.disabled_file
@@ -1474,17 +1475,17 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                     return
                 try:
                     if body.get("action") == "set":
-                        cfg = {k: str(v) for k, v in
+                        push_cfg = {k: str(v) for k, v in
                                (body.get("config") or {}).items()
                                if k in ("dsh_api_key", "dsh_url",
                                         "windows_mcp_url",
                                         "windows_mcp_auth")}
-                        out = agent.call("set_config", cfg, timeout=30)
+                        out = agent.call("set_config", push_cfg, timeout=30)
                         if isinstance(out, dict) and "services" in out:
                             registry.update_services(name, out["services"])
                         audit.write({"event": "admin_host_config",
                                      "ip": ip, "host": name,
-                                     "keys": sorted(cfg)})
+                                     "keys": sorted(push_cfg)})
                     else:
                         out = agent.call("get_config", {}, timeout=30)
                 except Exception as e:
