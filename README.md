@@ -61,19 +61,22 @@ Agent ──HTTPS /mcp + Bearer token──▶ 网关（Docker，127.0.0.1:8766�
 
 - **统一入口**：每个工具都带可选 `device_id` 参数指定控制哪台电脑；
   `list_devices` 列出全部设备；不传走管理后台设置的默认设备。
-- **新电脑一键接入**：后台「电脑管理」生成一次性安装命令，在新电脑上以
-  管理员运行即可：自动装 uv + Windows-MCP（wheel 由网关自己
-  `/downloads/` 提供，不经 PyPI 下载本体）、注册后台隐藏的登录自启任务。
-  只需能出站访问网关 443，不用开端口、不用 sshd、不用预装 Python/Node。
-- **一键卸载**：`irm https://<你的域名>/uninstall.ps1 | iex`（管理员），
-  注销主机并清掉本地部署。
+- **新电脑一键接入（Windows + macOS）**：后台「电脑管理」生成一次性安装命令，
+  同时给出 Windows / macOS 两条。Windows 管理员运行，自动装客户端 +
+  Windows-MCP 单文件 exe；macOS 终端运行（无需 sudo），自动装客户端 +
+  macOS-MCP 单文件二进制（arm64/x86_64），launchd 登录自启，装完需在
+  系统设置里给 macos-mcp 授予「辅助功能 + 屏幕录制」权限。桌面 MCP 本体
+  都由网关 `/downloads/` 提供，不经 PyPI/GitHub 下载。只需能出站访问
+  网关 443，不用开端口、不用 sshd。
+- **一键卸载**：Windows `irm https://<你的域名>/uninstall.ps1 | iex`（管理员）；
+  macOS `curl -fsSL https://<你的域名>/uninstall.sh | bash`。注销主机并清掉本地部署。
 - **管理后台**：`/admin`，含设备状态、截屏、默认设备、电脑停用/吊销、
   Token 管理（full/readonly、可绑定单台设备、可设过期与 IP 白名单）、审计日志、工具测试、接入说明。
 - **文件传输**：`upload_file` / `download_file`（base64，单文件上限 10MB，
   下载附 1 小时有效的直链）；截屏默认压缩到 1600 宽 JPEG 并附直链，
   可用 `max_width`/`quality` 调整。
 - **Webhook 通知**：设置页填地址，电脑上下线时 POST JSON 通知。
-- 网关本体零依赖（Python 标准库），客户端单文件 PowerShell 零依赖。
+- 网关本体零依赖（Python 标准库）；Windows 客户端单文件 PowerShell、macOS 客户端单文件 Python，均零依赖。
 
 ## 部署（零配置）
 
