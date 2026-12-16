@@ -4,6 +4,11 @@ RUN pip install --no-cache-dir pillow \
 WORKDIR /app
 COPY gateway.py admin.html agent.ps1 install.ps1 uninstall.ps1 /app/
 COPY vendor /app/vendor
+ARG WMCP_EXE_URL=https://github.com/AhYi8/win-agent-remote/releases/download/wmcp-exe-0.9.1/windows-mcp.exe
+ARG WMCP_EXE_SHA256=2b9bd531eec92f04cd63b76350636b188cd959d40b5d3804fa33e1b5a7a3129b
+RUN python3 -c "import urllib.request; urllib.request.urlretrieve('$WMCP_EXE_URL', '/app/vendor/windows-mcp.exe')" \
+    && echo "$WMCP_EXE_SHA256  /app/vendor/windows-mcp.exe" | sha256sum -c - \
+    && echo -n "0.9.1" > /app/vendor/windows-mcp-version.txt
 RUN chmod 644 /app/gateway.py /app/admin.html /app/agent.ps1 /app/install.ps1 /app/uninstall.ps1 /app/vendor/*
 RUN useradd -r -u 10001 mcpgw && mkdir -p /state \
     && chown -R mcpgw:mcpgw /state

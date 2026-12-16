@@ -93,7 +93,14 @@ function Test-WindowsMcp {
         return $true
     } catch { return $false }
 }
-if (Test-WindowsMcp) {
+$baseUrl = $ClientUrl -replace '/client\.ps1$', ''
+$exePath = Join-Path $BaseDir 'windows-mcp.exe'
+$managedTask = Get-ScheduledTask -TaskName 'McpGatewayWindowsMCP' -ErrorAction SilentlyContinue
+# Migrate installer-managed installs to the single-file exe; leave a
+# foreign/pre-existing Windows-MCP (no managed task) untouched.
+$needInstall = -not (Test-WindowsMcp)
+$needMigrate = (Test-WindowsMcp) -and $managedTask -and -not (Test-Path $exePath)
+if ((Test-WindowsMcp) -and -not $needMigrate) {
     Write-Host 'Windows-MCP already running on 127.0.0.1:8765'
     if (-not $cfg.windows_mcp_auth) {
         foreach ($existingKey in @(
@@ -107,35 +114,61 @@ if (Test-WindowsMcp) {
         }
     }
 } else {
-    Write-Host 'Windows-MCP not found, installing (uv + windows-mcp, may take a few minutes)...'
-    $uv = Join-Path $env:USERPROFILE '.local\bin\uv.exe'
-    if (-not (Test-Path $uv)) {
-        Invoke-RestMethod https://astral.sh/uv/install.ps1 | Invoke-Expression
-    }
-    if (-not (Test-Path $uv)) { $uv = 'uv' }
-    # Windows-MCP wheel is served by this gateway deployment itself
-    # (/downloads/), not fetched from PyPI. Dependencies still come
-    # from PyPI via uv.
-    $wheelName = 'windows_mcp-0.9.1-py3-none-any.whl'
-    $baseUrl = $ClientUrl -replace '/client\.ps1$', ''
-    $wheelPath = Join-Path $BaseDir $wheelName
+    if ($needMigrate) { Write-Host 'Migrating Windows-MCP to single-file exe...' }
+    else { Write-Host 'Windows-MCP not found, installing single-file exe...' }
+    $wmcpExe = $null
+    $wmcpVersion = '0.9.1'
     try {
-        Invoke-WebRequest -Uri "$baseUrl/downloads/$wheelName" `
-            -OutFile $wheelPath -UseBasicParsing
-        & $uv tool install --python 3.12 $wheelPath
-        if ($LASTEXITCODE -ne 0) { throw "uv install wheel failed ($LASTEXITCODE)" }
+        $manifest = Invoke-RestMethod "$baseUrl/downloads/manifest.json" -TimeoutSec 20
+        if ($manifest.windows_mcp_exe) {
+            $tmpExe = "$exePath.download"
+            Invoke-WebRequest "$baseUrl/downloads/windows-mcp.exe" -OutFile $tmpExe -UseBasicParsing -TimeoutSec 600
+            if ($manifest.windows_mcp_exe_sha256 -and
+                (Get-FileHash $tmpExe -Algorithm SHA256).Hash.ToLower() -ne $manifest.windows_mcp_exe_sha256) {
+                throw 'exe hash mismatch'
+            }
+            if ($needMigrate) {
+                Stop-ScheduledTask -TaskName 'McpGatewayWindowsMCP' -ErrorAction SilentlyContinue
+                Get-Process windows-mcp -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+                Start-Sleep -Seconds 2
+            }
+            Move-Item $tmpExe $exePath -Force
+            $wmcpExe = $exePath
+            if ($manifest.windows_mcp_exe_version) { $wmcpVersion = $manifest.windows_mcp_exe_version }
+        }
     } catch {
-        Write-Host "gateway download failed, falling back to PyPI: $($_.Exception.Message)"
-        & $uv tool install --python 3.12 windows-mcp
-        if ($LASTEXITCODE -ne 0) { Write-Host "uv install from PyPI failed ($LASTEXITCODE)" -ForegroundColor Yellow }
+        Write-Host "exe download failed ($($_.Exception.Message)), falling back to uv + wheel"
     }
-    $wmcpExe = Join-Path $env:USERPROFILE '.local\bin\windows-mcp.exe'
-    if (-not (Test-Path $wmcpExe)) {
+    if (-not $wmcpExe) {
+        $uv = Join-Path $env:USERPROFILE '.local\bin\uv.exe'
+        if (-not (Test-Path $uv)) {
+            Invoke-RestMethod https://astral.sh/uv/install.ps1 | Invoke-Expression
+        }
+        if (-not (Test-Path $uv)) { $uv = 'uv' }
+        $wheelName = 'windows_mcp-0.9.1-py3-none-any.whl'
+        $wheelPath = Join-Path $BaseDir $wheelName
+        try {
+            Invoke-WebRequest -Uri "$baseUrl/downloads/$wheelName" `
+                -OutFile $wheelPath -UseBasicParsing
+            & $uv tool install --python 3.12 $wheelPath
+            if ($LASTEXITCODE -ne 0) { throw "uv install wheel failed ($LASTEXITCODE)" }
+        } catch {
+            Write-Host "gateway download failed, falling back to PyPI: $($_.Exception.Message)"
+            & $uv tool install --python 3.12 windows-mcp
+            if ($LASTEXITCODE -ne 0) { Write-Host "uv install from PyPI failed ($LASTEXITCODE)" -ForegroundColor Yellow }
+        }
+        $uvExe = Join-Path $env:USERPROFILE '.local\bin\windows-mcp.exe'
+        if (Test-Path $uvExe) { $wmcpExe = $uvExe }
+    }
+    if (-not $wmcpExe) {
         Write-Host 'windows-mcp install failed; desktop tools unavailable' -ForegroundColor Yellow
     } else {
         $keyFile = Join-Path $BaseDir 'windows-mcp-auth.txt'
         if (Test-Path $keyFile) {
             $wmcpKey = (Get-Content $keyFile -Raw).Trim()
+        } elseif ($cfg.windows_mcp_auth) {
+            $wmcpKey = $cfg.windows_mcp_auth
+            Set-Content -Path $keyFile -Value $wmcpKey -Encoding ascii -NoNewline
         } else {
             $bytes = New-Object byte[] 32
             [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
@@ -173,7 +206,7 @@ set POSTHOG_DISABLED=1
             Start-Sleep -Seconds 3
         }
         if (Test-WindowsMcp) {
-            Set-Content (Join-Path $BaseDir 'wmcp-version.txt') '0.9.1' -Encoding ascii -NoNewline
+            Set-Content (Join-Path $BaseDir 'wmcp-version.txt') $wmcpVersion -Encoding ascii -NoNewline
             Write-Host 'Windows-MCP installed and running on 127.0.0.1:8765' -ForegroundColor Green
         } else {
             Write-Host "Windows-MCP installed but not listening yet; check $logFile" -ForegroundColor Yellow

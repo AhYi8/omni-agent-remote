@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.4.0'
+$script:ClientVersion = '0.4.1'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -546,30 +546,37 @@ function Invoke-UpdateCheck {
     try {
         $base = ($Cfg.server -replace '^wss://', 'https://' -replace '^ws://', 'http://') -replace '/agent$', ''
         $manifest = Invoke-RestMethod "$base/downloads/manifest.json" -TimeoutSec 20
-        # Windows-MCP wheel update
+        # Windows-MCP exe update (only installer-managed installs:
+        # wmcp-version.txt present; foreign installs are left alone)
         $wmcpVerFile = Join-Path $script:BaseDir 'wmcp-version.txt'
         $curWmcp = if (Test-Path $wmcpVerFile) { (Get-Content $wmcpVerFile -Raw).Trim() } else { '' }
-        if ($manifest.windows_mcp_version -and $manifest.windows_mcp_version -ne $curWmcp) {
-            $uv = Join-Path $env:USERPROFILE '.local\bin\uv.exe'
-            $wheel = Join-Path $script:BaseDir (Split-Path $manifest.wheel -Leaf)
-            if ((Test-Path $uv) -and $manifest.wheel) {
-                Write-Log "updating Windows-MCP $curWmcp -> $($manifest.windows_mcp_version)"
-                Invoke-WebRequest "$base/downloads/$(Split-Path $manifest.wheel -Leaf)" -OutFile $wheel -UseBasicParsing -TimeoutSec 120
-                if ($manifest.wheel_sha256 -and
-                    (Get-FileHash $wheel -Algorithm SHA256).Hash.ToLower() -ne $manifest.wheel_sha256) {
-                    throw 'wheel hash mismatch'
-                }
-                & $uv tool install --force --python 3.12 $wheel | Out-Null
-                if ($LASTEXITCODE -ne 0) { throw "uv install failed: $LASTEXITCODE" }
-                Set-Content $wmcpVerFile $manifest.windows_mcp_version -Encoding ascii -NoNewline
-                try {
-                    Stop-ScheduledTask -TaskName 'McpGatewayWindowsMCP' -ErrorAction SilentlyContinue
-                    Get-Process windows-mcp -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-                    Start-Sleep -Seconds 2
-                    Start-ScheduledTask -TaskName 'McpGatewayWindowsMCP'
-                } catch {}
-                Write-Log 'Windows-MCP updated'
+        $exePath = Join-Path $script:BaseDir 'windows-mcp.exe'
+        if ($curWmcp -and $manifest.windows_mcp_exe -and
+            $manifest.windows_mcp_exe_version -and
+            (([version]$manifest.windows_mcp_exe_version) -gt ([version]$curWmcp) -or
+             -not (Test-Path $exePath))) {
+            Write-Log "updating Windows-MCP exe $curWmcp -> $($manifest.windows_mcp_exe_version)"
+            $tmpExe = "$exePath.download"
+            Invoke-WebRequest "$base/downloads/windows-mcp.exe" -OutFile $tmpExe -UseBasicParsing -TimeoutSec 600
+            if ($manifest.windows_mcp_exe_sha256 -and
+                (Get-FileHash $tmpExe -Algorithm SHA256).Hash.ToLower() -ne $manifest.windows_mcp_exe_sha256) {
+                Remove-Item $tmpExe -Force -ErrorAction SilentlyContinue
+                throw 'exe hash mismatch'
             }
+            Stop-ScheduledTask -TaskName 'McpGatewayWindowsMCP' -ErrorAction SilentlyContinue
+            Get-Process windows-mcp -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+            Move-Item $tmpExe $exePath -Force
+            # point the start script at the exe
+            $bat = Join-Path $script:BaseDir 'windows-mcp-start.bat'
+            if (Test-Path $bat) {
+                (Get-Content $bat -Raw) -replace '"[^"]*windows-mcp\.exe"', "`"$exePath`"" |
+                    Set-Content $bat -Encoding ascii
+            }
+            Set-Content $wmcpVerFile $manifest.windows_mcp_exe_version -Encoding ascii -NoNewline
+            Start-ScheduledTask -TaskName 'McpGatewayWindowsMCP' -ErrorAction SilentlyContinue
+            Write-Log 'Windows-MCP exe updated'
+            $curWmcp = $manifest.windows_mcp_exe_version
         }
         # client self update: download, hand over to a helper, exit
         if ($manifest.client_version -and ([version]$manifest.client_version) -gt ([version]$script:ClientVersion)) {

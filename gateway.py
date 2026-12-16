@@ -868,7 +868,25 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                         if "ClientVersion" in line and "'" in line:
                             client_version = line.split("'")[1]
                             break
+                exe = vendor / "windows-mcp.exe"
+                exe_sha = ""
+                if exe.is_file():
+                    stamp = exe.stat().st_mtime
+                    if getattr(self, "_exe_sha_stamp", None) != stamp:
+                        h = hashlib.sha256()
+                        with open(exe, "rb") as f:
+                            for chunk in iter(lambda: f.read(1 << 20), b""):
+                                h.update(chunk)
+                        type(self)._exe_sha = h.hexdigest()
+                        type(self)._exe_sha_stamp = stamp
+                    exe_sha = type(self)._exe_sha
+                exe_ver_file = vendor / "windows-mcp-version.txt"
+                exe_version = (exe_ver_file.read_text().strip()
+                               if exe_ver_file.is_file() else "")
                 self._send_json(200, {
+                    "windows_mcp_exe": "windows-mcp.exe" if exe.is_file() else "",
+                    "windows_mcp_exe_sha256": exe_sha,
+                    "windows_mcp_exe_version": exe_version,
                     "client_version": client_version,
                     "client_sha256": client_sha,
                     "windows_mcp_version": wmcp_version,
