@@ -46,7 +46,8 @@
 
 - **统一入口**：一个 MCP 地址控制多台电脑，`device_id` 指定目标，`list_devices` 列出全部设备
 - **新电脑一键接入**：后台生成安装命令，管理员运行即自动装好客户端 + Windows-MCP，后台隐藏、登录自启
-- **细粒度权限**：token 可绑设备、设过期、IP 白名单、逐工具勾选权限
+- **细粒度权限**：token 可绑设备、设过期、IP 白名单、工具组开关（桌面/命令/文件/DSH/系统）+ 逐工具勾选
+- **DSH 桥接**：电脑上装了 dsh-webapi 时自动探测，Agent 多一个 `dsh` 工具指挥本机 DSH Agent（status/workspaces/sessions/read/prompt），API Key 只存本机
 - **文件传输与截屏直链**：upload/download 文件，截屏自动压缩并附直链
 - **自动更新**：客户端与 Windows-MCP 连入时自动检查更新
 - **管理后台**：设备状态、截屏、审计日志、Webhook 通知、一键总开关
