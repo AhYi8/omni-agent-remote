@@ -240,6 +240,7 @@ h2{font-size:16px;margin:0 0 14px}
       <button class="ghost" onclick="cfgToolsPreset('none')">全不选</button>
       <span class="muted">全选 = 不限制</span>
     </div>
+    <div class="row" id="cfgGroups" style="margin-top:10px"></div>
     <div id="cfgTools" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:6px;margin-top:10px"></div>
     <div style="height:16px"></div>
     <div class="row">
@@ -279,7 +280,7 @@ async function loadStatus(){
   $('stats').innerHTML = [
     ['电脑链路', online?'<span class="dot ok"></span>'+online+' 台在线':'<span class="dot bad"></span>无在线电脑',
       '共注册 '+(status.hosts||[]).length+' 台 · 默认设备 '+(status.default_device||'未设置')],
-    ['MCP 工具', status.tools_count ?? '—', '桌面工具 + ssh_exec + gateway_status + list_devices + 文件传输'],
+    ['MCP 工具', status.tools_count ?? '—', '桌面工具 + ssh_exec + gateway_status + list_devices + 文件传输 + DSH'],
     ['今日调用', status.stats.today_calls,
       '错误 '+status.stats.today_errors+' · 鉴权失败 '+status.stats.today_auth_fails],
     ['网关运行', fmtUptime(status.uptime_sec),
@@ -334,9 +335,10 @@ function renderTokens(){
 const ALL_TOOLS = ['Snapshot','Screenshot','Click','Type','Scroll','Move',
   'Shortcut','Wait','WaitFor','Scrape','MultiSelect','MultiEdit','Clipboard',
   'App','Process','Notification','ControlStatus','DisplayInventory',
-  'ssh_exec','gateway_status','upload_file','download_file','list_devices'];
+  'ssh_exec','gateway_status','upload_file','download_file','list_devices','dsh'];
 const READONLY_SET = ['ControlStatus','DisplayInventory','Snapshot',
   'Screenshot','Scrape','Wait','WaitFor','gateway_status','list_devices'];
+const TOOL_GROUPS = {desktop:'桌面',command:'命令',files:'文件',dsh:'DSH',system:'系统'};
 const TOOL_LABELS = {
   Snapshot:'看屏幕（界面元素）', Screenshot:'截屏', Click:'点击鼠标',
   Type:'输入文字', Scroll:'滚动页面', Move:'移动鼠标',
@@ -344,7 +346,7 @@ const TOOL_LABELS = {
   Scrape:'抓取网页内容', MultiSelect:'批量选择', MultiEdit:'批量编辑',
   Clipboard:'读写剪贴板', App:'打开/关闭应用', Process:'查看/结束进程',
   Notification:'发系统通知', ControlStatus:'查看控制状态',
-  DisplayInventory:'查看显示器信息', ssh_exec:'执行命令（最高权限）',
+  DisplayInventory:'查看显示器信息', ssh_exec:'执行命令（最高权限）', dsh:'指挥本机 DSH Agent',
   gateway_status:'查看网关状态', upload_file:'上传文件到电脑',
   download_file:'从电脑下载文件', list_devices:'列出设备',
 };
@@ -365,6 +367,11 @@ function openTokConfig(name){
   $('cfgHost').value = t.host||'';
   $('cfgExpiry').value = '-1';
   $('cfgIps').value = (t.ip_allowlist||[]).join(', ');
+  const groups = t.tool_groups || Object.keys(TOOL_GROUPS);
+  $('cfgGroups').innerHTML = '<b>工具组</b>' + Object.entries(TOOL_GROUPS).map(
+    ([g,label])=>`<label style="display:flex;gap:5px;align-items:center">
+      <input type="checkbox" value="${g}" style="width:auto"
+        ${groups.includes(g)?'checked':''}>${label}</label>`).join('');
   const allowed = t.allowed_tools ||
     (t.scope==='readonly' ? READONLY_SET : null);
   $('cfgTools').innerHTML = ALL_TOOLS.map(tool=>
@@ -390,6 +397,9 @@ $('cfgSave').onclick = async ()=>{
     name: cfgTokenName, scope: $('cfgScope').value,
     host: $('cfgHost').value, ip_allowlist: $('cfgIps').value.trim(),
     allowed_tools: checked.length===ALL_TOOLS.length ? null : checked,
+    tool_groups: (()=>{ const g=[...document.querySelectorAll(
+      '#cfgGroups input:checked')].map(cb=>cb.value);
+      return g.length===Object.keys(TOOL_GROUPS).length ? null : g; })(),
   };
   const days = Number($('cfgExpiry').value);
   if(days >= 0) body.expires_days = days;

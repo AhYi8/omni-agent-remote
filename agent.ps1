@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.3.4'
+$script:ClientVersion = '0.3.5'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -53,6 +53,8 @@ function Load-Config {
         credential       = ''
         windows_mcp_url  = 'http://127.0.0.1:8765/mcp'
         windows_mcp_auth = ''
+        dsh_url          = 'http://127.0.0.1:31800'
+        dsh_api_key      = ''
     }
     if (Test-Path $script:ConfigPath) {
         try {
@@ -329,6 +331,75 @@ function Invoke-Exec {
 
 # ---------- request dispatch ----------
 
+function Test-Dsh {
+    # dsh-webapi present and key configured?
+    $cfg = $script:Config
+    if (-not $cfg -or -not $cfg.dsh_api_key) { return $false }
+    try {
+        $req = [Net.HttpWebRequest]::Create("$($cfg.dsh_url)/api/v1/system/status")
+        $req.Timeout = 3000
+        $req.Headers.Add('X-API-Key', $cfg.dsh_api_key)
+        $resp = $req.GetResponse()
+        $resp.Close()
+        return $true
+    } catch { return $false }
+}
+
+function Invoke-Dsh {
+    param($Params)
+    $cfg = $script:Config
+    if (-not $cfg.dsh_api_key) { throw 'dsh_api_key not configured on this PC' }
+    $action = "$($Params.action)"
+    $sid = "$($Params.session_id)"
+    $wid = "$($Params.workspace_id)"
+    $limit = 50
+    if ($Params.limit) { $limit = [int]$Params.limit }
+    $path = $null; $method = 'GET'; $body = $null; $timeout = 60
+    switch ($action) {
+        'status'     { $path = '/api/v1/system/status' }
+        'workspaces' { $path = '/api/v1/workspaces' }
+        'sessions' {
+            $path = '/api/v1/sessions'
+            if ($wid) { $path += "?workspaceId=$wid" }
+        }
+        'read' {
+            if (-not $sid) { throw 'session_id required for read' }
+            $path = "/api/v1/sessions/$sid/history?limit=$limit"
+        }
+        'prompt' {
+            if (-not $sid) { throw 'session_id required for prompt' }
+            if (-not $Params.message) { throw 'message required for prompt' }
+            $path = "/api/v1/sessions/$sid/prompt-stream"
+            $method = 'POST'; $timeout = 300
+            $body = @{ message = "$($Params.message)" } | ConvertTo-Json
+        }
+        default { throw "unknown dsh action: $action" }
+    }
+    $req = [Net.HttpWebRequest]::Create("$($cfg.dsh_url)$path")
+    $req.Method = $method
+    $req.Timeout = $timeout * 1000
+    $req.Headers.Add('X-API-Key', $cfg.dsh_api_key)
+    if ($body) {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($body)
+        $req.ContentType = 'application/json'
+        $req.ContentLength = $bytes.Length
+        $stream = $req.GetRequestStream()
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Close()
+    }
+    $resp = $req.GetResponse()
+    $reader = New-Object IO.StreamReader($resp.GetResponseStream())
+    $text = $reader.ReadToEnd()
+    $reader.Close(); $resp.Close()
+    if ($text.Length -gt 200000) {
+        $text = $text.Substring(0, 200000) + "`n...[truncated]"
+    }
+    return [ordered]@{
+        content = @([ordered]@{ type = 'text'; text = $text })
+        isError = $false
+    }
+}
+
 function Handle-Request {
     param($Ws, $Msg)
     $id = $Msg.id
@@ -348,6 +419,9 @@ function Handle-Request {
             }
             'exec' {
                 $result = Invoke-Exec $Msg.params
+            }
+            'dsh_call' {
+                $result = Invoke-Dsh $Msg.params
             }
             'update' {
                 $result = Invoke-UpdateCheck $script:Config
@@ -492,11 +566,14 @@ while ($true) {
             [Threading.CancellationToken]::None).GetAwaiter().GetResult() | Out-Null
         Write-Log "connected to $($cfg.server)"
 
+        $services = @()
+        if (Test-Dsh) { $services += 'dsh' }
         if ($cfg.credential) {
             Send-Json $ws ([ordered]@{
                 type = 'hello'; host_id = $cfg.host_id
                 credential = $cfg.credential
                 hostname = $env:COMPUTERNAME; username = $env:USERNAME
+                services = $services
             })
         } else {
             Send-Json $ws ([ordered]@{

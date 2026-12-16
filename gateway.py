@@ -42,6 +42,31 @@ DEVICE_ID_PROP = {
         "Which PC to control, by device name from list_devices "
         "(see list_devices). Omit to use the owner's default device."),
 }
+TOOL_GROUPS = {
+    "desktop": None,  # Windows-MCP desktop tools (everything not local)
+    "command": {"ssh_exec"},
+    "files": {"upload_file", "download_file"},
+    "dsh": {"dsh"},
+    "system": {"gateway_status", "list_devices"},
+}
+LOCAL_TOOL_NAMES = {"ssh_exec", "gateway_status", "upload_file",
+                    "download_file", "list_devices", "dsh"}
+
+
+def tool_group(name):
+    for group, names in TOOL_GROUPS.items():
+        if names and name in names:
+            return group
+    return "desktop"
+
+
+def group_allowed(token, name):
+    groups = token.get("tool_groups")
+    if groups is None:
+        return True
+    return tool_group(name) in groups
+
+
 LOCAL_TOOLS = [
     {
         "name": "ssh_exec",
@@ -102,6 +127,32 @@ LOCAL_TOOLS = [
                 "device_id": DEVICE_ID_PROP,
             },
             "required": ["path"],
+        },
+    },
+    {
+        "name": "dsh",
+        "description": (
+            "Talk to the DSH agent running on the PC (dsh-webapi). "
+            "action=status: DSH status. workspaces: list workspaces. "
+            "sessions: list sessions (optional workspace_id). "
+            "read: read a session's history (session_id, limit). "
+            "prompt: send a message to a session and wait for its reply "
+            "(session_id, message). Only available on PCs with DSH."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string",
+                           "enum": ["status", "workspaces", "sessions",
+                                    "read", "prompt"]},
+                "session_id": {"type": "string"},
+                "workspace_id": {"type": "string"},
+                "message": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200,
+                          "default": 50},
+                "device_id": DEVICE_ID_PROP,
+            },
+            "required": ["action"],
         },
     },
     {
@@ -600,7 +651,7 @@ class HostRegistry:
             return bool(target)
 
     # -- live connections --------------------------------------------------
-    def attach(self, record, ws):
+    def attach(self, record, ws, services=None):
         agent = AgentHost(record, ws)
         with self.lock:
             old = self.online.get(record["id"])
@@ -609,6 +660,7 @@ class HostRegistry:
             for h in records:
                 if h["id"] == record["id"]:
                     h["last_seen"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+                    h["services"] = services or []
             self._save(self.cfg.hosts_file, records)
         if old:
             old.ws.close()
@@ -969,7 +1021,7 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                     ws.send_json({"type": "error",
                                   "message": "expected hello or enroll"})
                     return
-                agent = registry.attach(record, ws)
+                agent = registry.attach(record, ws, hello.get("services") or [])
                 audit.write({"event": "host_connected", "ip": ip,
                              "host": record["name"]})
                 registry.notify("host_connected", host=record["name"], ip=ip)
@@ -1169,7 +1221,7 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                     "uptime_sec": round(time.time() - STARTED_AT),
                     "disabled": bool(cfg.disabled_file
                                      and Path(cfg.disabled_file).exists()),
-                    "tools_count": 23,
+                    "tools_count": 24,
                     "public_url": self._public_url(),
                     "cert": self._cert_info(),
                     "tokens": [{"name": t["name"], "scope": t["scope"],
@@ -1178,6 +1230,7 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                                 "last_used": t.get("last_used", ""),
                                 "ip_allowlist": t.get("ip_allowlist", []),
                                 "allowed_tools": t.get("allowed_tools"),
+                                "tool_groups": t.get("tool_groups"),
                                 "expires_at": t.get("expires_at"),
                                 "created": t.get("created", "")}
                                for t in cfg.tokens()],
@@ -1286,6 +1339,13 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                         rec["expires_at"] = time.time() + days * 86400
                     elif days == 0:
                         rec.pop("expires_at", None)
+                if "tool_groups" in body:
+                    groups = body["tool_groups"]
+                    if groups is None:
+                        rec.pop("tool_groups", None)
+                    else:
+                        rec["tool_groups"] = [g for g in groups
+                                              if g in TOOL_GROUPS]
                 if "allowed_tools" in body:
                     tools = body["allowed_tools"]
                     if tools is None:
@@ -1523,6 +1583,15 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                         "description": "JPEG quality (default 80)"}
                 tools.append(t)
             tools = tools + LOCAL_TOOLS
+            # dsh only when some reachable PC reports it
+            has_dsh = False
+            if registry is not None:
+                has_dsh = any("dsh" in (h.get("services") or [])
+                              for h in registry.status_list()
+                              if h["online"])
+            if not has_dsh:
+                tools = [t for t in tools if t["name"] != "dsh"]
+            tools = [t for t in tools if group_allowed(token, t["name"])]
             if token.get("scope") == "readonly":
                 tools = [t for t in tools if t["name"] in READONLY_TOOLS]
             allowed = token.get("allowed_tools")
@@ -1604,6 +1673,7 @@ def make_handler(cfg, audit, guard, admin, registry=None):
             allowed = token.get("allowed_tools")
             if ((token.get("scope") == "readonly"
                     and name not in READONLY_TOOLS)
+                    or not group_allowed(token, name)
                     or (allowed is not None and name not in allowed)):
                 audit.write({"event": "tool_denied", "ip": ip,
                              "token": token.get("name"), "tool": name})
@@ -1625,7 +1695,9 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                             "transport": "websocket",
                             "online": h["online"],
                             "disabled": h.get("disabled", False),
+                            "services": h.get("services", []),
                             "is_default": default == h["name"],
+                            "services": h.get("services", []),
                         })
                     result = {"content": [{"type": "text", "text": json.dumps(
                         {"default_device": default, "devices": devices},
@@ -1633,6 +1705,9 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                 elif name in ("upload_file", "download_file"):
                     result = self._file_transfer(
                         name, args, self._agent(host_name))
+                elif name == "dsh":
+                    result = self._agent(host_name).call(
+                        "dsh_call", args, timeout=330)
                 elif name == "ssh_exec":
                     result = self._agent(host_name).call(
                         "exec", args, timeout=330)
