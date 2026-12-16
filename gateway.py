@@ -1931,18 +1931,21 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                     agent = self._agent(host_name)
                     x1, y1 = args["from"]; x2, y2 = args["to"]
                     steps = max(1, min(50, int(args.get("steps") or 10)))
+                    # One atomic drag: stepping with repeated press/release
+                    # never passes the OS drag threshold for windows.
                     agent.call("mcp_call", {"name": "Move",
                                "arguments": {"loc": [x1, y1]}}, timeout=60)
-                    result = None
-                    for i in range(1, steps + 1):
-                        x = round(x1 + (x2 - x1) * i / steps)
-                        y = round(y1 + (y2 - y1) * i / steps)
-                        result = agent.call("mcp_call", {"name": "Move",
-                            "arguments": {"loc": [x, y], "drag": True}},
-                            timeout=60)
+                    try:
+                        agent.call("mcp_call", {"name": "Move", "arguments": {
+                            "loc": [x2, y2], "drag": True,
+                            "from_loc": [x1, y1],
+                            "duration": round(steps * 0.05, 2)}}, timeout=60)
+                    except Exception:
+                        agent.call("mcp_call", {"name": "Move", "arguments": {
+                            "loc": [x2, y2], "drag": True}}, timeout=60)
                     result = {"content": [{"type": "text", "text":
-                        f"Dragged from ({x1},{y1}) to ({x2},{y2}) "
-                        f"in {steps} steps."}], "isError": False}
+                        f"Dragged from ({x1},{y1}) to ({x2},{y2})."}],
+                        "isError": False}
                 elif name == "ssh_exec":
                     result = self._agent(host_name).call(
                         "exec", args, timeout=330)
