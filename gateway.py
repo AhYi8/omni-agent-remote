@@ -843,6 +843,14 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                 self._agent_ws()
             elif path == "/client.ps1":
                 self._serve_file(cfg.client_ps1)
+            elif path == "/client.py":
+                self._serve_file(str(Path(__file__).parent / "agent.py"))
+            elif path == "/install.sh":
+                self._serve_install_sh()
+            elif path == "/uninstall.sh":
+                self._serve_uninstall_sh()
+            elif path == "/update.sh":
+                self._serve_install_sh()
             elif path == "/install.ps1":
                 self._serve_install()
             elif path == "/uninstall.ps1":
@@ -883,7 +891,33 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                 exe_ver_file = vendor / "windows-mcp-version.txt"
                 exe_version = (exe_ver_file.read_text().strip()
                                if exe_ver_file.is_file() else "")
+                mac_client = Path(__file__).parent / "agent.py"
+                mac_ver = ""
+                if mac_client.is_file():
+                    for line in mac_client.read_text(errors="ignore").splitlines():
+                        if line.startswith("CLIENT_VERSION"):
+                            mac_ver = line.split('"')[1]
+                            break
+                def _sha(p):
+                    if not p.is_file():
+                        return ""
+                    h = hashlib.sha256()
+                    with open(p, "rb") as f:
+                        for chunk in iter(lambda: f.read(1 << 20), b""):
+                            h.update(chunk)
+                    return h.hexdigest()
+                mac_ver_file = vendor / "macos-mcp-version.txt"
                 self._send_json(200, {
+                    "mac_client_version": mac_ver,
+                    "mac_client_sha256": _sha(mac_client),
+                    "macos_mcp_version": (mac_ver_file.read_text().strip()
+                                          if mac_ver_file.is_file() else ""),
+                    "macos_mcp_binary": bool(
+                        (vendor / "macos-mcp-arm64").is_file()),
+                    "macos_mcp_arm64_sha256": _sha(
+                        vendor / "macos-mcp-arm64"),
+                    "macos_mcp_x86_64_sha256": _sha(
+                        vendor / "macos-mcp-x86_64"),
                     "windows_mcp_exe": "windows-mcp.exe" if exe.is_file() else "",
                     "windows_mcp_exe_sha256": exe_sha,
                     "windows_mcp_exe_version": exe_version,
@@ -1008,6 +1042,57 @@ def make_handler(cfg, audit, guard, admin, registry=None):
             proto = self.headers.get("X-Forwarded-Proto", "https")
             try:
                 script = Path(cfg.uninstall_ps1).read_text(encoding="utf-8")
+            except Exception:
+                self._send_json(404, {"error": "uninstaller not available"})
+                return
+            script = script.replace("__SERVER_HTTPS__", f"{proto}://{host}")
+            body = script.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _serve_install_sh(self):
+            from urllib.parse import urlparse, parse_qs
+            qs = parse_qs(urlparse(self.path).query)
+            code = (qs.get("code") or [""])[0]
+            if code and not re.fullmatch(r"[A-Za-z0-9_\-]{1,128}", code):
+                self._send_json(400, {"error": "invalid code"})
+                return
+            host = self._safe_host()
+            if host is None:
+                self._send_json(400, {"error": "invalid host"})
+                return
+            proto = self.headers.get("X-Forwarded-Proto", "https")
+            ws_proto = "wss" if proto == "https" else "ws"
+            try:
+                script = (Path(__file__).parent / "install.sh").read_text(
+                    encoding="utf-8")
+            except Exception:
+                self._send_json(404, {"error": "installer not available"})
+                return
+            script = (script
+                      .replace("__SERVER__", f"{ws_proto}://{host}/agent")
+                      .replace("__CODE__", code)
+                      .replace("__CLIENT_URL__",
+                               f"{proto}://{host}/client.py"))
+            body = script.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _serve_uninstall_sh(self):
+            host = self._safe_host()
+            if host is None:
+                self._send_json(400, {"error": "invalid host"})
+                return
+            proto = self.headers.get("X-Forwarded-Proto", "https")
+            try:
+                script = (Path(__file__).parent / "uninstall.sh").read_text(
+                    encoding="utf-8")
             except Exception:
                 self._send_json(404, {"error": "uninstaller not available"})
                 return
@@ -1480,12 +1565,16 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                 proto = self.headers.get("X-Forwarded-Proto", "https")
                 install_url = (f"{proto}://{host_hdr}/install.ps1"
                                f"?code={code}")
+                install_sh_url = (f"{proto}://{host_hdr}/install.sh"
+                                  f"?code={code}")
                 audit.write({"event": "admin_enroll_code", "ip": ip})
                 self._send_json(200, {
                     "ok": True, "code": code, "expires_in_sec": 600,
                     "install_command": (
                         f"powershell -ExecutionPolicy Bypass -Command "
                         f"\"irm '{install_url}' | iex\""),
+                    "install_command_mac": (
+                        f"curl -fsSL '{install_sh_url}' | bash"),
                 })
             elif path == "/admin/api/hosts/revoke" and method == "POST":
                 if registry is None:

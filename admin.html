@@ -662,10 +662,15 @@ $('hostAdd').onclick = async ()=>{
     const r = await api('/admin/api/hosts/enroll',
       {name:$('hostName').value.trim()});
     $('hostNew').innerHTML = `<div class="card" style="background:var(--card2)">
-      <b>在新电脑上以管理员运行（10 分钟内有效）：</b><pre>${esc(r.install_command)}</pre>
-      <button id="copyInstall">复制安装命令</button></div>`;
+      <b>Windows（管理员运行，10 分钟内有效）：</b><pre>${esc(r.install_command)}</pre>
+      <button id="copyInstall">复制 Windows 命令</button>
+      <div style="height:12px"></div>
+      <b>macOS（终端运行，无需 sudo）：</b><pre>${esc(r.install_command_mac||'')}</pre>
+      <button id="copyInstallMac">复制 macOS 命令</button></div>`;
     $('copyInstall').onclick = ()=>
       navigator.clipboard.writeText(r.install_command).then(()=>toast('已复制'));
+    $('copyInstallMac').onclick = ()=>
+      navigator.clipboard.writeText(r.install_command_mac).then(()=>toast('已复制'));
   }catch(e){ toast(e.message); }
 };
 $('defaultDeviceSave').onclick = async ()=>{

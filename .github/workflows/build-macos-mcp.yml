@@ -1,0 +1,44 @@
+name: Build macOS-MCP binary
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "macos-mcp version on PyPI"
+        default: "0.4.7"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: macos-14
+            arch: arm64
+          - runner: macos-13
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install macos-mcp and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install "macos-mcp==${{ inputs.version }}" pyinstaller
+      - name: Build single-file binary
+        run: |
+          pyinstaller --onefile --name macos-mcp-${{ matrix.arch }} --collect-all macos_mcp packaging/macos_mcp_launcher.py
+      - name: Smoke test
+        run: |
+          ./dist/macos-mcp-${{ matrix.arch }} --help || ./dist/macos-mcp-${{ matrix.arch }} serve --help
+          shasum -a 256 dist/macos-mcp-${{ matrix.arch }}
+          ls -la dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-mcp-${{ matrix.arch }}
+          path: dist/macos-mcp-${{ matrix.arch }}
