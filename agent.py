@@ -226,7 +226,7 @@ def do_exec(params):
     exe = "/bin/bash" if shell == "bash" else "/bin/zsh"
     try:
         p = subprocess.run([exe, "-lc", cmd], capture_output=True,
-                           text=True, timeout=timeout)
+                           text=True, errors="replace", timeout=timeout)
         out, err, code = p.stdout, p.stderr, p.returncode
     except subprocess.TimeoutExpired as e:
         out = (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
@@ -340,9 +340,9 @@ def do_update():
         arch = "arm64" if platform.machine() == "arm64" else "x86_64"
         name = f"macos-mcp-{arch}"
         tmp = BASE_DIR / "macos-mcp.download"
-        urllib.request.urlretrieve(f"{base}/downloads/{name}", tmp)
+        tmp.write_bytes(urllib.request.urlopen(f"{base}/downloads/{name}", timeout=300).read())
         sha = manifest.get(f"macos_mcp_{arch}_sha256") or ""
-        if sha and hashlib.sha256(tmp.read_bytes()).hexdigest() != sha:
+        if not sha or hashlib.sha256(tmp.read_bytes()).hexdigest() != sha:
             tmp.unlink(missing_ok=True)
             raise RuntimeError("macos-mcp hash mismatch")
         subprocess.run(["launchctl", "bootout",
@@ -363,9 +363,9 @@ def do_update():
     if new_ver and tuple(map(int, new_ver.split("."))) > tuple(
             map(int, CLIENT_VERSION.split("."))):
         tmp = BASE_DIR / "agent.py.new"
-        urllib.request.urlretrieve(base + "/client.py", tmp)
+        tmp.write_bytes(urllib.request.urlopen(base + "/client.py", timeout=60).read())
         sha = manifest.get("mac_client_sha256") or ""
-        if sha and hashlib.sha256(tmp.read_bytes()).hexdigest() != sha:
+        if not sha or hashlib.sha256(tmp.read_bytes()).hexdigest() != sha:
             tmp.unlink(missing_ok=True)
             raise RuntimeError("client hash mismatch")
         (BASE_DIR / "agent.py").replace(BASE_DIR / "agent.py.bak")
@@ -447,6 +447,14 @@ def main():
                 ws.send_json({"type": "enroll", "code": CONFIG.get("code", ""),
                               "hostname": hostname, "username": username,
                               "os": "macos", "services": services()})
+            def keepalive():
+                while True:
+                    time.sleep(30)
+                    try:
+                        ws.send_json({"type": "ping"})
+                    except Exception:
+                        return
+            threading.Thread(target=keepalive, daemon=True).start()
             while True:
                 msg = json.loads(ws.recv_text())
                 t = msg.get("type")
@@ -461,8 +469,8 @@ def main():
                     backoff = 2
                     threading.Thread(target=_safe_update, daemon=True).start()
                 elif t == "error":
-                    log(f"server error: {msg.get('error')}")
-                    raise ConnectionError(msg.get("error", "server error"))
+                    log(f"server error: {(msg.get('message') or msg.get('error'))}")
+                    raise ConnectionError(msg.get("message") or "server error")
                 elif t == "req":
                     try:
                         result = handle(msg.get("method"), msg.get("params"))

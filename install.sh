@@ -8,6 +8,11 @@ BASE_URL="${CLIENT_URL%/client.py}"
 DIR="$HOME/Library/Application Support/McpGatewayAgent"
 mkdir -p "$DIR"
 ARCH="$(uname -m)"; [ "$ARCH" = "arm64" ] || ARCH="x86_64"
+if ! /usr/bin/python3 -c 'import sys' 2>/dev/null; then
+  echo "需要先安装 Xcode Command Line Tools（系统 python3），装完后重跑本命令" >&2
+  xcode-select --install 2>/dev/null || true
+  exit 1
+fi
 
 echo "Downloading client..."
 curl -fsSL "$CLIENT_URL" -o "$DIR/agent.py"
@@ -37,7 +42,7 @@ old_path.chmod(0o600)
 PYEOF
 
 # macOS-MCP single-file binary from the gateway
-if ! curl -fsS -o /dev/null --max-time 3 http://127.0.0.1:8765/mcp 2>/dev/null; then
+if [ ! -x "$DIR/macos-mcp" ]; then
   echo "Downloading macOS-MCP ($ARCH)..."
   if curl -fsSL "$BASE_URL/downloads/macos-mcp-$ARCH" -o "$DIR/macos-mcp.download"; then
     SHA="$(curl -fsSL "$BASE_URL/downloads/manifest.json" | python3 -c "import sys,json;print(json.load(sys.stdin).get('macos_mcp_${ARCH}_sha256',''))")"

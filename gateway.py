@@ -81,7 +81,7 @@ LOCAL_TOOLS = [
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "Command to run"},
-                "shell": {"type": "string", "enum": ["powershell", "cmd"],
+                "shell": {"type": "string", "enum": ["powershell", "cmd", "zsh", "bash"],
                           "default": "powershell"},
                 "timeout_sec": {"type": "integer", "minimum": 1,
                                 "maximum": 300, "default": 60},

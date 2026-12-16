@@ -9,17 +9,15 @@ ARG WMCP_EXE_SHA256=2b9bd531eec92f04cd63b76350636b188cd959d40b5d3804fa33e1b5a7a3
 RUN python3 -c "import urllib.request; urllib.request.urlretrieve('$WMCP_EXE_URL', '/app/vendor/windows-mcp.exe')" \
     && echo "$WMCP_EXE_SHA256  /app/vendor/windows-mcp.exe" | sha256sum -c - \
     && echo -n "0.9.1" > /app/vendor/windows-mcp-version.txt
-ARG MACOS_MCP_VERSION=0.4.7
-RUN python3 - <<'PYEOF' || true
-import urllib.request, pathlib
+RUN python3 - <<'PYEOF'
+import hashlib, urllib.request, pathlib
 base = "https://github.com/AhYi8/win-agent-remote/releases/download/macos-mcp-0.4.7"
-for arch in ("arm64", "x86_64"):
-    try:
-        urllib.request.urlretrieve(f"{base}/macos-mcp-{arch}",
-                                   f"/app/vendor/macos-mcp-{arch}")
-        print("fetched", arch)
-    except Exception as e:
-        print("skip", arch, e)
+pins = {"arm64": "d1bb4f2d399375f740d9e3efae1569c0ccd338be8214aadb097a27dee459a607",
+        "x86_64": "1f1fbfc68347c994298aaee27283dea6a217c89069f1e52632ad2e2658b33e45"}
+for arch, pin in pins.items():
+    data = urllib.request.urlopen(f"{base}/macos-mcp-{arch}", timeout=300).read()
+    assert hashlib.sha256(data).hexdigest() == pin, f"sha mismatch {arch}"
+    pathlib.Path(f"/app/vendor/macos-mcp-{arch}").write_bytes(data)
 pathlib.Path("/app/vendor/macos-mcp-version.txt").write_text("0.4.7")
 PYEOF
 RUN chmod 644 /app/gateway.py /app/admin.html /app/agent.ps1 /app/install.ps1 /app/uninstall.ps1 /app/agent.py /app/install.sh /app/uninstall.sh /app/vendor/*
