@@ -22,7 +22,7 @@ import urllib.error
 from pathlib import Path
 from urllib.parse import urlparse, quote
 
-CLIENT_VERSION = "0.1.0"
+CLIENT_VERSION = "0.1.1"
 BASE_DIR = Path.home() / "Library" / "Application Support" / "McpGatewayAgent"
 CONFIG_PATH = BASE_DIR / "config.json"
 LOG_PATH = BASE_DIR / "agent.log"
