@@ -66,11 +66,13 @@ $cfg = [ordered]@{
     credential       = ''
     windows_mcp_url  = 'http://127.0.0.1:8765/mcp'
     windows_mcp_auth = ''
+    dsh_url          = 'http://127.0.0.1:31800'
+    dsh_api_key      = ''
 }
 if (Test-Path $ConfigPath) {
     try {
         $old = Get-Content $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        foreach ($k in @('host_id', 'credential', 'windows_mcp_url', 'windows_mcp_auth')) {
+        foreach ($k in @('host_id', 'credential', 'windows_mcp_url', 'windows_mcp_auth', 'dsh_url', 'dsh_api_key')) {
             if ($null -ne $old.$k -and "$($old.$k)" -ne '') { $cfg[$k] = "$($old.$k)" }
         }
     } catch {}
@@ -121,9 +123,11 @@ if (Test-WindowsMcp) {
         Invoke-WebRequest -Uri "$baseUrl/downloads/$wheelName" `
             -OutFile $wheelPath -UseBasicParsing
         & $uv tool install --python 3.12 $wheelPath
+        if ($LASTEXITCODE -ne 0) { throw "uv install wheel failed ($LASTEXITCODE)" }
     } catch {
         Write-Host "gateway download failed, falling back to PyPI: $($_.Exception.Message)"
         & $uv tool install --python 3.12 windows-mcp
+        if ($LASTEXITCODE -ne 0) { Write-Host "uv install from PyPI failed ($LASTEXITCODE)" -ForegroundColor Yellow }
     }
     $wmcpExe = Join-Path $env:USERPROFILE '.local\bin\windows-mcp.exe'
     if (-not (Test-Path $wmcpExe)) {

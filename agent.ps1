@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.3.9'
+$script:ClientVersion = '0.4.0'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -355,8 +355,8 @@ function Invoke-Dsh {
     $cfg = $script:Config
     if (-not $cfg.dsh_api_key) { throw 'dsh_api_key not configured on this PC' }
     $action = "$($Params.action)"
-    $sid = "$($Params.session_id)"
-    $wid = "$($Params.workspace_id)"
+    $sid = [Uri]::EscapeDataString("$($Params.session_id)")
+    $wid = [Uri]::EscapeDataString("$($Params.workspace_id)")
     $limit = 50
     if ($Params.limit) { $limit = [int]$Params.limit }
     $path = $null; $method = 'GET'; $body = $null; $timeout = 60
@@ -493,11 +493,10 @@ function Handle-Request {
                 $c = $script:Config
                 foreach ($k in 'dsh_api_key','dsh_url','windows_mcp_url','windows_mcp_auth') {
                     if ($null -ne $Msg.params.$k) {
-                        $c | Add-Member -NotePropertyName $k -NotePropertyValue "$($Msg.params.$k)" -Force
+$c[$k] = "$($Msg.params.$k)"
                     }
                 }
-                Save-Config $c
-                $script:Config = $c
+                Save-Config
                 Write-Log "config updated via admin; services: $((Get-Services) -join ',')"
                 $result = [ordered]@{ ok = $true; services = @(Get-Services) }
             }
@@ -513,6 +512,8 @@ function Handle-Request {
             }
             'file_read' {
                 $path = "$($Msg.params.path)"
+                $fi = Get-Item -LiteralPath $path
+                if ($fi.Length -gt 10485760) { throw "file too large (max 10MB)" }
                 $bytes = [IO.File]::ReadAllBytes($path)
                 if ($bytes.Length -gt 10485760) { throw 'file too large (max 10MB)' }
                 $result = [ordered]@{
@@ -571,7 +572,7 @@ function Invoke-UpdateCheck {
             }
         }
         # client self update: download, hand over to a helper, exit
-        if ($manifest.client_version -and $manifest.client_version -ne $script:ClientVersion) {
+        if ($manifest.client_version -and ([version]$manifest.client_version) -gt ([version]$script:ClientVersion)) {
             Write-Log "updating client $script:ClientVersion -> $($manifest.client_version)"
             $newPath = Join-Path $script:BaseDir 'agent.ps1.new'
             Invoke-WebRequest "$base/client.ps1" -OutFile $newPath -UseBasicParsing -TimeoutSec 60

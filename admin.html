@@ -220,7 +220,7 @@ h2{font-size:16px;margin:0 0 14px}
     <div id="hostCfgBody" class="muted">读取中…</div>
     <div style="height:14px"></div>
     <label>DSH Key（dsh-webapi 的 API Key，留空不改；填 - 清除）</label>
-    <input id="cfgDshKey" placeholder="粘贴 dsh-webapi 的 API Key">
+    <input type="password" id="cfgDshKey" placeholder="粘贴 dsh-webapi 的 API Key">
     <div style="height:10px"></div>
     <label>DSH 地址</label>
     <input id="cfgDshUrl" placeholder="http://127.0.0.1:31800">
@@ -346,10 +346,10 @@ function renderTokens(){
       <td>${esc(t.host||'全部')}</td>
       <td>${t.last_used?esc(fmtTime(t.last_used)):'从未'}</td>
       <td>${t.expires_at?esc(fmtTime(new Date(t.expires_at*1000).toISOString())):'永久'}${(t.ip_allowlist&&t.ip_allowlist.length)?'<br><span class="muted">IP: '+esc(t.ip_allowlist.join(', '))+'</span>':''}</td>
-      <td>${t.token?`<button class="ghost" onclick="navigator.clipboard.writeText('${esc(t.token)}').then(()=>toast('已复制 token'))">复制 token</button>`:''}
-      <button class="ghost" onclick="copyTokConfig('${esc(t.name)}')">复制接入配置</button>
-      <button class="ghost" onclick="openTokConfig('${esc(t.name)}')">配置</button>
-      <button class="danger" onclick="revokeTok('${esc(t.name)}')">撤销</button></td></tr>`).join('')+'</table>';
+      <td>${t.token?`<button class="ghost" onclick="navigator.clipboard.writeText(${esc(JSON.stringify(t.token))}).then(()=>toast('已复制 token'))">复制 token</button>`:''}
+      <button class="ghost" onclick="copyTokConfig(${esc(JSON.stringify(t.name))})">复制接入配置</button>
+      <button class="ghost" onclick="openTokConfig(${esc(JSON.stringify(t.name))})">配置</button>
+      <button class="danger" onclick="revokeTok(${esc(JSON.stringify(t.name))})">撤销</button></td></tr>`).join('')+'</table>';
 }
 const ALL_TOOLS = ['Snapshot','Screenshot','Click','Type','Scroll','Move',
   'Shortcut','Wait','WaitFor','Scrape','MultiSelect','MultiEdit','Clipboard',
@@ -470,10 +470,10 @@ function renderHosts(){
       <td>${h.disabled?'<span class="dot bad"></span>已停用':(h.online?'<span class="dot ok"></span>在线':'<span class="dot bad"></span>离线')}</td>
       <td>${esc(h.hostname)}<br><span class="muted">${esc(h.username)}</span></td>
       <td>${esc(fmtTime(h.created))}</td>
-      <td><button class="ghost" onclick="openHostCfg('${esc(h.name)}')">配置</button>
-      <button class="ghost" onclick="updateHost('${esc(h.name)}')">更新</button>
-      <button class="ghost" onclick="toggleHost('${esc(h.name)}',${h.disabled?'false':'true'})">${h.disabled?'启用':'停用'}</button>
-      <button class="danger" onclick="revokeHost('${esc(h.name)}')">吊销</button></td></tr>`).join('')+'</table>';
+      <td><button class="ghost" onclick="openHostCfg(${esc(JSON.stringify(h.name))})">配置</button>
+      <button class="ghost" onclick="updateHost(${esc(JSON.stringify(h.name))})">更新</button>
+      <button class="ghost" onclick="toggleHost(${esc(JSON.stringify(h.name))},${h.disabled?'false':'true'})">${h.disabled?'启用':'停用'}</button>
+      <button class="danger" onclick="revokeHost(${esc(JSON.stringify(h.name))})">吊销</button></td></tr>`).join('')+'</table>';
 }
 
 let hostCfgName='';

@@ -22,6 +22,7 @@ import struct
 import subprocess
 import sys
 import threading
+from urllib.parse import quote
 import time
 import uuid
 import urllib.error
@@ -177,7 +178,7 @@ LOCAL_TOOLS = [
         "inputSchema": {"type": "object", "properties": {}},
     },
 ]
-MAX_BODY = 10 * 1024 * 1024
+MAX_BODY = 14 * 1024 * 1024
 MAX_OUTPUT = 200 * 1024
 
 
@@ -265,7 +266,7 @@ def summarize_args(tool, args):
         return {}
     out = {}
     for k, v in args.items():
-        if k in ("text", "content_base64") or (
+        if k in ("text", "content_base64", "message") or (
                 tool in ("Type", "Clipboard", "MultiEdit")
                 and isinstance(v, str)):
             out[k] = f"<{len(str(v))} chars>"
@@ -367,6 +368,8 @@ class Admin:
             hash_password(rec.get("salt", ""), password), rec.get("sha256", ""))
 
     def set_password(self, password):
+        with self.lock:
+            self.sessions.clear()
         salt = secrets.token_hex(16)
         Path(self.cfg.admin_file).write_text(json.dumps(
             {"salt": salt, "sha256": hash_password(salt, password)}))
@@ -538,6 +541,14 @@ class AgentHost:
             raise RuntimeError(box.get("error", "agent error"))
         return box.get("result")
 
+    def fail_all(self, error="host disconnected"):
+        with self.lock:
+            entries = list(self.pending.values())
+        for event, box in entries:
+            box["ok"] = False
+            box["error"] = error
+            event.set()
+
     def deliver(self, msg):
         req_id = msg.get("id")
         with self.lock:
@@ -591,15 +602,16 @@ class HostRegistry:
     # -- enrollment ------------------------------------------------------
     def create_enroll_code(self, name_hint="", ttl=600):
         code = secrets.token_urlsafe(24)
-        records = [r for r in self._load(self.cfg.enroll_file)
-                   if r.get("expires", 0) > time.time()]
-        records.append({
-            "sha256": hashlib.sha256(code.encode()).hexdigest(),
-            "name_hint": name_hint,
-            "expires": time.time() + ttl,
-            "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        })
-        self._save(self.cfg.enroll_file, records)
+        with self.lock:
+            records = [r for r in self._load(self.cfg.enroll_file)
+                       if r.get("expires", 0) > time.time()]
+            records.append({
+                "sha256": hashlib.sha256(code.encode()).hexdigest(),
+                "name_hint": name_hint,
+                "expires": time.time() + ttl,
+                "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            })
+            self._save(self.cfg.enroll_file, records)
         return code
 
     def redeem_enroll_code(self, code):
@@ -687,6 +699,7 @@ class HostRegistry:
         return agent
 
     def detach(self, agent):
+        agent.fail_all()
         with self.lock:
             if self.online.get(agent.record["id"]) is agent:
                 self.online.pop(agent.record["id"], None)
@@ -889,7 +902,7 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                 else:
                     self._send_json(404, {"error": "screenshot expired"})
             elif path.startswith("/files/"):
-                from urllib.parse import unquote
+                from urllib.parse import quote, unquote
                 name = unquote(path[len("/files/"):])
                 files = (Path(cfg.tokens_file).parent / "files").resolve()
                 target = (files / name).resolve()
@@ -1113,12 +1126,18 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                 self._send_json(401, {"error": "missing or invalid bearer token"},
                                 {"WWW-Authenticate": 'Bearer realm="mcp-gateway"'})
                 return
-            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                self._send_json(400, {"error": "bad content-length"})
+                return
             if length <= 0 or length > MAX_BODY:
                 self._send_json(413, {"error": "body size not accepted"})
                 return
             try:
                 req = json.loads(self.rfile.read(length))
+                if not isinstance(req, dict):
+                    raise ValueError("not an object")
             except Exception:
                 self._rpc_error(400, -32700, "parse error")
                 return
@@ -1148,11 +1167,15 @@ def make_handler(cfg, audit, guard, admin, registry=None):
             self.wfile.write(body)
 
         def _read_json_body(self):
-            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return {}
             if length <= 0 or length > MAX_BODY:
                 return {}
             try:
-                return json.loads(self.rfile.read(length))
+                body = json.loads(self.rfile.read(length))
+                return body if isinstance(body, dict) else {}
             except Exception:
                 return {}
 
@@ -1196,8 +1219,12 @@ def make_handler(cfg, audit, guard, admin, registry=None):
         def _audit_entries(self, limit=5000):
             entries = []
             if cfg.audit_log and Path(cfg.audit_log).exists():
-                lines = Path(cfg.audit_log).read_text(
-                    errors="ignore").splitlines()[-limit:]
+                with open(cfg.audit_log, "rb") as f:
+                    f.seek(0, 2)
+                    size = f.tell()
+                    f.seek(max(0, size - 2 * 1024 * 1024))
+                    raw = f.read().decode(errors="ignore")
+                lines = raw.splitlines()[-limit:]
                 for line in lines:
                     try:
                         entries.append(json.loads(line))
@@ -1375,7 +1402,18 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                     else:
                         rec["allowed_tools"] = [str(t) for t in tools]
                 with STATE_LOCK:
-                    atomic_write_json(cfg.tokens_file, records)
+                    fresh = cfg.tokens()
+                    target = next((r for r in fresh
+                                   if r["name"] == name), None)
+                    if target is not None:
+                        for k in ("scope", "host", "ip_allowlist",
+                                  "expires_at", "tool_groups",
+                                  "allowed_tools"):
+                            if k in rec:
+                                target[k] = rec[k]
+                            else:
+                                target.pop(k, None)
+                        atomic_write_json(cfg.tokens_file, fresh)
                 audit.write({"event": "admin_token_config", "ip": ip,
                              "name": name})
                 self._send_json(200, {"ok": True})
@@ -1688,7 +1726,7 @@ def make_handler(cfg, audit, guard, admin, registry=None):
             base = self._public_url().rsplit("/mcp", 1)[0]
             return {"content": [{"type": "text", "text": json.dumps({
                 "path": path, "size": size,
-                "download_url": f"{base}/files/{fid}__{fname}",
+                "download_url": f"{base}/files/{fid}__{quote(fname)}",
                 "note": "link expires in 1h",
                 "content_base64": content if size <= 1024 * 1024 else
                 "(omitted, >1MB; use download_url)",
@@ -1736,7 +1774,7 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                     "isError": True}})
                 return
             try:
-                agent = self._agent(host_name)
+                agent = None if name == "list_devices" else self._agent(host_name)
                 if name == "list_devices":
                     default = (registry.default_device() if registry
                                else "")
