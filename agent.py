@@ -22,7 +22,7 @@ import urllib.error
 from pathlib import Path
 from urllib.parse import urlparse, quote
 
-CLIENT_VERSION = "0.1.1"
+CLIENT_VERSION = "0.1.2"
 BASE_DIR = Path.home() / "Library" / "Application Support" / "McpGatewayAgent"
 CONFIG_PATH = BASE_DIR / "config.json"
 LOG_PATH = BASE_DIR / "agent.log"
@@ -386,10 +386,12 @@ def handle(method, params):
     if method == "mcp_call":
         name = params.get("name")
         # macOS-MCP has no Screenshot tool; Snapshot covers it
+        args = dict(params.get("arguments") or {})
         if name == "Screenshot":
             name = "Snapshot"
+            args.setdefault("use_vision", True)
         return mcp_call("tools/call", {"name": name,
-                                       "arguments": params.get("arguments") or {}})
+                                       "arguments": args})
     if method == "exec":
         return do_exec(params)
     if method == "dsh_call":
