@@ -231,7 +231,11 @@ def do_exec(params):
     except subprocess.TimeoutExpired as e:
         out = (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
         err, code = "timeout", -1
-    return {"exit_code": code, "stdout": out[:200000], "stderr": err[:50000]}
+    text = f"exit_code: {code}\n--- stdout ---\n{out[:200000]}"
+    if err.strip():
+        text += f"\n--- stderr ---\n{err[:50000]}"
+    return {"content": [{"type": "text", "text": text}],
+            "isError": code != 0}
 
 
 def do_dsh(params):
@@ -295,7 +299,8 @@ def do_dsh(params):
                 text = json.dumps(data, ensure_ascii=False)
         except Exception:
             pass
-    return text[:200000]
+    return {"content": [{"type": "text", "text": text[:200000]}],
+            "isError": False}
 
 
 def test_dsh():
