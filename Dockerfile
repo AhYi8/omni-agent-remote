@@ -47,9 +47,9 @@ PYEOF
 # Optional native streamer.exe (built by build-streamer.yml from
 # streamer/; scrap/hwcodec reused from RustDesk). Supply a pinned
 # release asset at image build; without it clients use ffmpeg.
-ARG STREAMER_EXE_URL="https://github.com/AhYi8/win-agent-remote/releases/download/streamer-v0.1.4/streamer.exe"
-ARG STREAMER_EXE_SHA256="4f16d21219ddf465fd4e341b612d0b600c8041517b559aeff98b05f924a326b8"
-ARG STREAMER_VERSION="0.1.4"
+ARG STREAMER_EXE_URL="https://github.com/AhYi8/win-agent-remote/releases/download/streamer-v0.1.5/streamer.exe"
+ARG STREAMER_EXE_SHA256="1039b01d1ff18a92d0ab0159bad1e27acf3944bb406698561b2811b743e8f1e2"
+ARG STREAMER_VERSION="0.1.5"
 ENV STREAMER_EXE_URL=$STREAMER_EXE_URL STREAMER_EXE_SHA256=$STREAMER_EXE_SHA256 STREAMER_VERSION=$STREAMER_VERSION
 RUN python3 - <<'PYEOF'
 import hashlib, os, pathlib, urllib.request
