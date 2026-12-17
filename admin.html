@@ -864,7 +864,7 @@ async function remoteConnectWhep(reason){
       if(pc.iceGatheringState==='complete') return res();
       pc.onicegatheringstatechange = ()=>{
         if(pc.iceGatheringState==='complete') res(); };
-      setTimeout(res, 3000);
+      setTimeout(res, 800);
     });
     const r = await fetch(remote.whep_url, {method:'POST',
       headers:{'Content-Type':'application/sdp',
@@ -887,7 +887,7 @@ async function remoteConnectWhep(reason){
       remote.failCount = (remote.failCount||0)+1;
       if(Date.now()-remote.failSince > 10000)
         remoteStatus('画面暂时连不上，正在自动重试…（操控不受影响）');
-      const backoff = Math.min(4000, 500*Math.pow(2, remote.failCount-1));
+      const backoff = Math.min(2000, 250*Math.pow(2, remote.failCount-1));
       clearTimeout(remote.reconnectTimer);
       remote.reconnectTimer = setTimeout(()=>{
         if(remote && remote.gen===gen) remoteConnectWhep('');
@@ -902,7 +902,7 @@ async function remoteConnectWhep(reason){
 function remoteReconnectSoon(reason, force){
   if(!remote || remote.reconnecting) return;
   const wait = force ? 0 :
-    Math.max(0, 8000 - (Date.now()-(remote.lastReconnect||0)));
+    Math.max(0, 3000 - (Date.now()-(remote.lastReconnect||0)));
   clearTimeout(remote.reconnectTimer);
   remote.reconnectTimer = setTimeout(()=>{
     if(remote) remoteConnectWhep(reason);
@@ -920,7 +920,7 @@ function remoteWatchStall(){
   const v = $('remoteVideo');
   if(v.currentTime !== remote.lastVideoTime) remoteMarkFrame();
   else if(remote.lastFrameAt &&
-          Date.now()-remote.lastFrameAt > 4000){
+          Date.now()-remote.lastFrameAt > 2500){
     remoteFeedback('stall', Date.now()-remote.lastFrameAt);
     remoteReconnectSoon('画面卡住了');
   }

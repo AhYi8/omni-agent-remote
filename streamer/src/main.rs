@@ -214,7 +214,27 @@ mod windows {
     use scrap::{Capturer, Display, TraitCapturer};
     use std::time::Duration as StdDuration;
 
+    fn hwcodec_cache_path() -> Option<std::path::PathBuf> {
+        std::env::current_exe()
+            .ok()?
+            .parent()
+            .map(|d| d.join("hwcodec-cache.json"))
+    }
+
     fn probe_hwcodec() {
+        // Cached probe result: the child-process probe costs
+        // seconds on old CPUs and the hardware does not change
+        // between sessions. Delete hwcodec-cache.json to re-probe.
+        if let Some(path) = hwcodec_cache_path() {
+            if let Ok(json) = std::fs::read_to_string(&path) {
+                let json = json.trim().to_string();
+                if json.len() > 2 {
+                    eprintln!("hwcodec config (cached)");
+                    scrap::hwcodec::HwCodecConfig::set(json);
+                    return;
+                }
+            }
+        }
         // Mirror RustDesk: probe in a child process, set config
         // from its JSON. Fall back to in-process probe.
         let json = (|| -> Option<String> {
@@ -247,11 +267,16 @@ mod windows {
             scrap::hwcodec::check_available_hwcodec()
         });
         eprintln!("hwcodec config: {json}");
+        if let Some(path) = hwcodec_cache_path() {
+            let _ = std::fs::write(&path, &json);
+        }
         scrap::hwcodec::HwCodecConfig::set(json);
     }
 
     pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
-        probe_hwcodec();
+        // Probe (child process, slow) in parallel with display
+        // enumeration; join before encoder creation needs config.
+        let probe = std::thread::spawn(probe_hwcodec);
         // scrap's Display::primary() is unimplemented upstream
         // (always NotFound "entity not found"); RustDesk itself
         // enumerates Display::all() and picks is_primary().
@@ -280,6 +305,7 @@ mod windows {
             displays.into_iter().map(Some).collect();
         let mut last_err = String::new();
         let mut chosen = None;
+        let _ = probe.join();
         for idx in super::display_order(&meta) {
             let display = displays[idx].take().unwrap();
             let display_name = display.name();
@@ -401,11 +427,9 @@ mod windows {
                         encode_ms_total += enc_t0.elapsed().as_millis() as u64;
                         match enc_res {
                             Ok(vf) => {
-                                {
-                                    for f in vf.h264s().frames.iter() {
-                                        publisher.send_frame(&f.data, f.pts)?;
-                                        frames += 1;
-                                    }
+                                for f in vf.h264s().frames.iter() {
+                                    send_or_reconnect(&mut publisher, args, &f.data, f.pts)?;
+                                    frames += 1;
                                 }
                             }
                             Err(e) => {
@@ -430,7 +454,7 @@ mod windows {
                         };
                         if let Ok(vf) = encoder.encode_to_message(input, ms) {
                             for f in vf.h264s().frames.iter() {
-                                publisher.send_frame(&f.data, f.pts)?;
+                                send_or_reconnect(&mut publisher, args, &f.data, f.pts)?;
                                 frames += 1;
                             }
                         }
@@ -461,6 +485,30 @@ mod windows {
             let spent = t0.elapsed();
             if spent < frame_deadline {
                 std::thread::sleep(frame_deadline - spent);
+            }
+        }
+    }
+
+    /// Send one frame; on transport error (e.g. Windows UDP
+    /// WSAECONNRESET when the server UDP port is unreachable)
+    /// reconnect once over TCP interleaved and resend, instead
+    /// of dying and leaving the viewer reconnecting forever.
+    fn send_or_reconnect(
+        publisher: &mut rtsp::Publisher,
+        args: &Args,
+        data: &[u8],
+        pts: i64,
+    ) -> anyhow::Result<()> {
+        match publisher.send_frame(data, pts) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                eprintln!("rtsp send failed ({e:#}), reconnecting over TCP");
+                *publisher = rtsp::Publisher::connect(&args.rtsp_url, false)
+                    .map_err(|e| anyhow::anyhow!("rtsp reconnect: {e:#}"))?;
+                status(serde_json::json!({
+                    "event": "transport", "transport": "tcp",
+                }));
+                publisher.send_frame(data, pts)
             }
         }
     }
