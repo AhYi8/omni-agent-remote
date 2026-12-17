@@ -21,10 +21,13 @@ pub struct Qos {
     bad_streak: u32,
 }
 
-/// Lag above this (ms) counts as bad -- RustDesk uses 150ms.
-pub const LAG_BAD_MS: u32 = 150;
+/// Lag above this (ms) counts as bad. RustDesk uses 150ms of
+/// end-to-end delay; our sample is browser jitter-buffer delay
+/// only (capture/encode/network/decode add on top), so react
+/// earlier.
+pub const LAG_BAD_MS: u32 = 100;
 /// Lag below this (ms) counts as good enough to consider raising.
-pub const LAG_GOOD_MS: u32 = 80;
+pub const LAG_GOOD_MS: u32 = 50;
 
 impl Qos {
     pub fn new(start_bitrate: u32, start_fps: u32, max_bitrate: u32, max_fps: u32) -> Self {

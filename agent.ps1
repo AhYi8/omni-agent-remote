@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.6.7'
+$script:ClientVersion = '0.6.8'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -1025,7 +1025,7 @@ function Start-NativeStream {
     $tcpArg = if ($Channel -eq 'relay443') { ' --tcp' } else { '' }
     $psi.Arguments = ('--rtsp-url "{0}" --width {1} --height {2} ' +
         '--fps {3} --bitrate-kbps {4} --max-bitrate-kbps 2500 ' +
-        '--max-fps 60{5}') -f $RtspUrl, $fixed[0], $fixed[1], $startFps, $startKbps, $tcpArg
+        '--max-fps 30{5}') -f $RtspUrl, $fixed[0], $fixed[1], $startFps, $startKbps, $tcpArg
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardInput = $true

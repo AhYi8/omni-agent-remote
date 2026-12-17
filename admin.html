@@ -54,6 +54,31 @@ img.shot{max-width:100%;border-radius:10px;border:1px solid var(--border)}
 border:1px solid var(--border);padding:11px 20px;border-radius:11px;opacity:0;transition:.25s;pointer-events:none;z-index:9}
 .toast.show{opacity:1}
 h2{font-size:16px;margin:0 0 14px}
+.remote-bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.remote-bar select{width:220px;flex:0 1 220px}
+.remote-bar .hud-switch{display:inline-flex;align-items:center;gap:6px;color:var(--muted);
+cursor:pointer;user-select:none;padding:8px 4px}
+.remote-bar .hud-switch input{width:auto;margin:0;accent-color:var(--accent)}
+#remoteInfo{display:block;margin-top:10px;line-height:1.6;overflow-wrap:anywhere}
+#remoteWrap{position:relative;background:#000;border:1px solid var(--border);
+border-radius:14px;overflow:hidden;box-shadow:0 14px 36px rgba(0,0,0,.45)}
+#remoteWrap video{width:100%;height:100%;display:block;background:#000;
+outline:none;cursor:default;object-fit:contain}
+#remoteHud{position:absolute;top:12px;left:12px;z-index:3;pointer-events:none;
+background:rgba(10,13,20,.62);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
+border:1px solid rgba(255,255,255,.14);border-radius:12px;padding:9px 12px;
+color:#eef2fa;font:12px/1.55 ui-monospace,Consolas,monospace;min-width:118px;
+box-shadow:0 8px 24px rgba(0,0,0,.4)}
+#remoteHud .hud-chan{display:flex;align-items:center;gap:6px;font-weight:650;
+font-family:inherit;margin-bottom:2px}
+#remoteHud .hud-dot{width:8px;height:8px;border-radius:50%;background:var(--green);flex:0 0 auto}
+#remoteHud .hud-row{display:flex;justify-content:space-between;gap:14px}
+#remoteHud .hud-k{color:#aeb8cc}
+#remoteHud .lag-ok{color:#5ee39a}#remoteHud .lag-warn{color:#ffc45e}
+#remoteHud .lag-bad{color:#ff7a72}
+#remoteWrap:fullscreen{width:100%;height:100%;border:0;border-radius:0}
+#remoteWrap:fullscreen video{width:100%;height:100%}
+#remoteWrap:fullscreen #remoteHud{top:16px;left:16px}
 </style>
 </head>
 <body>
@@ -163,22 +188,20 @@ h2{font-size:16px;margin:0 0 14px}
 
   <section id="tab-remote" class="hidden">
     <div class="card"><h2>远程桌面</h2>
-      <div class="row">
-        <select id="remoteHost" style="width:230px"></select>
+      <div class="remote-bar">
+        <select id="remoteHost"></select>
         <button id="remoteStartBtn" onclick="remoteStart()">连接并操控</button>
         <button class="ghost" onclick="remoteStop()">断开</button>
         <button class="ghost" onclick="remoteFullscreen()">全屏</button>
-        <label class="muted" style="cursor:pointer"><input type="checkbox" id="remoteHudToggle" checked onchange="remoteHudVisible()"> 状态框</label>
-        <span class="muted" id="remoteInfo">选一台在线的 Windows 电脑，点连接后在画面上直接用鼠标键盘操控</span>
+        <label class="hud-switch"><input type="checkbox" id="remoteHudToggle" checked onchange="remoteHudVisible()">状态框</label>
       </div>
+      <span class="muted" id="remoteInfo">选一台在线的 Windows 电脑，点连接后在画面上直接用鼠标键盘操控</span>
       <div style="height:12px"></div>
-      <div id="remoteWrap" style="position:relative;background:#000;border-radius:10px;overflow:hidden">
-        <video id="remoteVideo" autoplay playsinline muted tabindex="0"
-          style="width:100%;height:100%;display:block;background:#000;outline:none;cursor:default;object-fit:contain"></video>
-        <div id="remoteHud" style="position:absolute;top:10px;left:10px;background:rgba(0,0,0,.55);color:#fff;font:12px/1.7 monospace;padding:6px 10px;border-radius:8px;pointer-events:none;white-space:pre"></div>
+      <div id="remoteWrap">
+        <video id="remoteVideo" autoplay playsinline muted tabindex="0"></video>
+        <div id="remoteHud" class="hidden"></div>
         <input id="remoteIme" autocomplete="off" style="position:absolute;opacity:0;width:2px;height:2px;left:0;bottom:0;border:0;padding:0">
       </div>
-      <style>#remoteWrap:fullscreen{width:100%;height:100%;border-radius:0}#remoteWrap:fullscreen video{width:100%;height:100%}</style>
       <p class="muted">支持：鼠标移动/点击/拖拽/右键/滚轮、键盘输入、Ctrl/Alt/Shift 组合键。画面 60 帧推流；锁屏和 UAC 弹窗画面看不到（系统限制）。</p>
     </div>
   </section>
@@ -788,11 +811,18 @@ function remoteHudVisible(){
 function remoteHudUpdate(){
   const hud = $('remoteHud'); if(!hud || !remote) return;
   const chan = (remote.chanTxt||'').includes('443') ? '443 中继' : '直连';
-  hud.textContent =
-    chan+'\n'+(remote.fps||'?')+' fps\n'+
-    Math.round(remote.bitrate_kbps||0)+' Kbps\n'+
-    Math.round(remote.lagMs||0)+' ms\n'+
-    (remote.stream_w||'?')+'x'+(remote.stream_h||'?');
+  const lag = Math.round(remote.lagMs||0);
+  const lagCls = lag < 60 ? 'lag-ok' : (lag < 120 ? 'lag-warn' : 'lag-bad');
+  const row = (k,v,cls)=>'<div class="hud-row"><span class="hud-k">'+k+
+    '</span><span'+(cls?' class="'+cls+'"':'')+'>'+v+'</span></div>';
+  hud.innerHTML =
+    '<div class="hud-chan"><span class="hud-dot"></span>'+chan+'</div>'+
+    row('帧率', (remote.fps||'?')+' fps')+
+    row('码率', Math.round(remote.bitrate_kbps||0)+' Kbps')+
+    row('延迟', lag+' ms', lagCls)+
+    row('分辨率', (remote.stream_w||'?')+'×'+(remote.stream_h||'?'));
+  hud.classList.remove('hidden');
+  remoteHudVisible();
 }
 function remoteTierTxt(t){
   return '画质档位 '+(t.tier??0)+'：'+(t.stream_w||'?')+'×'+
@@ -913,14 +943,24 @@ async function remoteCheckLag(){
   if(!remote || !remote.pc || remote.reconnecting) return;
   try{
     const stats = await remote.pc.getStats();
-    let lagMs = 0;
+    // jitterBufferDelay/EmittedCount are lifetime totals, so the
+    // plain ratio is a since-connect average that hides current
+    // lag (and startup spikes). Diff against the last sample for
+    // the current window's average instead.
+    let lagMs = remote.lagMs || 0;
     stats.forEach(r=>{
       if(r.type==='inbound-rtp' && r.kind==='video' &&
-         r.jitterBufferEmittedCount > 0)
-        lagMs = 1000 * r.jitterBufferDelay / r.jitterBufferEmittedCount;
+         r.jitterBufferEmittedCount > 0){
+        const prev = remote.lagPrev;
+        if(prev && r.jitterBufferEmittedCount > prev.count)
+          lagMs = 1000 * (r.jitterBufferDelay - prev.delay) /
+                  (r.jitterBufferEmittedCount - prev.count);
+        remote.lagPrev = {delay:r.jitterBufferDelay,
+                          count:r.jitterBufferEmittedCount};
+      }
     });
     remote.lagMs = lagMs; remoteHudUpdate();
-    if(lagMs > 150){
+    if(lagMs > 100){
       remote.lagBad = (remote.lagBad||0)+1;
       if(remote.lagBad >= 2){
         remote.lagBad = 0;
@@ -932,7 +972,7 @@ async function remoteCheckLag(){
       remote.lagBad = 0;
       // Feed periodic low-lag samples so native QoS can step quality back up.
       const now = Date.now();
-      if(remote.lastFrameAt && now - (remote.lastSample||0) >= 3000){
+      if(remote.lastFrameAt && now - (remote.lastSample||0) >= 1000){
         remote.lastSample = now;
         api('/admin/api/remote/feedback', {
           session_id:remote.session_id, action:'sample',
@@ -1024,6 +1064,7 @@ async function remoteStop(notify=true){
   clearTimeout(remote.reconnectTimer);
   try{ if(remote.pc) remote.pc.close(); }catch(e){}
   $('remoteVideo').srcObject = null;
+  $('remoteHud').classList.add('hidden');
   remote = null;
   if(notify){
     try{ await api('/admin/api/remote/stop', {session_id:sid}); }catch(e){}
@@ -1041,7 +1082,7 @@ function remoteQueue(ev){
     remote.queue.push(ev);
   if(ev.type!=='move' || remote.queue.length >= 50)
     return remoteFlush();
-  if(!remote.timer) remote.timer = setTimeout(remoteFlush, 30);
+  if(!remote.timer) remote.timer = setTimeout(remoteFlush, 8);
 }
 async function remoteFlush(){
   if(!remote) return;
@@ -1067,7 +1108,7 @@ function remoteNorm(e){
   let lastMove = 0;
   v.addEventListener('mousemove', e=>{
     const now = performance.now();
-    if(now-lastMove < 33) return; lastMove = now;
+    if(now-lastMove < 16) return; lastMove = now;
     remoteQueue({type:'move', ...remoteNorm(e)});
   });
   v.addEventListener('mousedown', e=>{
