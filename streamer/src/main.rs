@@ -239,7 +239,7 @@ mod windows {
                         let input = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid)?;
                         match encoder.encode_to_message(input, ms) {
                             Ok(vf) => {
-                                if let Some(frames_msg) = vf.h264s.into_option() {
+                                if let Some(frames_msg) = vf.h264s().into_option() {
                                     for f in frames_msg.frames.iter() {
                                         publisher.send_frame(&f.data, f.pts)?;
                                         frames += 1;
@@ -293,12 +293,12 @@ mod windows {
         h: usize,
         quality: f32,
     ) -> anyhow::Result<(Encoder, String)> {
-        use scrap::codec::CodecFormat;
+        use scrap::common::CodecFormat;
         // VRAM zero-copy first (dell-class old CPU), then HW RAM.
         // No software fallback here: agent.ps1 falls back to the
         // ffmpeg pipeline if we exit with an error.
         if let Some(feature) = VRamEncoder::try_get(&capturer.device(), CodecFormat::H264) {
-            let name = format!("vram:{}", feature.driver_name);
+            let name = format!("vram:{}", feature.driver);
             let cfg = EncoderCfg::VRAM(scrap::vram::VRamEncoderConfig {
                 device: capturer.device(),
                 width: w,
