@@ -138,6 +138,18 @@ fn spawn_stdin(tx: mpsc::Sender<Command>) {
 
 fn main() {
     env_logger::init();
+    // RustDesk probes hardware codecs in a child process (the probe
+    // can crash/hang on broken drivers) and feeds the JSON result
+    // back via HwCodecConfig::set. Without this step the config is
+    // empty and both VRamEncoder::try_get and HwRamEncoder::try_get
+    // always return None -- exactly the dell failure.
+    if std::env::args().any(|a| a == "--check-hwcodec-config") {
+        #[cfg(target_os = "windows")]
+        println!("{}", scrap::hwcodec::check_available_hwcodec());
+        #[cfg(not(target_os = "windows"))]
+        println!("{{}}");
+        return;
+    }
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -165,6 +177,34 @@ fn main() {
     }
 }
 
+/// Order displays to try: primary first, then the rest by name.
+/// A virtual display (UU/GameViewer) may hold the primary slot;
+/// if its adapter has no encoder we retry the next display.
+fn display_order(meta: &[(String, bool)]) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..meta.len()).collect();
+    idx.sort_by(|&a, &b| {
+        meta[b]
+            .1
+            .cmp(&meta[a].1)
+            .then_with(|| meta[a].0.cmp(&meta[b].0))
+    });
+    idx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::display_order;
+    #[test]
+    fn primary_first_then_by_name() {
+        let meta = vec![
+            (r"\\.\DISPLAY2".to_string(), false),
+            (r"\\.\DISPLAY9".to_string(), true),
+            (r"\\.\DISPLAY1".to_string(), false),
+        ];
+        assert_eq!(display_order(&meta), vec![1, 2, 0]);
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod windows {
     use super::*;
@@ -174,32 +214,103 @@ mod windows {
     use scrap::{Capturer, Display, TraitCapturer};
     use std::time::Duration as StdDuration;
 
+    fn probe_hwcodec() {
+        // Mirror RustDesk: probe in a child process, set config
+        // from its JSON. Fall back to in-process probe.
+        let json = (|| -> Option<String> {
+            let exe = std::env::current_exe().ok()?;
+            let mut child = std::process::Command::new(exe)
+                .arg("--check-hwcodec-config")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok()?;
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        return None;
+                    }
+                }
+            }
+            let out = child.wait_with_output().ok()?;
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if text.is_empty() { None } else { Some(text) }
+        })()
+        .unwrap_or_else(|| {
+            log::warn!("hwcodec child probe failed, probing in-process");
+            scrap::hwcodec::check_available_hwcodec()
+        });
+        eprintln!("hwcodec config: {json}");
+        scrap::hwcodec::HwCodecConfig::set(json);
+    }
+
     pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
+        probe_hwcodec();
         // scrap's Display::primary() is unimplemented upstream
         // (always NotFound "entity not found"); RustDesk itself
         // enumerates Display::all() and picks is_primary().
-        let mut displays = Display::all()
+        let displays = Display::all()
             .map_err(|e| anyhow::anyhow!("enumerate displays (Display::all): {e}"))?;
         if displays.is_empty() {
             anyhow::bail!("enumerate displays: no displays found");
         }
-        let idx = displays.iter().position(|d| d.is_primary()).unwrap_or(0);
-        let display = displays.remove(idx);
-        let display_name = display.name();
-        let real_w = display.width();
-        let real_h = display.height();
-        let mut capturer = Capturer::new(display).map_err(|e| {
-            anyhow::anyhow!(
-                "create capturer for display {display_name} ({real_w}x{real_h}): {e}"
-            )
-        })?;
-        // Encode at the requested size; scrap converts/scales via
-        // the YUV conversion path. VRAM keeps frames on the GPU.
+        let meta: Vec<(String, bool)> = displays
+            .iter()
+            .map(|d| (d.name(), d.is_primary()))
+            .collect();
+        for (d, (name, primary)) in displays.iter().zip(&meta) {
+            eprintln!(
+                "display {name} {}x{} primary={primary} online={} origin={:?} adapter_luid={:?}",
+                d.width(),
+                d.height(),
+                d.is_online(),
+                d.origin(),
+                d.adapter_luid()
+            );
+        }
         let (w, h) = (args.width as usize, args.height as usize);
         let base = base_bitrate(args.width, args.height).max(1);
         let quality = args.bitrate_kbps as f32 / base as f32;
-        let (mut encoder, encoder_name) = make_encoder(&capturer, w, h, quality)
-            .map_err(|e| anyhow::anyhow!("create encoder {w}x{h} on {display_name}: {e:#}"))?;
+        // Try each display: a virtual display's adapter may have
+        // no hardware encoder while the physical one does.
+        let mut displays: Vec<Option<Display>> =
+            displays.into_iter().map(Some).collect();
+        let mut last_err = String::new();
+        let mut chosen = None;
+        for idx in super::display_order(&meta) {
+            let display = displays[idx].take().unwrap();
+            let display_name = display.name();
+            let real_w = display.width();
+            let real_h = display.height();
+            let capturer = match Capturer::new(display) {
+                Ok(c) => c,
+                Err(e) => {
+                    last_err = format!("capturer {display_name}: {e}");
+                    eprintln!("{last_err}, trying next display");
+                    continue;
+                }
+            };
+            match make_encoder(&capturer, w, h, quality) {
+                Ok((encoder, encoder_name)) => {
+                    chosen = Some((capturer, encoder, encoder_name, display_name, real_w, real_h));
+                    break;
+                }
+                Err(e) => {
+                    last_err = format!("encoder on {display_name}: {e:#}");
+                    eprintln!("{last_err}, trying next display");
+                }
+            }
+        }
+        let (mut capturer, mut encoder, encoder_name, _display_name, real_w, real_h) =
+            chosen.ok_or_else(|| {
+                anyhow::anyhow!("no display with a hardware H.264 encoder ({last_err})")
+            })?;
         let mut publisher = rtsp::Publisher::connect(&args.rtsp_url, args.prefer_udp)
             .map_err(|e| anyhow::anyhow!("rtsp publish connect: {e:#}"))?;
         let mut qos = qos::Qos::new(
