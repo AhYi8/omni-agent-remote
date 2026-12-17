@@ -393,6 +393,18 @@ impl Publisher {
                 bail!("RTSP connection closed");
             }
             buf.extend_from_slice(&tmp[..n]);
+            // Skip TCP-interleaved RTCP frames the server may push
+            // on channel 1 so they cannot corrupt response parsing.
+            while buf.first() == Some(&b'$') && buf.len() >= 4 {
+                let flen = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+                if buf.len() < 4 + flen {
+                    break;
+                }
+                buf.drain(..4 + flen);
+            }
+            if buf.first() == Some(&b'$') {
+                continue;
+            }
             if let Some(pos) = find(&buf, b"\r\n\r\n") {
                 let head = String::from_utf8_lossy(&buf[..pos]).to_string();
                 let clen: usize = head
@@ -488,6 +500,19 @@ impl Publisher {
             }
         }
         Ok(())
+    }
+
+    /// RTSP keepalive so the server does not time the publishing
+    /// session out during long static-desktop stretches.
+    pub fn keepalive(&mut self) -> Result<()> {
+        self.tcp
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .ok();
+        let r = self.request("OPTIONS", None, &[]);
+        self.tcp
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .ok();
+        r.map(|_| ())
     }
 
     pub fn transport_name(&self) -> &'static str {

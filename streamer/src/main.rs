@@ -359,8 +359,13 @@ mod windows {
         // BGRA -> BGRA". HWRAM encoders get pixel buffers and
         // convert BGRA -> NV12 as before.
         capturer.set_output_texture(encoder.input_texture());
-        let mut publisher = rtsp::Publisher::connect(&args.rtsp_url, args.prefer_udp)
+        let publisher = rtsp::Publisher::connect(&args.rtsp_url, args.prefer_udp)
             .map_err(|e| anyhow::anyhow!("rtsp publish connect: {e:#}"))?;
+        let mut publisher = Some(publisher);
+        let mut next_reconnect = Instant::now();
+        let mut last_keepalive = Instant::now();
+        let mut send_err: u64 = 0;
+        let mut consecutive_capture_err: u32 = 0;
         let mut qos = qos::Qos::new(
             args.bitrate_kbps,
             args.fps,
@@ -370,7 +375,7 @@ mod windows {
         status(serde_json::json!({
             "event": "started",
             "encoder": encoder_name,
-            "transport": publisher.transport_name(),
+            "transport": publisher.as_ref().map(|p| p.transport_name()).unwrap_or("none"),
             "real_w": real_w, "real_h": real_h,
             "width": w, "height": h,
             "fps": qos.state.fps, "bitrate_kbps": qos.state.bitrate_kbps,
@@ -394,7 +399,7 @@ mod windows {
             // Drain control commands without blocking capture.
             loop {
                 match rx.try_recv() {
-                    Ok(Command::Stop) => return Ok(()),
+                    Ok(Command::Stop) => { eprintln!("stop command received"); return Ok(()); }
                     Ok(Command::Lag { ms }) => {
                         if let Some(s) = qos.on_lag(ms) {
                             apply_qos(&mut encoder, base, s);
@@ -408,7 +413,7 @@ mod windows {
                         super::input::apply(&mut enigo, &events);
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+                    Err(mpsc::TryRecvError::Disconnected) => { eprintln!("control channel closed"); return Ok(()); }
                 }
             }
 
@@ -416,19 +421,27 @@ mod windows {
             let t0 = Instant::now();
             match capturer.frame(frame_deadline) {
                 Ok(frame) => {
+                    consecutive_capture_err = 0;
                     captured += 1;
                     capture_ms_total += t0.elapsed().as_millis() as u64;
                     if frame.valid() {
                         repeat_counter = 0;
                         let ms = start.elapsed().as_millis() as i64;
-                        let input = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid)?;
+                        let input = match frame.to(encoder.yuvfmt(), &mut yuv, &mut mid) {
+                            Ok(i) => i,
+                            Err(e) => {
+                                encode_err += 1;
+                                log::debug!("frame convert: {e}");
+                                continue;
+                            }
+                        };
                         let enc_t0 = Instant::now();
                         let enc_res = encoder.encode_to_message(input, ms);
                         encode_ms_total += enc_t0.elapsed().as_millis() as u64;
                         match enc_res {
                             Ok(vf) => {
                                 for f in vf.h264s().frames.iter() {
-                                    send_or_reconnect(&mut publisher, args, &f.data, f.pts)?;
+                                    send_resilient(&mut publisher, args, &f.data, f.pts, &mut next_reconnect, &mut send_err);
                                     frames += 1;
                                 }
                             }
@@ -454,13 +467,30 @@ mod windows {
                         };
                         if let Ok(vf) = encoder.encode_to_message(input, ms) {
                             for f in vf.h264s().frames.iter() {
-                                send_or_reconnect(&mut publisher, args, &f.data, f.pts)?;
+                                send_resilient(&mut publisher, args, &f.data, f.pts, &mut next_reconnect, &mut send_err);
                                 frames += 1;
                             }
                         }
                     }
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    consecutive_capture_err += 1;
+                    eprintln!("capture error ({consecutive_capture_err}): {e}");
+                    if consecutive_capture_err > 300 {
+                        return Err(e.into());
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            if last_keepalive.elapsed() >= Duration::from_secs(20) {
+                last_keepalive = Instant::now();
+                if let Some(pub_) = publisher.as_mut() {
+                    if let Err(e) = pub_.keepalive() {
+                        eprintln!("rtsp keepalive failed ({e:#}), will reconnect");
+                        publisher = None;
+                        next_reconnect = Instant::now() + Duration::from_millis(300);
+                    }
+                }
             }
             if last_status.elapsed() >= Duration::from_secs(5) {
                 let dt = last_status.elapsed().as_secs_f64();
@@ -472,7 +502,8 @@ mod windows {
                     "fps": qos.state.fps,
                     "actual_fps": (actual_fps * 10.0).round() / 10.0,
                     "captured": captured, "would_block": would_block,
-                    "encode_err": encode_err,
+                    "encode_err": encode_err, "send_err": send_err,
+                    "transport": publisher.as_ref().map(|p| p.transport_name()).unwrap_or("reconnecting"),
                     "avg_capture_ms": if captured + would_block > 0 {
                         capture_ms_total / (captured + would_block)
                     } else { 0 },
@@ -489,26 +520,52 @@ mod windows {
         }
     }
 
-    /// Send one frame; on transport error (e.g. Windows UDP
-    /// WSAECONNRESET when the server UDP port is unreachable)
-    /// reconnect once over TCP interleaved and resend, instead
-    /// of dying and leaving the viewer reconnecting forever.
-    fn send_or_reconnect(
-        publisher: &mut rtsp::Publisher,
+    /// Send one frame, surviving transport failures. On error
+    /// (e.g. Windows UDP WSAECONNRESET when the server UDP port is
+    /// unreachable) DROP the old publisher first and reconnect over
+    /// TCP on a later frame. Reconnecting while the old session is
+    /// still alive lets the old session's close tear down the path
+    /// the new session just claimed (publishing -> EOF after ~1s).
+    /// Failures never kill the loop: capture/status keep running
+    /// and reconnect retries with backoff until it succeeds.
+    fn send_resilient(
+        publisher: &mut Option<rtsp::Publisher>,
         args: &Args,
         data: &[u8],
         pts: i64,
-    ) -> anyhow::Result<()> {
-        match publisher.send_frame(data, pts) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                eprintln!("rtsp send failed ({e:#}), reconnecting over TCP");
-                *publisher = rtsp::Publisher::connect(&args.rtsp_url, false)
-                    .map_err(|e| anyhow::anyhow!("rtsp reconnect: {e:#}"))?;
+        next_reconnect: &mut Instant,
+        send_err: &mut u64,
+    ) {
+        if publisher.is_none() {
+            if Instant::now() < *next_reconnect {
+                return;
+            }
+            match rtsp::Publisher::connect(&args.rtsp_url, false) {
+                Ok(p) => {
+                    eprintln!("rtsp reconnected over {}", p.transport_name());
+                    status(serde_json::json!({
+                        "event": "transport", "transport": p.transport_name(),
+                    }));
+                    *publisher = Some(p);
+                }
+                Err(e) => {
+                    eprintln!("rtsp reconnect failed ({e:#}), retrying");
+                    *next_reconnect = Instant::now() + Duration::from_secs(2);
+                    return;
+                }
+            }
+        }
+        if let Some(pub_) = publisher.as_mut() {
+            if let Err(e) = pub_.send_frame(data, pts) {
+                *send_err += 1;
+                eprintln!("rtsp send failed ({e:#}), dropping session, will reconnect over TCP");
+                *publisher = None;
+                // Give MediaMTX a moment to reap the old session
+                // before the new publisher claims the same path.
+                *next_reconnect = Instant::now() + Duration::from_millis(300);
                 status(serde_json::json!({
-                    "event": "transport", "transport": "tcp",
+                    "event": "transport", "transport": "reconnecting",
                 }));
-                publisher.send_frame(data, pts)
             }
         }
     }
