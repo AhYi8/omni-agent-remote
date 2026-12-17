@@ -109,6 +109,31 @@ fn parse_args() -> anyhow::Result<Args> {
     Ok(a)
 }
 
+/// Which side of the pipeline an io error belongs to.
+///
+/// Network/transport failures (e.g. Windows UDP WSAECONNRESET when
+/// the server UDP port is unreachable, surfacing as
+/// ErrorKind::ConnectionReset) must go through the RTSP reconnect
+/// path: they are not capture failures, must not count toward the
+/// consecutive-capture-error limit, and must never kill the stream
+/// loop. Only genuine capture errors count toward that limit
+/// (after which we exit so agent.ps1 can fall back to ffmpeg).
+#[derive(Debug, PartialEq, Eq)]
+enum ErrorClass {
+    Transport,
+    Capture,
+}
+
+fn classify_error(kind: std::io::ErrorKind) -> ErrorClass {
+    use std::io::ErrorKind::*;
+    match kind {
+        ConnectionReset | ConnectionAborted | BrokenPipe | NotConnected => {
+            ErrorClass::Transport
+        }
+        _ => ErrorClass::Capture,
+    }
+}
+
 fn status(json: serde_json::Value) {
     println!("{json}");
     use std::io::Write;
@@ -193,7 +218,35 @@ fn display_order(meta: &[(String, bool)]) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::display_order;
+    use super::{classify_error, display_order, ErrorClass};
+    use std::io::ErrorKind;
+
+    #[test]
+    fn transport_errors_are_not_capture_errors() {
+        // Connection reset (WSAECONNRESET) killed the dell stream
+        // via the capture-error counter in v0.1.12; it must take
+        // the reconnect path instead.
+        for kind in [
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+            ErrorKind::NotConnected,
+        ] {
+            assert_eq!(classify_error(kind), ErrorClass::Transport, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn genuine_capture_errors_still_count() {
+        for kind in [
+            ErrorKind::Other,
+            ErrorKind::AddrNotAvailable,
+            ErrorKind::PermissionDenied,
+            ErrorKind::InvalidData,
+        ] {
+            assert_eq!(classify_error(kind), ErrorClass::Capture, "{kind:?}");
+        }
+    }
     #[test]
     fn primary_first_then_by_name() {
         let meta = vec![
@@ -474,12 +527,36 @@ mod windows {
                     }
                 }
                 Err(e) => {
-                    consecutive_capture_err += 1;
-                    eprintln!("capture error ({consecutive_capture_err}): {e}");
-                    if consecutive_capture_err > 300 {
-                        return Err(e.into());
+                    if super::classify_error(e.kind()) == super::ErrorClass::Transport {
+                        // Transport failure (connection reset/aborted,
+                        // broken pipe): NOT a capture error. Drop the
+                        // RTSP session and let send_resilient reconnect
+                        // over TCP on a later frame. Never counted
+                        // toward the capture-error limit, never exits
+                        // the loop -- counting these killed the stream
+                        // after ~300 resets on dell (v0.1.12) even
+                        // though capture itself was fine.
+                        send_err += 1;
+                        if publisher.is_some() {
+                            eprintln!(
+                                "transport error ({e}), dropping RTSP session, will reconnect over TCP"
+                            );
+                            publisher = None;
+                            next_reconnect =
+                                Instant::now() + Duration::from_millis(300);
+                            status(serde_json::json!({
+                                "event": "transport", "transport": "reconnecting",
+                            }));
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    } else {
+                        consecutive_capture_err += 1;
+                        eprintln!("capture error ({consecutive_capture_err}): {e}");
+                        if consecutive_capture_err > 300 {
+                            return Err(e.into());
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
                     }
-                    std::thread::sleep(Duration::from_millis(100));
                 }
             }
             if last_keepalive.elapsed() >= Duration::from_secs(20) {
