@@ -31,7 +31,7 @@ from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 SUPPORTED_PROTOCOLS = {"2025-06-18", "2025-03-26", "2024-11-05"}
 READONLY_TOOLS = {
     "ControlStatus", "DisplayInventory", "Snapshot", "Screenshot",
@@ -366,11 +366,14 @@ else { [IO.File]::WriteAllText($p.path, $p.content, $enc) }
     "search_files": r"""
 $root = if ($p.path) { $p.path } else { $env:USERPROFILE }
 $found = @()
+$deadline = (Get-Date).AddSeconds(60)
 Get-ChildItem -LiteralPath $root -Recurse -Depth $p.max_depth -File -Force `
     -ErrorAction SilentlyContinue |
   Where-Object { $_.Name -like $p.pattern } | ForEach-Object {
     if ($found.Count -ge $p.limit) { return }
+    if ((Get-Date) -gt $deadline) { return }
     if ($p.keyword) {
+      if ($_.Length -gt 5MB) { return }
       $m = Select-String -LiteralPath $_.FullName -SimpleMatch `
              -Pattern $p.keyword -List -ErrorAction SilentlyContinue
       if (-not $m) { return } }
@@ -450,23 +453,27 @@ Start-Process $p.url
 """,
     "http_get": r"""
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-try {
-  $r = Invoke-WebRequest -Uri $p.url -UseBasicParsing `
-         -TimeoutSec $p.timeout_sec -MaximumRedirection 5
-  $status = [int]$r.StatusCode; $headers = $r.Headers; $body = $r.Content
-} catch {
-  if ($_.Exception.Response) {
-    $resp = $_.Exception.Response
-    $status = [int]$resp.StatusCode; $headers = @{}
-    foreach ($k in $resp.Headers.AllKeys) { $headers[$k] = $resp.Headers[$k] }
-    $sr = New-Object IO.StreamReader($resp.GetResponseStream())
-    $body = $sr.ReadToEnd()
-  } else { throw } }
-if ($body -is [byte[]]) { $body = [Text.Encoding]::UTF8.GetString($body) }
-$htext = ($headers.GetEnumerator() | ForEach-Object {
-  "$($_.Key): $($_.Value -join ', ')" }) -join "`n"
-if ($body.Length -gt $p.max_bytes) {
-  $body = $body.Substring(0, $p.max_bytes) + "`n...[truncated]" }
+$req = [Net.HttpWebRequest]::Create($p.url)
+$req.Timeout = $p.timeout_sec * 1000
+$req.AllowAutoRedirect = $true
+try { $resp = $req.GetResponse() }
+catch [Net.WebException] {
+  if ($_.Exception.Response) { $resp = $_.Exception.Response }
+  else { throw } }
+$status = [int]$resp.StatusCode
+$htext = ($resp.Headers.AllKeys | ForEach-Object {
+  "$($_): $($resp.Headers[$_])" }) -join "`n"
+$stream = $resp.GetResponseStream()
+$buf = New-Object byte[] ($p.max_bytes + 1)
+$read = 0
+while ($read -lt $buf.Length) {
+  $n = $stream.Read($buf, $read, $buf.Length - $read)
+  if ($n -le 0) { break }
+  $read += $n }
+$resp.Close()
+$body = [Text.Encoding]::UTF8.GetString($buf, 0,
+  [Math]::Min($read, $p.max_bytes))
+if ($read -gt $p.max_bytes) { $body += "`n...[truncated]" }
 "status: $status`n--- headers ---`n$htext`n--- body ---`n$body"
 """,
 }
@@ -500,9 +507,11 @@ if tool == "list_dir":
             break
     out({"path": path, "count": len(entries), "entries": entries})
 elif tool == "read_file":
-    data = Path(p["path"]).read_bytes()
-    shown = data[:p["max_bytes"]]
-    print(f"[file: {p['path']} size={len(data)} bytes, "
+    fp = Path(p["path"])
+    total = fp.stat().st_size
+    with fp.open("rb") as f:
+        shown = f.read(p["max_bytes"])
+    print(f"[file: {p['path']} size={total} bytes, "
           f"showing first {len(shown)}]")
     sys.stdout.write(shown.decode("utf-8", "replace"))
 elif tool == "write_file":
@@ -617,8 +626,12 @@ elif tool in ("list_windows", "focus_window"):
                   '    return (name of proc) & "|" & (name of w)\n'
                   '   end if\n  end repeat\n end repeat\n'
                   ' return ""\nend tell')
-        r = subprocess.run(["osascript", "-e", script],
-                           capture_output=True, text=True, timeout=8)
+        try:
+            r = subprocess.run(["osascript", "-e", script],
+                               capture_output=True, text=True, timeout=8)
+        except subprocess.TimeoutExpired:
+            raise SystemExit("focus_window timed out (Accessibility "
+                             "permission prompt on the Mac?)")
         hit = r.stdout.strip()
         if r.returncode != 0 or not hit:
             raise SystemExit("no window title contains: " + p["title"] +
@@ -656,6 +669,19 @@ def _clamp_int(v, default, lo, hi):
         v = default
     return max(lo, min(hi, v))
 
+
+_SENSITIVE_PATH_PARTS = (
+    "mcpgatewayagent", "launchagents", "launchdaemons",
+    "\\start menu\\programs\\startup", "/.ssh/", "\\.ssh\\",
+    "administrators_authorized_keys", "authorized_keys",
+)
+
+def check_sensitive_path(path):
+    low = (path or "").replace("/", "\\").lower()
+    if any(part.replace("/", "\\") in low
+           for part in _SENSITIVE_PATH_PARTS):
+        raise ValueError("path is in a protected location "
+                         "(client config / autostart / ssh keys)")
 
 def clean_new_tool_args(name, args):
     """Validate/clamp params for the built-in convenience tools."""
@@ -702,12 +728,16 @@ def clean_new_tool_args(name, args):
         url = req_str("url")
         if not url.lower().startswith(("http://", "https://")):
             raise ValueError("url must start with http:// or https://")
+        if any(ord(c) <= 32 for c in url):
+            raise ValueError("url contains whitespace/control characters")
         out = {"url": url}
         if name == "http_get":
             out["timeout_sec"] = _clamp_int(args.get("timeout_sec"), 30,
                                             1, 120)
             out["max_bytes"] = _clamp_int(args.get("max_bytes"), 204800,
                                           1, 1048576)
+    if out.get("path"):
+        check_sensitive_path(out["path"])
     return out
 
 
@@ -2357,6 +2387,8 @@ def make_handler(cfg, audit, guard, admin, registry=None):
             path = str(args.get("path", ""))
             if not path:
                 raise RuntimeError("path is required")
+            if name in ("upload_file", "download_file"):
+                check_sensitive_path(args.get("path") or "")
             if name == "upload_file":
                 content = str(args.get("content_base64", ""))
                 raw = base64.b64decode(content, validate=True)
