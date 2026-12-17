@@ -916,6 +916,15 @@ async function remoteCheckLag(){
     }
   }catch(e){}
 }
+function remoteEncoderTxt(enc){
+  if(!enc) return '';
+  if(enc.startsWith('native:vram:')) return '原生硬编（显卡零拷贝）';
+  if(enc.startsWith('native:hwram:')) return '原生硬编';
+  if(enc==='h264_qsv') return 'Intel 硬编（兼容模式）';
+  if(enc==='h264_nvenc') return 'NVIDIA 硬编（兼容模式）';
+  if(enc==='libx264') return '软件编码（兼容模式）';
+  return enc;
+}
 async function remoteStart(){
   const host = $('remoteHost').value;
   if(!host){ toast('先选一台电脑'); return; }
@@ -927,7 +936,7 @@ async function remoteStart(){
   const chanTxt = (s.channel==='relay443'
     ? '443 中继（这台电脑网络只放行 443，已自动切换）' : '直连')+
     ' · '+remoteTierTxt(s)+
-    (s.encoder?' · 编码 '+s.encoder:'')+
+    (s.encoder?' · 编码 '+remoteEncoderTxt(s.encoder):'')+
     (s.real_w?' · 屏幕 '+s.real_w+'×'+s.real_h:'');
   remote = {session_id:s.session_id, pc:null, queue:[], timer:null,
             real_w:s.real_w, real_h:s.real_h, tier:s.tier,

@@ -274,9 +274,6 @@ mod windows {
                 d.adapter_luid()
             );
         }
-        let (w, h) = (args.width as usize, args.height as usize);
-        let base = base_bitrate(args.width, args.height).max(1);
-        let quality = args.bitrate_kbps as f32 / base as f32;
         // Try each display: a virtual display's adapter may have
         // no hardware encoder while the physical one does.
         let mut displays: Vec<Option<Display>> =
@@ -288,6 +285,13 @@ mod windows {
             let display_name = display.name();
             let real_w = display.width();
             let real_h = display.height();
+            // Match encoder dimensions to the captured frame: VRAM
+            // zero-copy requires src rect <= dst rect, and native
+            // resolution avoids blurry downscaling.
+            let enc_w = (real_w & !1).max(2);
+            let enc_h = (real_h & !1).max(2);
+            let base = base_bitrate(enc_w as u32, enc_h as u32).max(1);
+            let quality = args.bitrate_kbps as f32 / base as f32;
             let capturer = match Capturer::new(display) {
                 Ok(c) => c,
                 Err(e) => {
@@ -296,9 +300,19 @@ mod windows {
                     continue;
                 }
             };
-            match make_encoder(&capturer, w, h, quality) {
+            match make_encoder(&capturer, enc_w, enc_h, quality) {
                 Ok((encoder, encoder_name)) => {
-                    chosen = Some((capturer, encoder, encoder_name, display_name, real_w, real_h));
+                    chosen = Some((
+                        capturer,
+                        encoder,
+                        encoder_name,
+                        display_name,
+                        real_w,
+                        real_h,
+                        enc_w,
+                        enc_h,
+                        base,
+                    ));
                     break;
                 }
                 Err(e) => {
@@ -307,7 +321,7 @@ mod windows {
                 }
             }
         }
-        let (mut capturer, mut encoder, encoder_name, _display_name, real_w, real_h) =
+        let (mut capturer, mut encoder, encoder_name, _display_name, real_w, real_h, w, h, base) =
             chosen.ok_or_else(|| {
                 anyhow::anyhow!("no display with a hardware H.264 encoder ({last_err})")
             })?;

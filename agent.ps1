@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.6.6'
+$script:ClientVersion = '0.6.7'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -1052,8 +1052,12 @@ function Start-NativeStream {
                 try {
                     $j = $line | ConvertFrom-Json
                     if ($j.event -eq 'started') {
-                        $S.Started = $true; $S.Encoder = "$($j.encoder)"
+                        $S.Encoder = "$($j.encoder)"
                         $S.Transport = "$($j.transport)"
+                        if ([int]$j.width -gt 0 -and [int]$j.height -gt 0) {
+                            $S.StreamW = [int]$j.width; $S.StreamH = [int]$j.height
+                        }
+                        $S.Started = $true
                     } elseif ($j.event -eq 'error') {
                         $S.Error = "$($j.message)"
                     } elseif ($j.event -in 'qos', 'status') {
@@ -1074,12 +1078,12 @@ function Start-NativeStream {
             $script:NativeStream = $state
             $script:StreamProc = $proc
             Write-Log ("native streamer started encoder={0} transport={1} {2}x{3}@{4} {5}k channel={6}" -f `
-                $state.Encoder, $state.Transport, $fixed[0], $fixed[1], $state.Fps, $state.Kbps, $Channel)
+                $state.Encoder, $state.Transport, $state.StreamW, $state.StreamH, $state.Fps, $state.Kbps, $Channel)
             return [ordered]@{ ok = $true; encoder = "native:$($state.Encoder)"
                 channel = $Channel; transport = $state.Transport
                 fps = $state.Fps; bitrate_kbps = $state.Kbps; tier = 0
                 gpu_path = $true; real_w = $RealW; real_h = $RealH
-                stream_w = $fixed[0]; stream_h = $fixed[1] }
+                stream_w = $state.StreamW; stream_h = $state.StreamH }
         }
         if ($proc.HasExited -or $state.Error) { break }
         Start-Sleep -Milliseconds 200
