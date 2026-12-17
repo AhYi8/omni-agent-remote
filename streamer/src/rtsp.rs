@@ -262,13 +262,23 @@ impl Publisher {
         bail!("no free UDP port pair")
     }
 
+    fn reconnect(&mut self) -> Result<()> {
+        let tcp = TcpStream::connect((self.url.host.as_str(), self.url.port))?;
+        tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
+        tcp.set_nodelay(true).ok();
+        self.tcp = tcp;
+        Ok(())
+    }
+
     fn request(
         &mut self,
         method: &str,
         body: Option<(&str, &[u8])>,
         headers: &[(&str, String)],
     ) -> Result<String> {
-        for attempt in 0..2 {
+        let mut reconnected = false;
+        let mut attempt = 0;
+        while attempt < 2 {
             self.cseq += 1;
             let uri = format!(
                 "rtsp://{}:{}{}",
@@ -294,18 +304,53 @@ impl Publisher {
                 req += &format!("Content-Type: {ct}\r\nContent-Length: {}\r\n", b.len());
             }
             req += "\r\n";
-            self.tcp.write_all(req.as_bytes())?;
-            if let Some((_, b)) = body {
-                self.tcp.write_all(b)?;
+            if let Err(e) = self.tcp.write_all(req.as_bytes()) {
+                if !reconnected {
+                    reconnected = true;
+                    eprintln!("rtsp {method} write err ({e}), reconnecting");
+                    self.reconnect()?;
+                    continue;
+                }
+                return Err(e.into());
             }
-            let resp = self.read_response()?;
+            if let Some((_, b)) = body {
+                if let Err(e) = self.tcp.write_all(b) {
+                    if !reconnected {
+                        reconnected = true;
+                        eprintln!("rtsp {method} body write err ({e}), reconnecting");
+                        self.reconnect()?;
+                        continue;
+                    }
+                    return Err(e.into());
+                }
+            }
+            let resp = match self.read_response() {
+                Ok(r) => r,
+                Err(e) if !reconnected => {
+                    reconnected = true;
+                    eprintln!("rtsp {method} read err ({e}), reconnecting");
+                    self.reconnect()?;
+                    continue;
+                }
+                Err(e) => return Err(anyhow!("RTSP {method}: {e}")),
+            };
             let status: u32 = resp
                 .split_whitespace()
                 .nth(1)
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
             if status == 401 && attempt == 0 {
-                self.auth = Some(parse_auth_challenge(&resp)?);
+                let st = parse_auth_challenge(&resp)?;
+                eprintln!("rtsp 401 on {method}, using {:?}", st);
+                self.auth = Some(st);
+                if resp
+                    .lines()
+                    .any(|l| l.to_lowercase().starts_with("connection:") && l.to_lowercase().contains("close"))
+                {
+                    reconnected = true;
+                    self.reconnect()?;
+                }
+                attempt += 1;
                 continue;
             }
             if !(200..300).contains(&status) {
@@ -478,6 +523,15 @@ fn parse_auth_challenge(resp: &str) -> Result<AuthState> {
     if challenges.is_empty() {
         bail!("401 without challenge");
     }
+    // Prefer Basic when offered: MediaMTX authMethod=http forwards
+    // plaintext user/pass to the gateway callback and cannot verify
+    // Digest hashes unless it holds the password locally.
+    if challenges
+        .iter()
+        .any(|ch| ch.to_lowercase().starts_with("basic"))
+    {
+        return Ok(AuthState::Basic);
+    }
     for ch in &challenges {
         if ch.to_lowercase().starts_with("digest") {
             let realm = extract_param(ch, "realm").unwrap_or_default();
@@ -491,12 +545,6 @@ fn parse_auth_challenge(resp: &str) -> Result<AuthState> {
                 });
             }
         }
-    }
-    if challenges
-        .iter()
-        .any(|ch| ch.to_lowercase().starts_with("basic"))
-    {
-        return Ok(AuthState::Basic);
     }
     bail!("unsupported 401 challenge: {}", challenges[0])
 }
@@ -532,20 +580,20 @@ mod tests {
     #[test]
     fn auth_basic_and_digest_multi_header() {
         let resp_both = "RTSP/1.0 401 Unauthorized\r\nCSeq: 1\r\nWWW-Authenticate: Basic realm=\"IPCAM\"\r\nWWW-Authenticate: Digest realm=\"IPCAM\", nonce=\"abc123\", qop=\"auth\"\r\n";
-        let mut st = parse_auth_challenge(resp_both).unwrap();
+        let mut st_both = parse_auth_challenge(resp_both).unwrap();
         let url = parse_rtsp_url("rtsp://publisher:secret@127.0.0.1:8554/desktop-1").unwrap();
+        assert_eq!(
+            st_both.header(&url, "ANNOUNCE", "rtsp://127.0.0.1:8554/desktop-1", 1),
+            "Basic cHVibGlzaGVyOnNlY3JldA=="
+        );
+
+        let resp_digest = "RTSP/1.0 401 Unauthorized\r\nCSeq: 1\r\nWWW-Authenticate: Digest realm=\"IPCAM\", nonce=\"abc123\", qop=\"auth\"\r\n";
+        let mut st = parse_auth_challenge(resp_digest).unwrap();
         let h1 = st.header(&url, "ANNOUNCE", "rtsp://127.0.0.1:8554/desktop-1", 2);
         assert!(h1.starts_with("Digest username=\"publisher\""));
         assert!(h1.contains("qop=auth, nc=00000001"));
         let h2 = st.header(&url, "SETUP", "rtsp://127.0.0.1:8554/desktop-1/trackID=0", 3);
         assert!(h2.contains("nc=00000002"));
         assert_ne!(h1, h2);
-
-        let resp_basic = "RTSP/1.0 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"MediaMTX\"\r\n";
-        let mut st_basic = parse_auth_challenge(resp_basic).unwrap();
-        assert_eq!(
-            st_basic.header(&url, "ANNOUNCE", "rtsp://127.0.0.1:8554/desktop-1", 1),
-            "Basic cHVibGlzaGVyOnNlY3JldA=="
-        );
     }
 }
