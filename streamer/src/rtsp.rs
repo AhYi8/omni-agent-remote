@@ -334,59 +334,6 @@ impl Publisher {
         bail!("RTSP {method} auth failed")
     }
 
-fn extract_param(line: &str, key: &str) -> Option<String> {
-    let quoted = format!("{key}=\"");
-    if let Some(rest) = line.split(&quoted).nth(1) {
-        return rest.split('"').next().map(|s| s.to_string());
-    }
-    let unquoted = format!("{key}=");
-    if let Some(rest) = line.split(&unquoted).nth(1) {
-        let val = rest.split([',', ' ', '\r']).next().unwrap_or("").trim();
-        if !val.is_empty() {
-            return Some(val.to_string());
-        }
-    }
-    None
-}
-
-fn parse_auth_challenge(resp: &str) -> Result<AuthState> {
-    let challenges: Vec<&str> = resp
-        .lines()
-        .filter_map(|l| {
-            let lower = l.to_lowercase();
-            if lower.starts_with("www-authenticate:") {
-                Some(l[17..].trim())
-            } else {
-                None
-            }
-        })
-        .collect();
-    if challenges.is_empty() {
-        bail!("401 without challenge");
-    }
-    for ch in &challenges {
-        if ch.to_lowercase().starts_with("digest") {
-            let realm = extract_param(ch, "realm").unwrap_or_default();
-            if let Some(nonce) = extract_param(ch, "nonce") {
-                return Ok(AuthState::Digest {
-                    realm,
-                    nonce,
-                    qop: extract_param(ch, "qop"),
-                    opaque: extract_param(ch, "opaque"),
-                    nc: 0,
-                });
-            }
-        }
-    }
-    if challenges
-        .iter()
-        .any(|ch| ch.to_lowercase().starts_with("basic"))
-    {
-        return Ok(AuthState::Basic);
-    }
-    bail!("unsupported 401 challenge: {}", challenges[0])
-}
-
     fn read_response(&mut self) -> Result<String> {
         let mut buf = Vec::new();
         let mut tmp = [0u8; 4096];
@@ -499,6 +446,59 @@ fn parse_auth_challenge(resp: &str) -> Result<AuthState> {
             Transport::TcpInterleaved => "tcp",
         }
     }
+}
+
+fn extract_param(line: &str, key: &str) -> Option<String> {
+    let quoted = format!("{key}=\"");
+    if let Some(rest) = line.split(&quoted).nth(1) {
+        return rest.split('"').next().map(|s| s.to_string());
+    }
+    let unquoted = format!("{key}=");
+    if let Some(rest) = line.split(&unquoted).nth(1) {
+        let val = rest.split([',', ' ', '\r']).next().unwrap_or("").trim();
+        if !val.is_empty() {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+fn parse_auth_challenge(resp: &str) -> Result<AuthState> {
+    let challenges: Vec<&str> = resp
+        .lines()
+        .filter_map(|l| {
+            let lower = l.to_lowercase();
+            if lower.starts_with("www-authenticate:") {
+                Some(l[17..].trim())
+            } else {
+                None
+            }
+        })
+        .collect();
+    if challenges.is_empty() {
+        bail!("401 without challenge");
+    }
+    for ch in &challenges {
+        if ch.to_lowercase().starts_with("digest") {
+            let realm = extract_param(ch, "realm").unwrap_or_default();
+            if let Some(nonce) = extract_param(ch, "nonce") {
+                return Ok(AuthState::Digest {
+                    realm,
+                    nonce,
+                    qop: extract_param(ch, "qop"),
+                    opaque: extract_param(ch, "opaque"),
+                    nc: 0,
+                });
+            }
+        }
+    }
+    if challenges
+        .iter()
+        .any(|ch| ch.to_lowercase().starts_with("basic"))
+    {
+        return Ok(AuthState::Basic);
+    }
+    bail!("unsupported 401 challenge: {}", challenges[0])
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
