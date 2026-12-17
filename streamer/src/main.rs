@@ -175,17 +175,33 @@ mod windows {
     use std::time::Duration as StdDuration;
 
     pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
-        let display = Display::primary()?;
+        // scrap's Display::primary() is unimplemented upstream
+        // (always NotFound "entity not found"); RustDesk itself
+        // enumerates Display::all() and picks is_primary().
+        let mut displays = Display::all()
+            .map_err(|e| anyhow::anyhow!("enumerate displays (Display::all): {e}"))?;
+        if displays.is_empty() {
+            anyhow::bail!("enumerate displays: no displays found");
+        }
+        let idx = displays.iter().position(|d| d.is_primary()).unwrap_or(0);
+        let display = displays.remove(idx);
+        let display_name = display.name();
         let real_w = display.width();
         let real_h = display.height();
-        let mut capturer = Capturer::new(display)?;
+        let mut capturer = Capturer::new(display).map_err(|e| {
+            anyhow::anyhow!(
+                "create capturer for display {display_name} ({real_w}x{real_h}): {e}"
+            )
+        })?;
         // Encode at the requested size; scrap converts/scales via
         // the YUV conversion path. VRAM keeps frames on the GPU.
         let (w, h) = (args.width as usize, args.height as usize);
         let base = base_bitrate(args.width, args.height).max(1);
         let quality = args.bitrate_kbps as f32 / base as f32;
-        let (mut encoder, encoder_name) = make_encoder(&capturer, w, h, quality)?;
-        let mut publisher = rtsp::Publisher::connect(&args.rtsp_url, args.prefer_udp)?;
+        let (mut encoder, encoder_name) = make_encoder(&capturer, w, h, quality)
+            .map_err(|e| anyhow::anyhow!("create encoder {w}x{h} on {display_name}: {e:#}"))?;
+        let mut publisher = rtsp::Publisher::connect(&args.rtsp_url, args.prefer_udp)
+            .map_err(|e| anyhow::anyhow!("rtsp publish connect: {e:#}"))?;
         let mut qos = qos::Qos::new(
             args.bitrate_kbps,
             args.fps,
@@ -295,37 +311,53 @@ mod windows {
     ) -> anyhow::Result<(Encoder, String)> {
         use scrap::CodecFormat;
         // VRAM zero-copy first (dell-class old CPU), then HW RAM.
-        // No software fallback here: agent.ps1 falls back to the
-        // ffmpeg pipeline if we exit with an error.
-        if let Some(feature) = VRamEncoder::try_get(&capturer.device(), CodecFormat::H264) {
-            let name = format!("vram:{:?}", feature.driver);
-            let cfg = EncoderCfg::VRAM(scrap::vram::VRamEncoderConfig {
-                device: capturer.device(),
-                width: w,
-                height: h,
-                quality,
-                feature,
-                keyframe_interval: Some(240),
-            });
-            match Encoder::new(cfg, false) {
-                Ok(enc) => return Ok((enc, name)),
-                Err(e) => log::warn!("vram encoder failed, trying hwram: {e}"),
+        // scrap has no software H.264 encoder (VPX only, not
+        // browser-playable), so agent.ps1's ffmpeg pipeline is
+        // the software fallback if both hardware paths fail.
+        let mut errors: Vec<String> = Vec::new();
+        match VRamEncoder::try_get(&capturer.device(), CodecFormat::H264) {
+            Some(feature) => {
+                let name = format!("vram:{:?}", feature.driver);
+                let cfg = EncoderCfg::VRAM(scrap::vram::VRamEncoderConfig {
+                    device: capturer.device(),
+                    width: w,
+                    height: h,
+                    quality,
+                    feature,
+                    keyframe_interval: Some(240),
+                });
+                match Encoder::new(cfg, false) {
+                    Ok(enc) => return Ok((enc, name)),
+                    Err(e) => {
+                        log::warn!("vram encoder {name} failed, trying hwram: {e}");
+                        errors.push(format!("{name}: {e}"));
+                    }
+                }
             }
+            None => errors.push("vram: no H.264 feature on capture adapter".into()),
         }
-        if let Some(hw) = HwRamEncoder::try_get(CodecFormat::H264) {
-            let name = format!("hwram:{}", hw.name);
-            let cfg = EncoderCfg::HWRAM(scrap::hwcodec::HwRamEncoderConfig {
-                name: hw.name,
-                mc_name: hw.mc_name,
-                width: w,
-                height: h,
-                quality,
-                keyframe_interval: Some(240),
-            });
-            let enc = Encoder::new(cfg, false)?;
-            return Ok((enc, name));
+        match HwRamEncoder::try_get(CodecFormat::H264) {
+            Some(hw) => {
+                let name = format!("hwram:{}", hw.name);
+                let cfg = EncoderCfg::HWRAM(scrap::hwcodec::HwRamEncoderConfig {
+                    name: hw.name,
+                    mc_name: hw.mc_name,
+                    width: w,
+                    height: h,
+                    quality,
+                    keyframe_interval: Some(240),
+                });
+                match Encoder::new(cfg, false) {
+                    Ok(enc) => return Ok((enc, name)),
+                    Err(e) => errors.push(format!("{name}: {e}")),
+                }
+            }
+            None => errors.push("hwram: no hardware H.264 encoder found".into()),
         }
-        anyhow::bail!("no hardware H.264 encoder (VRAM/HWRAM) available")
+        anyhow::bail!(
+            "no hardware H.264 encoder available ({})",
+            errors.join("; ")
+        )
     }
 }
 
