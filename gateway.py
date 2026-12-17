@@ -36,6 +36,8 @@ SUPPORTED_PROTOCOLS = {"2025-06-18", "2025-03-26", "2024-11-05"}
 READONLY_TOOLS = {
     "ControlStatus", "DisplayInventory", "Snapshot", "Screenshot",
     "Scrape", "Wait", "WaitFor", "gateway_status", "list_devices",
+    "list_dir", "read_file", "search_files", "system_info",
+    "list_processes", "list_windows",
 }
 DEVICE_ID_PROP = {
     "type": "string",
@@ -44,14 +46,21 @@ DEVICE_ID_PROP = {
         "(see list_devices). Omit to use the owner's default device."),
 }
 TOOL_GROUPS = {
-    "desktop": None,  # Windows-MCP desktop tools (everything not local)
-    "command": {"ssh_exec"},
-    "files": {"upload_file", "download_file"},
+    "desktop": {"list_windows", "focus_window", "open_url"},
+    "command": {"ssh_exec", "system_info", "list_processes", "http_get"},
+    "files": {"upload_file", "download_file", "list_dir", "read_file",
+              "write_file", "search_files"},
     "dsh": {"dsh"},
     "system": {"gateway_status", "list_devices"},
 }
 LOCAL_TOOL_NAMES = {"Drag", "ssh_exec", "gateway_status", "upload_file",
-                    "download_file", "list_devices", "dsh"}
+                    "download_file", "list_devices", "dsh",
+                    "list_dir", "read_file", "write_file", "search_files",
+                    "system_info", "list_processes", "list_windows",
+                    "focus_window", "open_url", "http_get"}
+NEW_TOOL_NAMES = {"list_dir", "read_file", "write_file", "search_files",
+                  "system_info", "list_processes", "list_windows",
+                  "focus_window", "open_url", "http_get"}
 
 
 def tool_group(name):
@@ -203,9 +212,519 @@ LOCAL_TOOLS = [
         ),
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "list_dir",
+        "description": "List a directory on the PC: name, type (file/dir), "
+                       "size and modified time for each entry. Prefer this "
+                       "over writing a shell script to explore files.",
+        "inputSchema": {"type": "object", "properties": {
+            "path": {"type": "string",
+                     "description": "Directory path; omit for home dir"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 200,
+                      "default": 200},
+            "device_id": DEVICE_ID_PROP}},
+    },
+    {
+        "name": "read_file",
+        "description": "Read a text file on the PC (first max_bytes, "
+                       "default 200KB, max 1MB). For binary files use "
+                       "download_file instead.",
+        "inputSchema": {"type": "object", "properties": {
+            "path": {"type": "string"},
+            "max_bytes": {"type": "integer", "minimum": 1,
+                          "maximum": 1048576, "default": 204800},
+            "device_id": DEVICE_ID_PROP}, "required": ["path"]},
+    },
+    {
+        "name": "write_file",
+        "description": "Write text to a file on the PC (UTF-8, parent dirs "
+                       "created). Set append=true to append instead of "
+                       "overwriting.",
+        "inputSchema": {"type": "object", "properties": {
+            "path": {"type": "string"},
+            "content": {"type": "string"},
+            "append": {"type": "boolean", "default": False},
+            "device_id": DEVICE_ID_PROP},
+            "required": ["path", "content"]},
+    },
+    {
+        "name": "search_files",
+        "description": "Search files under a directory by filename wildcard "
+                       "(e.g. *.log) and optionally a keyword contained "
+                       "in the file. Returns matching paths.",
+        "inputSchema": {"type": "object", "properties": {
+            "path": {"type": "string",
+                     "description": "Root directory; omit for home dir"},
+            "pattern": {"type": "string", "default": "*",
+                        "description": "Filename wildcard, e.g. *.txt"},
+            "keyword": {"type": "string",
+                        "description": "Only files containing this text"},
+            "max_depth": {"type": "integer", "minimum": 0, "maximum": 10,
+                          "default": 5},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 200,
+                      "default": 200},
+            "device_id": DEVICE_ID_PROP}},
+    },
+    {
+        "name": "system_info",
+        "description": "System summary of the PC in one call: OS, CPU, "
+                       "memory, disks, uptime, hostname, user.",
+        "inputSchema": {"type": "object",
+                        "properties": {"device_id": DEVICE_ID_PROP}},
+    },
+    {
+        "name": "list_processes",
+        "description": "List running processes on the PC sorted by CPU "
+                       "time: pid, name, cpu seconds, memory MB.",
+        "inputSchema": {"type": "object", "properties": {
+            "limit": {"type": "integer", "minimum": 1, "maximum": 200,
+                      "default": 50},
+            "device_id": DEVICE_ID_PROP}},
+    },
+    {
+        "name": "list_windows",
+        "description": "List visible windows on the PC: title, pid and "
+                       "position/size (Windows; on macOS titles per app).",
+        "inputSchema": {"type": "object", "properties": {
+            "limit": {"type": "integer", "minimum": 1, "maximum": 200,
+                      "default": 200},
+            "device_id": DEVICE_ID_PROP}},
+    },
+    {
+        "name": "focus_window",
+        "description": "Bring the window whose title contains the given "
+                       "text to the foreground.",
+        "inputSchema": {"type": "object", "properties": {
+            "title": {"type": "string",
+                      "description": "Substring of the window title"},
+            "device_id": DEVICE_ID_PROP}, "required": ["title"]},
+    },
+    {
+        "name": "open_url",
+        "description": "Open an http(s) URL in the PC's default browser.",
+        "inputSchema": {"type": "object", "properties": {
+            "url": {"type": "string"},
+            "device_id": DEVICE_ID_PROP}, "required": ["url"]},
+    },
+    {
+        "name": "http_get",
+        "description": "HTTP GET from the PC itself (reaches intranet "
+                       "services): returns status code, response headers "
+                       "and body (truncated).",
+        "inputSchema": {"type": "object", "properties": {
+            "url": {"type": "string"},
+            "timeout_sec": {"type": "integer", "minimum": 1,
+                            "maximum": 120, "default": 30},
+            "max_bytes": {"type": "integer", "minimum": 1,
+                          "maximum": 1048576, "default": 204800},
+            "device_id": DEVICE_ID_PROP}, "required": ["url"]},
+    },
 ]
 MAX_BODY = 14 * 1024 * 1024
 MAX_OUTPUT = 200 * 1024
+# --- built-in convenience tools (list_dir etc.) ---------------------------
+# Implemented as generated scripts sent over the existing exec RPC, so no
+# client update is needed. User parameters travel as base64 JSON inside
+# the script: the only interpolated value is base64 (safe charset), so
+# paths/URLs/titles cannot inject shell code.
+
+_PS_HEADER = ("$ErrorActionPreference='Stop'; "
+              "$p=[Text.Encoding]::UTF8.GetString("
+              "[Convert]::FromBase64String('__PARAMS_B64__'))"
+              " | ConvertFrom-Json; ")
+
+_PS_BODIES = {
+    "list_dir": r"""
+$path = if ($p.path) { $p.path } else { $env:USERPROFILE }
+$items = @(Get-ChildItem -LiteralPath $path -Force | Sort-Object Name |
+  Select-Object -First $p.limit | ForEach-Object {
+    [ordered]@{name=$_.Name
+      type=$(if ($_.PSIsContainer) {'dir'} else {'file'})
+      size=$(if ($_.PSIsContainer) {$null} else {$_.Length})
+      modified=$_.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')} })
+[ordered]@{path=$path; count=$items.Count; entries=$items} |
+  ConvertTo-Json -Depth 4
+""",
+    "read_file": r"""
+$fs = [IO.File]::OpenRead($p.path)
+try {
+  $buf = New-Object byte[] $p.max_bytes
+  $n = $fs.Read($buf, 0, $p.max_bytes); $total = $fs.Length
+} finally { $fs.Dispose() }
+$text = [Text.Encoding]::UTF8.GetString($buf, 0, $n)
+"[file: $($p.path) size=$total bytes, showing first $n]`n$text"
+""",
+    "write_file": r"""
+$dir = Split-Path -Parent $p.path
+if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+  New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+$enc = New-Object Text.UTF8Encoding($false)
+if ($p.append) { [IO.File]::AppendAllText($p.path, $p.content, $enc) }
+else { [IO.File]::WriteAllText($p.path, $p.content, $enc) }
+"written: $($p.path) ($([Text.Encoding]::UTF8.GetByteCount($p.content)) bytes$(if ($p.append) {', appended'}))"
+""",
+    "search_files": r"""
+$root = if ($p.path) { $p.path } else { $env:USERPROFILE }
+$found = @()
+Get-ChildItem -LiteralPath $root -Recurse -Depth $p.max_depth -File -Force `
+    -ErrorAction SilentlyContinue |
+  Where-Object { $_.Name -like $p.pattern } | ForEach-Object {
+    if ($found.Count -ge $p.limit) { return }
+    if ($p.keyword) {
+      $m = Select-String -LiteralPath $_.FullName -SimpleMatch `
+             -Pattern $p.keyword -List -ErrorAction SilentlyContinue
+      if (-not $m) { return } }
+    $found += [ordered]@{path=$_.FullName; size=$_.Length
+      modified=$_.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')} }
+[ordered]@{root=$root; count=$found.Count; files=$found} |
+  ConvertTo-Json -Depth 4
+""",
+    "system_info": r"""
+$os = Get-CimInstance Win32_OperatingSystem
+$cs = Get-CimInstance Win32_ComputerSystem
+$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+$disks = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' |
+  ForEach-Object { [ordered]@{drive=$_.DeviceID
+    size_gb=[math]::Round($_.Size/1GB,1)
+    free_gb=[math]::Round($_.FreeSpace/1GB,1)} })
+[ordered]@{hostname=$env:COMPUTERNAME; user=$env:USERNAME
+  os=$os.Caption; os_version=$os.Version; cpu=$cpu.Name.Trim()
+  cpu_cores=$cpu.NumberOfCores
+  ram_total_gb=[math]::Round($cs.TotalPhysicalMemory/1GB,1)
+  ram_free_gb=[math]::Round($os.FreePhysicalMemory/1MB,1)
+  uptime_hours=[math]::Round(((Get-Date)-$os.LastBootUpTime).TotalHours,1)
+  disks=$disks} | ConvertTo-Json -Depth 4
+""",
+    "list_processes": r"""
+$procs = @(Get-Process | Sort-Object CPU -Descending |
+  Select-Object -First $p.limit | ForEach-Object {
+    [ordered]@{pid=$_.Id; name=$_.ProcessName
+      cpu_sec=$(if ($null -eq $_.CPU) {0} else {[math]::Round($_.CPU,1)})
+      mem_mb=[math]::Round($_.WorkingSet64/1MB,1)} })
+[ordered]@{count=$procs.Count; processes=$procs} | ConvertTo-Json -Depth 3
+""",
+    "list_windows": r"""
+Add-Type -Namespace W -Name U2 -MemberDefinition '[DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr l); public delegate bool EnumWindowsProc(IntPtr h, IntPtr l); [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h); [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int n); [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); public struct RECT{public int L,T,R,B;}'
+$global:gwWins = @(); $global:gwFg = [W.U2]::GetForegroundWindow()
+$cb = [W.U2+EnumWindowsProc]{ param($h, $l)
+  if ([W.U2]::IsWindowVisible($h)) {
+    $sb = New-Object Text.StringBuilder 512
+    [void][W.U2]::GetWindowText($h, $sb, 512)
+    $title = $sb.ToString()
+    if ($title) {
+      $r = New-Object W.U2+RECT
+      [void][W.U2]::GetWindowRect($h, [ref]$r)
+      $wpid = 0; [void][W.U2]::GetWindowThreadProcessId($h, [ref]$wpid)
+      $global:gwWins += [ordered]@{title=$title; pid=[int]$wpid
+        x=$r.L; y=$r.T; w=$r.R-$r.L; h=$r.B-$r.T
+        foreground=($h -eq $global:gwFg)} } }
+  return $true }
+[void][W.U2]::EnumWindows($cb, [IntPtr]::Zero)
+$wins = @($global:gwWins | Select-Object -First $p.limit)
+[ordered]@{count=$wins.Count; windows=$wins} | ConvertTo-Json -Depth 3
+Remove-Variable -Name gwWins, gwFg -Scope Global -ErrorAction SilentlyContinue
+""",
+    "focus_window": r"""
+Add-Type -Namespace W -Name U3 -MemberDefinition '[DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr l); public delegate bool EnumWindowsProc(IntPtr h, IntPtr l); [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h); [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int n); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd); [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);'
+$global:gwHit = $null; $global:gwTitle = ''
+$cb = [W.U3+EnumWindowsProc]{ param($h, $l)
+  if (-not $global:gwHit -and [W.U3]::IsWindowVisible($h)) {
+    $sb = New-Object Text.StringBuilder 512
+    [void][W.U3]::GetWindowText($h, $sb, 512)
+    $title = $sb.ToString()
+    if ($title -and $title.IndexOf($p.title,
+        [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+      $global:gwHit = $h; $global:gwTitle = $title } }
+  return $true }
+[void][W.U3]::EnumWindows($cb, [IntPtr]::Zero)
+if (-not $global:gwHit) { throw "no window title contains: $($p.title)" }
+if ([W.U3]::IsIconic($global:gwHit)) {
+  [void][W.U3]::ShowWindow($global:gwHit, 9) }
+[void][W.U3]::SetForegroundWindow($global:gwHit)
+"focused: $global:gwTitle"
+Remove-Variable -Name gwHit, gwTitle -Scope Global -ErrorAction SilentlyContinue
+""",
+    "open_url": r"""
+Start-Process $p.url
+"opened: $($p.url)"
+""",
+    "http_get": r"""
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+try {
+  $r = Invoke-WebRequest -Uri $p.url -UseBasicParsing `
+         -TimeoutSec $p.timeout_sec -MaximumRedirection 5
+  $status = [int]$r.StatusCode; $headers = $r.Headers; $body = $r.Content
+} catch {
+  if ($_.Exception.Response) {
+    $resp = $_.Exception.Response
+    $status = [int]$resp.StatusCode; $headers = @{}
+    foreach ($k in $resp.Headers.AllKeys) { $headers[$k] = $resp.Headers[$k] }
+    $sr = New-Object IO.StreamReader($resp.GetResponseStream())
+    $body = $sr.ReadToEnd()
+  } else { throw } }
+if ($body -is [byte[]]) { $body = [Text.Encoding]::UTF8.GetString($body) }
+$htext = ($headers.GetEnumerator() | ForEach-Object {
+  "$($_.Key): $($_.Value -join ', ')" }) -join "`n"
+if ($body.Length -gt $p.max_bytes) {
+  $body = $body.Substring(0, $p.max_bytes) + "`n...[truncated]" }
+"status: $status`n--- headers ---`n$htext`n--- body ---`n$body"
+""",
+}
+
+_MAC_SCRIPT = r'''
+import base64, fnmatch, json, os, platform, shutil, subprocess, sys
+import urllib.error, urllib.request
+from pathlib import Path
+p = json.loads(base64.b64decode("__PARAMS_B64__").decode())
+tool = p.pop("_tool")
+home = str(Path.home())
+
+def out(obj):
+    print(json.dumps(obj, ensure_ascii=False, indent=1))
+
+if tool == "list_dir":
+    path = p.get("path") or home
+    entries = []
+    for e in sorted(os.scandir(path), key=lambda x: x.name.lower()):
+        try:
+            st = e.stat()
+            entries.append({"name": e.name,
+                            "type": "dir" if e.is_dir() else "file",
+                            "size": None if e.is_dir() else st.st_size,
+                            "modified": __import__("time").strftime(
+                                "%Y-%m-%d %H:%M:%S",
+                                __import__("time").localtime(st.st_mtime))})
+        except OSError:
+            continue
+        if len(entries) >= p["limit"]:
+            break
+    out({"path": path, "count": len(entries), "entries": entries})
+elif tool == "read_file":
+    data = Path(p["path"]).read_bytes()
+    shown = data[:p["max_bytes"]]
+    print(f"[file: {p['path']} size={len(data)} bytes, "
+          f"showing first {len(shown)}]")
+    sys.stdout.write(shown.decode("utf-8", "replace"))
+elif tool == "write_file":
+    fp = Path(p["path"])
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    mode = "a" if p.get("append") else "w"
+    with fp.open(mode, encoding="utf-8") as f:
+        f.write(p["content"])
+    print(f"written: {p['path']} "
+          f"({len(p['content'].encode())} bytes"
+          f"{', appended' if p.get('append') else ''})")
+elif tool == "search_files":
+    root = p.get("path") or home
+    found = []
+    import time as _time
+    _deadline = _time.time() + 20
+    for dirpath, dirnames, filenames in os.walk(root):
+        if _time.time() > _deadline:
+            break
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")
+                       and d not in ("Library", "node_modules", ".git")]
+        depth = dirpath[len(root.rstrip("/")):].count(os.sep)
+        if depth >= p["max_depth"]:
+            dirnames[:] = []
+        for fn in filenames:
+            if _time.time() > _deadline:
+                break
+            if len(found) >= p["limit"]:
+                break
+            if not fnmatch.fnmatch(fn, p["pattern"]):
+                continue
+            fp = Path(dirpath) / fn
+            if p.get("keyword"):
+                try:
+                    if fp.stat().st_size > 5 * 1024 * 1024:
+                        continue
+                    if p["keyword"] not in fp.read_text(
+                            encoding="utf-8", errors="ignore"):
+                        continue
+                except OSError:
+                    continue
+            try:
+                st = fp.stat()
+            except OSError:
+                continue
+            found.append({"path": str(fp), "size": st.st_size})
+        if len(found) >= p["limit"]:
+            break
+    out({"root": root, "count": len(found), "files": found})
+elif tool == "system_info":
+    def sh(*cmd):
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=10).stdout.strip()
+        except Exception:
+            return ""
+    mem = sh("sysctl", "-n", "hw.memsize")
+    disk = shutil.disk_usage("/")
+    out({"hostname": platform.node(), "user": os.environ.get("USER", ""),
+         "os": "macOS " + platform.mac_ver()[0],
+         "cpu": sh("sysctl", "-n", "machdep.cpu.brand_string"),
+         "cpu_cores": os.cpu_count(),
+         "ram_total_gb": round(int(mem) / 1e9, 1) if mem.isdigit() else None,
+         "disk_root_size_gb": round(disk.total / 1e9, 1),
+         "disk_root_free_gb": round(disk.free / 1e9, 1),
+         "uptime": sh("uptime")})
+elif tool == "list_processes":
+    raw = subprocess.run(["ps", "-Ao", "pid=,pcpu=,rss=,comm="],
+                         capture_output=True, text=True, timeout=15).stdout
+    procs = []
+    for line in raw.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) < 4:
+            continue
+        try:
+            procs.append({"pid": int(parts[0]),
+                          "cpu_percent": float(parts[1]),
+                          "mem_mb": round(int(parts[2]) / 1024, 1),
+                          "name": parts[3]})
+        except ValueError:
+            continue
+    procs.sort(key=lambda x: -x["cpu_percent"])
+    out(procs[:p["limit"]])
+elif tool in ("list_windows", "focus_window"):
+    if tool == "list_windows":
+        script = ('tell application "System Events"\n set out to ""\n'
+                  ' repeat with proc in (every process whose '
+                  'background only is false)\n'
+                  '  repeat with w in (windows of proc)\n'
+                  '   set out to out & (name of proc) & "|" & '
+                  '(name of w) & linefeed\n  end repeat\n end repeat\n'
+                  ' return out\nend tell')
+        try:
+            r = subprocess.run(["osascript", "-e", script],
+                               capture_output=True, text=True, timeout=8)
+        except subprocess.TimeoutExpired:
+            raise SystemExit("list_windows timed out (Accessibility "
+                             "permission prompt on the Mac?)")
+        if r.returncode != 0:
+            raise SystemExit("list_windows failed (Accessibility "
+                             "permission?): " + r.stderr.strip())
+        wins = [{"app": a, "title": t} for a, _, t in
+                (ln.partition("|") for ln in r.stdout.splitlines() if ln)]
+        out(wins[:p["limit"]])
+    else:
+        script = ('tell application "System Events"\n'
+                  ' repeat with proc in (every process whose '
+                  'background only is false)\n'
+                  '  repeat with w in (windows of proc)\n'
+                  '   if (name of w) contains ' + json.dumps(p["title"], ensure_ascii=False) +
+                  ' then\n    set frontmost of proc to true\n'
+                  '    return (name of proc) & "|" & (name of w)\n'
+                  '   end if\n  end repeat\n end repeat\n'
+                  ' return ""\nend tell')
+        r = subprocess.run(["osascript", "-e", script],
+                           capture_output=True, text=True, timeout=8)
+        hit = r.stdout.strip()
+        if r.returncode != 0 or not hit:
+            raise SystemExit("no window title contains: " + p["title"] +
+                             (" (" + r.stderr.strip() + ")"
+                              if r.stderr.strip() else ""))
+        print("focused: " + hit)
+elif tool == "open_url":
+    subprocess.run(["open", p["url"]], check=True, timeout=15)
+    print("opened: " + p["url"])
+elif tool == "http_get":
+    req = urllib.request.Request(
+        p["url"], headers={"User-Agent": "win-agent-remote http_get"})
+    try:
+        resp = urllib.request.urlopen(req, timeout=p["timeout_sec"])
+        status, headers = resp.status, resp.headers
+        body = resp.read(p["max_bytes"] + 1)
+    except urllib.error.HTTPError as e:
+        status, headers = e.code, e.headers
+        body = e.read(p["max_bytes"] + 1)
+    text = body[:p["max_bytes"]].decode("utf-8", "replace")
+    if len(body) > p["max_bytes"]:
+        text += "\n...[truncated]"
+    htext = "\n".join(f"{k}: {v}" for k, v in headers.items())
+    print(f"status: {status}\n--- headers ---\n{htext}\n"
+          f"--- body ---\n{text}")
+else:
+    raise SystemExit("unknown tool " + tool)
+'''
+
+
+def _clamp_int(v, default, lo, hi):
+    try:
+        v = int(v)
+    except (TypeError, ValueError):
+        v = default
+    return max(lo, min(hi, v))
+
+
+def clean_new_tool_args(name, args):
+    """Validate/clamp params for the built-in convenience tools."""
+    out = {}
+    def req_str(key):
+        v = args.get(key)
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError(f"{key} is required")
+        return v
+    def opt_str(key, default=""):
+        v = args.get(key)
+        return v if isinstance(v, str) and v else default
+    if name == "list_dir":
+        out = {"path": opt_str("path"),
+               "limit": _clamp_int(args.get("limit"), 200, 1, 200)}
+    elif name == "read_file":
+        out = {"path": req_str("path"),
+               "max_bytes": _clamp_int(args.get("max_bytes"), 204800,
+                                       1, 1048576)}
+    elif name == "write_file":
+        content = args.get("content")
+        if not isinstance(content, str):
+            raise ValueError("content is required")
+        if len(content.encode()) > 1048576:
+            raise ValueError("content too large (max 1MB; "
+                             "use upload_file for bigger)")
+        out = {"path": req_str("path"), "content": content,
+               "append": bool(args.get("append"))}
+    elif name == "search_files":
+        out = {"path": opt_str("path"),
+               "pattern": opt_str("pattern", "*"),
+               "keyword": opt_str("keyword"),
+               "max_depth": _clamp_int(args.get("max_depth"), 5, 0, 10),
+               "limit": _clamp_int(args.get("limit"), 200, 1, 200)}
+    elif name == "system_info":
+        out = {}
+    elif name == "list_processes":
+        out = {"limit": _clamp_int(args.get("limit"), 50, 1, 200)}
+    elif name == "list_windows":
+        out = {"limit": _clamp_int(args.get("limit"), 200, 1, 200)}
+    elif name == "focus_window":
+        out = {"title": req_str("title")}
+    elif name in ("open_url", "http_get"):
+        url = req_str("url")
+        if not url.lower().startswith(("http://", "https://")):
+            raise ValueError("url must start with http:// or https://")
+        out = {"url": url}
+        if name == "http_get":
+            out["timeout_sec"] = _clamp_int(args.get("timeout_sec"), 30,
+                                            1, 120)
+            out["max_bytes"] = _clamp_int(args.get("max_bytes"), 204800,
+                                          1, 1048576)
+    return out
+
+
+def new_tool_command(name, params, os_name):
+    """Build the exec command for a convenience tool on the target OS."""
+    payload = dict(params)
+    if os_name == "macos":
+        payload["_tool"] = name
+        b64 = base64.b64encode(
+            json.dumps(payload, ensure_ascii=False).encode()).decode()
+        script = _MAC_SCRIPT.replace("__PARAMS_B64__", b64)
+        return "python3 - <<'PYEOF'\n" + script + "\nPYEOF", "zsh"
+    b64 = base64.b64encode(
+        json.dumps(payload, ensure_ascii=False).encode()).decode()
+    return _PS_HEADER.replace("__PARAMS_B64__", b64) + _PS_BODIES[name], \
+        "powershell"
+
 
 
 STATE_LOCK = threading.RLock()
@@ -292,7 +811,7 @@ def summarize_args(tool, args):
         return {}
     out = {}
     for k, v in args.items():
-        if k in ("text", "content_base64", "message") or (
+        if k in ("text", "content_base64", "message", "content") or (
                 tool in ("Type", "Clipboard", "MultiEdit")
                 and isinstance(v, str)):
             out[k] = f"<{len(str(v))} chars>"
@@ -533,9 +1052,10 @@ class WSConnection:
 class AgentHost:
     """One connected PC agent; RPC over its WebSocket."""
 
-    def __init__(self, record, ws):
+    def __init__(self, record, ws, os_name=None):
         self.record = record
         self.ws = ws
+        self.os = os_name or record.get("os") or "windows"
         self.pending = {}
         self.lock = threading.Lock()
         self._id = 0
@@ -709,8 +1229,10 @@ class HostRegistry:
                     h["services"] = services if isinstance(services, list) else []
             self._save(self.cfg.hosts_file, records)
 
-    def attach(self, record, ws, services=None):
-        agent = AgentHost(record, ws)
+    def attach(self, record, ws, services=None, os_name=None):
+        os_name = os_name if os_name in ("macos", "windows") else \
+            (record.get("os") or "windows")
+        agent = AgentHost(record, ws, os_name)
         with self.lock:
             old = self.online.get(record["id"])
             self.online[record["id"]] = agent
@@ -719,6 +1241,7 @@ class HostRegistry:
                 if h["id"] == record["id"]:
                     h["last_seen"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
                     h["services"] = services if isinstance(services, list) else ([services] if services else [])
+                    h["os"] = os_name
             self._save(self.cfg.hosts_file, records)
         if old:
             old.ws.close()
@@ -821,6 +1344,7 @@ class HostRegistry:
                 "online": agent is not None,
                 "disabled": bool(h.get("disabled")),
                 "services": h.get("services", []),
+                "os": h.get("os") or "windows",
                 "connected_sec": (round(time.time() - agent.connected_at)
                                   if agent else None),
             })
@@ -1184,7 +1708,8 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                     ws.send_json({"type": "error",
                                   "message": "expected hello or enroll"})
                     return
-                agent = registry.attach(record, ws, hello.get("services") or [])
+                agent = registry.attach(record, ws, hello.get("services") or [],
+                                        hello.get("os"))
                 audit.write({"event": "host_connected", "ip": ip,
                              "host": record["name"]})
                 registry.notify("host_connected", host=record["name"], ip=ip)
@@ -1922,8 +2447,8 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                             "online": h["online"],
                             "disabled": h.get("disabled", False),
                             "services": h.get("services", []),
+                            "os": h.get("os") or "windows",
                             "is_default": default == h["name"],
-                            "services": h.get("services", []),
                         })
                     result = {"content": [{"type": "text", "text": json.dumps(
                         {"default_device": default, "devices": devices},
@@ -1998,6 +2523,25 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                                 result = {"content": [{"type": "text", "text":
                                     f"Dragged from ({x1},{y1}) to ({x2},{y2})."}],
                                     "isError": False}
+                elif name in NEW_TOOL_NAMES:
+                    agent = self._agent(host_name)
+                    params = clean_new_tool_args(name, args)
+                    command, shell = new_tool_command(
+                        name, params, getattr(agent, "os", "windows"))
+                    timeout = 60
+                    if name == "search_files":
+                        timeout = 120
+                    elif name == "http_get":
+                        timeout = params["timeout_sec"] + 15
+                    result = agent.call("exec", {
+                        "command": command, "shell": shell,
+                        "timeout_sec": timeout, "timeout": timeout},
+                        timeout=timeout + 30)
+                    for part in result.get("content", []):
+                        if part.get("type") == "text" and \
+                                len(part.get("text", "")) > MAX_OUTPUT:
+                            part["text"] = part["text"][:MAX_OUTPUT] + \
+                                "\n...[truncated]"
                 elif name == "ssh_exec":
                     result = self._agent(host_name).call(
                         "exec", args, timeout=330)

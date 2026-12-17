@@ -354,9 +354,13 @@ function renderTokens(){
 const ALL_TOOLS = ['Snapshot','Screenshot','Click','Drag','Type','Scroll','Move',
   'Shortcut','Wait','WaitFor','Scrape','MultiSelect','MultiEdit','Clipboard',
   'App','Process','Notification','ControlStatus','DisplayInventory',
-  'ssh_exec','gateway_status','upload_file','download_file','list_devices','dsh'];
+  'ssh_exec','gateway_status','upload_file','download_file','list_devices','dsh',
+  'list_dir','read_file','write_file','search_files','system_info',
+  'list_processes','list_windows','focus_window','open_url','http_get'];
 const READONLY_SET = ['ControlStatus','DisplayInventory','Snapshot',
-  'Screenshot','Scrape','Wait','WaitFor','gateway_status','list_devices'];
+  'Screenshot','Scrape','Wait','WaitFor','gateway_status','list_devices',
+  'list_dir','read_file','search_files','system_info','list_processes',
+  'list_windows'];
 const TOOL_GROUPS = {desktop:'桌面',command:'命令',files:'文件',dsh:'DSH',system:'系统'};
 const TOOL_LABELS = {
   Snapshot:'看屏幕（界面元素）', Screenshot:'截屏', Click:'点击鼠标',
@@ -369,6 +373,11 @@ const TOOL_LABELS = {
   DisplayInventory:'查看显示器信息', ssh_exec:'执行命令（最高权限）', dsh:'指挥本机 DSH Agent',
   gateway_status:'查看网关状态', upload_file:'上传文件到电脑',
   download_file:'从电脑下载文件', list_devices:'列出设备',
+  list_dir:'列目录', read_file:'读文本文件', write_file:'写文本文件',
+  search_files:'搜索文件', system_info:'查看系统信息',
+  list_processes:'查看进程列表', list_windows:'查看窗口列表',
+  focus_window:'切换到指定窗口', open_url:'用浏览器打开网址',
+  http_get:'从电脑访问网址（测内网）',
 };
 let cfgTokenName = '';
 function cfgToolsPreset(kind){
@@ -546,7 +555,10 @@ function renderAccess(){
   滑动手势，传 from/to 两点坐标）+ ssh_exec（跑 PowerShell/cmd 命令）
   + gateway_status + list_devices
   + upload_file / download_file（base64 传文件，单文件上限 10MB，
-  download_file 返回 1 小时有效的直链）。
+  download_file 返回 1 小时有效的直链）
+  + 常用固化工具：list_dir / read_file / write_file / search_files /
+  system_info / list_processes / list_windows / focus_window /
+  open_url / http_get（优先用这些，不要现写脚本）。
 - 只有一个 MCP 端点，不要在地址后面加电脑名。先调 list_devices
   看有哪些设备；每个工具都可传 device_id 指定控制哪台，
   不传则控制默认设备。
