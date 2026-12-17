@@ -1,0 +1,430 @@
+//! win-agent-streamer: native remote-desktop publisher.
+//!
+//! Capture/encode reuse RustDesk components (scrap DXGI + hwcodec
+//! hardware H.264, VRAM zero-copy when available); this binary is a
+//! thin shell: capture -> encode -> RTSP publish to the gateway's
+//! MediaMTX, with hot bitrate/fps adjustment (no restart, invisible
+//! gear changes) driven by viewer lag feedback.
+//!
+//! Control channel: JSON lines on stdin, status JSON lines on stdout.
+//! agent.ps1 spawns us, forwards gateway feedback/input, and falls
+//! back to the ffmpeg pipeline if we exit or report an error.
+//!
+//! Commands:
+//!   {"cmd":"lag","ms":220}                 viewer lag sample -> QoS
+//!   {"cmd":"set","bitrate_kbps":1500,"fps":30}
+//!   {"cmd":"input","events":[{...}]}       enigo key/mouse injection
+//!   {"cmd":"stop"}
+
+mod qos;
+mod rtsp;
+
+use serde::Deserialize;
+use std::io::BufRead;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+enum Command {
+    Lag {
+        ms: u32,
+    },
+    Set {
+        bitrate_kbps: Option<u32>,
+        fps: Option<u32>,
+    },
+    Input {
+        events: Vec<InputEvent>,
+    },
+    Stop,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct InputEvent {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub button: Option<String>,
+    pub delta_x: Option<i32>,
+    pub delta_y: Option<i32>,
+    pub key: Option<String>,
+    pub text: Option<String>,
+}
+
+pub struct Args {
+    pub rtsp_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub max_bitrate_kbps: u32,
+    pub max_fps: u32,
+    pub prefer_udp: bool,
+}
+
+fn parse_args() -> anyhow::Result<Args> {
+    let mut a = Args {
+        rtsp_url: String::new(),
+        width: 1280,
+        height: 800,
+        fps: 15,
+        bitrate_kbps: 800,
+        max_bitrate_kbps: 2500,
+        max_fps: 60,
+        prefer_udp: true,
+    };
+    let argv: Vec<String> = std::env::args().collect();
+    let mut i = 1;
+    while i < argv.len() {
+        let v = argv.get(i + 1).cloned().unwrap_or_default();
+        match argv[i].as_str() {
+            "--rtsp-url" => a.rtsp_url = v,
+            "--width" => a.width = v.parse().unwrap_or(a.width),
+            "--height" => a.height = v.parse().unwrap_or(a.height),
+            "--fps" => a.fps = v.parse().unwrap_or(a.fps),
+            "--bitrate-kbps" => a.bitrate_kbps = v.parse().unwrap_or(a.bitrate_kbps),
+            "--max-bitrate-kbps" => a.max_bitrate_kbps = v.parse().unwrap_or(a.max_bitrate_kbps),
+            "--max-fps" => a.max_fps = v.parse().unwrap_or(a.max_fps),
+            "--tcp" => {
+                a.prefer_udp = false;
+                i += 1;
+                continue;
+            }
+            "--version" => {
+                println!("streamer {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            other => eprintln!("unknown arg: {other}"),
+        }
+        i += 2;
+    }
+    if a.rtsp_url.is_empty() {
+        anyhow::bail!("--rtsp-url required");
+    }
+    // H.264 needs even dimensions.
+    a.width &= !1;
+    a.height &= !1;
+    Ok(a)
+}
+
+fn status(json: serde_json::Value) {
+    println!("{json}");
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+}
+
+fn spawn_stdin(tx: mpsc::Sender<Command>) {
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else { break };
+            if line.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<Command>(&line) {
+                Ok(cmd) => {
+                    if tx.send(cmd).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => eprintln!("bad command: {e}"),
+            }
+        }
+        let _ = tx.send(Command::Stop);
+    });
+}
+
+fn main() {
+    env_logger::init();
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            status(serde_json::json!({"event":"error","message":e.to_string()}));
+            std::process::exit(2);
+        }
+    };
+    let (tx, rx) = mpsc::channel::<Command>();
+    spawn_stdin(tx);
+    #[cfg(target_os = "windows")]
+    let result = windows::run(&args, rx);
+    #[cfg(not(target_os = "windows"))]
+    let result = {
+        let _ = rx;
+        Err(anyhow::anyhow!(
+            "streamer capture is Windows-only in this build"
+        ))
+    };
+    match result {
+        Ok(()) => status(serde_json::json!({"event":"stopped"})),
+        Err(e) => {
+            status(serde_json::json!({"event":"error","message":format!("{e:#}")}));
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows {
+    use super::*;
+    use scrap::codec::{base_bitrate, Encoder, EncoderCfg};
+    use scrap::hwcodec::HwRamEncoder;
+    use scrap::vram::VRamEncoder;
+    use scrap::{Capturer, Display, TraitCapturer};
+    use std::time::Duration as StdDuration;
+
+    pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
+        let display = Display::primary()?;
+        let real_w = display.width();
+        let real_h = display.height();
+        let mut capturer = Capturer::new(display)?;
+        // Encode at the requested size; scrap converts/scales via
+        // the YUV conversion path. VRAM keeps frames on the GPU.
+        let (w, h) = (args.width as usize, args.height as usize);
+        let base = base_bitrate(args.width, args.height).max(1);
+        let quality = args.bitrate_kbps as f32 / base as f32;
+        let (mut encoder, encoder_name) = make_encoder(&capturer, w, h, quality)?;
+        let mut publisher = rtsp::Publisher::connect(&args.rtsp_url, args.prefer_udp)?;
+        let mut qos = qos::Qos::new(
+            args.bitrate_kbps,
+            args.fps,
+            args.max_bitrate_kbps,
+            args.max_fps,
+        );
+        status(serde_json::json!({
+            "event": "started",
+            "encoder": encoder_name,
+            "transport": publisher.transport_name(),
+            "real_w": real_w, "real_h": real_h,
+            "width": w, "height": h,
+            "fps": qos.state.fps, "bitrate_kbps": qos.state.bitrate_kbps,
+        }));
+
+        let start = Instant::now();
+        let mut yuv: Vec<u8> = Vec::new();
+        let mut mid: Vec<u8> = Vec::new();
+        let mut enigo = enigo::Enigo::new();
+        let mut last_status = Instant::now();
+        let mut frames: u64 = 0;
+
+        loop {
+            // Drain control commands without blocking capture.
+            loop {
+                match rx.try_recv() {
+                    Ok(Command::Stop) => return Ok(()),
+                    Ok(Command::Lag { ms }) => {
+                        if let Some(s) = qos.on_lag(ms) {
+                            apply_qos(&mut encoder, base, s);
+                        }
+                    }
+                    Ok(Command::Set { bitrate_kbps, fps }) => {
+                        let s = qos.set(bitrate_kbps, fps);
+                        apply_qos(&mut encoder, base, s);
+                    }
+                    Ok(Command::Input { events }) => {
+                        super::input::apply(&mut enigo, &events);
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+                }
+            }
+
+            let frame_deadline = Duration::from_millis((1000 / qos.state.fps.max(1)) as u64);
+            let t0 = Instant::now();
+            match capturer.frame(StdDuration::from_millis(100)) {
+                Ok(frame) => {
+                    if frame.valid() {
+                        let ms = start.elapsed().as_millis() as i64;
+                        let input = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid)?;
+                        match encoder.encode_to_message(input, ms) {
+                            Ok(vf) => {
+                                if let Some(frames_msg) = vf.h264s.into_option() {
+                                    for f in frames_msg.frames.iter() {
+                                        publisher.send_frame(&f.data, f.pts)?;
+                                        frames += 1;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                // "no valid frame" is routine when the
+                                // desktop is unchanged; anything else
+                                // is logged and capture continues.
+                                log::debug!("encode: {e}");
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    // Unchanged desktop: nothing to encode. This is
+                    // RustDesk's dirty-check saving, for free.
+                }
+                Err(e) => return Err(e.into()),
+            }
+            if last_status.elapsed() >= Duration::from_secs(5) {
+                last_status = Instant::now();
+                status(serde_json::json!({
+                    "event": "status", "frames": frames,
+                    "fps": qos.state.fps,
+                    "bitrate_kbps": qos.state.bitrate_kbps,
+                }));
+            }
+            let spent = t0.elapsed();
+            if spent < frame_deadline {
+                std::thread::sleep(frame_deadline - spent);
+            }
+        }
+    }
+
+    fn apply_qos(encoder: &mut Encoder, base: u32, s: qos::QosState) {
+        // Hot bitrate change -- the whole point: no restart.
+        let ratio = s.bitrate_kbps as f32 / base.max(1) as f32;
+        if let Err(e) = encoder.set_quality(ratio) {
+            log::warn!("set_quality: {e}");
+        }
+        status(serde_json::json!({
+            "event": "qos", "fps": s.fps, "bitrate_kbps": s.bitrate_kbps,
+        }));
+    }
+
+    fn make_encoder(
+        capturer: &Capturer,
+        w: usize,
+        h: usize,
+        quality: f32,
+    ) -> anyhow::Result<(Encoder, String)> {
+        use scrap::codec::CodecFormat;
+        // VRAM zero-copy first (dell-class old CPU), then HW RAM.
+        // No software fallback here: agent.ps1 falls back to the
+        // ffmpeg pipeline if we exit with an error.
+        if let Some(feature) = VRamEncoder::try_get(&capturer.device(), CodecFormat::H264) {
+            let name = format!("vram:{}", feature.driver_name);
+            let cfg = EncoderCfg::VRAM(scrap::vram::VRamEncoderConfig {
+                device: capturer.device(),
+                width: w,
+                height: h,
+                quality,
+                feature,
+                keyframe_interval: Some(240),
+            });
+            match Encoder::new(cfg, false) {
+                Ok(enc) => return Ok((enc, name)),
+                Err(e) => log::warn!("vram encoder failed, trying hwram: {e}"),
+            }
+        }
+        if let Some(hw) = HwRamEncoder::try_get(CodecFormat::H264) {
+            let name = format!("hwram:{}", hw.name);
+            let cfg = EncoderCfg::HWRAM(scrap::hwcodec::HwRamEncoderConfig {
+                name: hw.name,
+                mc_name: hw.mc_name,
+                width: w,
+                height: h,
+                quality,
+                keyframe_interval: Some(240),
+            });
+            let enc = Encoder::new(cfg, false)?;
+            return Ok((enc, name));
+        }
+        anyhow::bail!("no hardware H.264 encoder (VRAM/HWRAM) available")
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod input {
+    use super::InputEvent;
+    use enigo::{Key, KeyboardControllable, MouseButton, MouseControllable};
+
+    pub fn apply(enigo: &mut enigo::Enigo, events: &[InputEvent]) {
+        for ev in events {
+            match ev.kind.as_str() {
+                "move" => {
+                    if let (Some(x), Some(y)) = (ev.x, ev.y) {
+                        enigo.mouse_move_to(x, y);
+                    }
+                }
+                "down" | "up" => {
+                    if let (Some(x), Some(y)) = (ev.x, ev.y) {
+                        enigo.mouse_move_to(x, y);
+                    }
+                    let btn = match ev.button.as_deref() {
+                        Some("right") => MouseButton::Right,
+                        Some("middle") => MouseButton::Middle,
+                        _ => MouseButton::Left,
+                    };
+                    if ev.kind == "down" {
+                        enigo.mouse_down(btn);
+                    } else {
+                        enigo.mouse_up(btn);
+                    }
+                }
+                "wheel" => {
+                    // enigo scroll is button-based in this rev; use
+                    // repeated clicks scaled by delta (120 = 1 notch).
+                    let dy = ev.delta_y.unwrap_or(0);
+                    let btn = if dy > 0 {
+                        MouseButton::ScrollUp
+                    } else {
+                        MouseButton::ScrollDown
+                    };
+                    for _ in 0..(dy.abs() / 120).max(1).min(10) {
+                        enigo.mouse_click(btn);
+                    }
+                }
+                "key_down" | "key_up" => {
+                    if let Some(k) = ev.key.as_deref().and_then(map_key) {
+                        if ev.kind == "key_down" {
+                            let _ = enigo.key_down(k);
+                        } else {
+                            enigo.key_up(k);
+                        }
+                    }
+                }
+                "text" => {
+                    if let Some(t) = &ev.text {
+                        enigo.key_sequence(t);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn map_key(name: &str) -> Option<Key> {
+        Some(match name {
+            "Escape" => Key::Escape,
+            "Tab" => Key::Tab,
+            "Enter" => Key::Return,
+            "Backspace" => Key::Backspace,
+            "Delete" => Key::Delete,
+            "Insert" => Key::Insert,
+            "Home" => Key::Home,
+            "End" => Key::End,
+            "PageUp" => Key::PageUp,
+            "PageDown" => Key::PageDown,
+            "ArrowUp" => Key::UpArrow,
+            "ArrowDown" => Key::DownArrow,
+            "ArrowLeft" => Key::LeftArrow,
+            "ArrowRight" => Key::RightArrow,
+            "Shift" => Key::Shift,
+            "Control" => Key::Control,
+            "Alt" => Key::Alt,
+            "Meta" => Key::Meta,
+            "CapsLock" => Key::CapsLock,
+            " " | "Space" => Key::Space,
+            "F1" => Key::F1,
+            "F2" => Key::F2,
+            "F3" => Key::F3,
+            "F4" => Key::F4,
+            "F5" => Key::F5,
+            "F6" => Key::F6,
+            "F7" => Key::F7,
+            "F8" => Key::F8,
+            "F9" => Key::F9,
+            "F10" => Key::F10,
+            "F11" => Key::F11,
+            "F12" => Key::F12,
+            s if s.chars().count() == 1 => Key::Layout(s.chars().next().unwrap()),
+            _ => return None,
+        })
+    }
+}

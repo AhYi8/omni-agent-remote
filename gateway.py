@@ -800,11 +800,32 @@ class Config:
         self.cert_path = raw.get("cert_path", "")
         self.public_url = raw.get("public_url", "")
         self.webhook_url = raw.get("webhook_url", "")
+        # Remote desktop (MediaMTX). RTSP publish host defaults to the
+        # Host header of the admin request; override when the publish
+        # address differs from the admin domain.
+        self.remote_rtsp_host = os.environ.get(
+            "REMOTE_RTSP_HOST", raw.get("remote_rtsp_host", ""))
+        self.remote_rtsp_port = int(os.environ.get(
+            "REMOTE_RTSP_PORT", raw.get("remote_rtsp_port", 8554)))
+        self.remote_whep_base = os.environ.get(
+            "REMOTE_WHEP_BASE", raw.get("remote_whep_base", "/remote"))
+        self.remote_session_ttl = int(os.environ.get(
+            "REMOTE_SESSION_TTL", raw.get("remote_session_ttl", 7200)))
+        # 443 relay: tunnel target is always the local MediaMTX RTSP
+        # port (never client-chosen: not an arbitrary TCP proxy).
+        self.remote_tunnel_target_host = os.environ.get(
+            "REMOTE_TUNNEL_TARGET_HOST",
+            raw.get("remote_tunnel_target_host", "127.0.0.1"))
+        self.remote_tunnel_target_port = int(os.environ.get(
+            "REMOTE_TUNNEL_TARGET_PORT",
+            raw.get("remote_tunnel_target_port", self.remote_rtsp_port)))
         state_dir = str(Path(self.tokens_file).parent)
         self.hosts_file = raw.get("hosts_file", f"{state_dir}/hosts.json")
         self.enroll_file = raw.get("enroll_file", f"{state_dir}/enroll.json")
         self.settings_file = raw.get("settings_file",
                                      f"{state_dir}/settings.json")
+        self.remote_sessions_file = raw.get(
+            "remote_sessions_file", f"{state_dir}/remote_sessions.json")
         base = Path(__file__).parent
         self.client_ps1 = raw.get("client_ps1", str(base / "agent.ps1"))
         self.install_ps1 = raw.get("install_ps1", str(base / "install.ps1"))
@@ -1066,6 +1087,9 @@ class WSConnection:
 
     def send_json(self, obj):
         self._send_frame(0x1, json.dumps(obj, ensure_ascii=False))
+
+    def send_binary(self, data):
+        self._send_frame(0x2, data)
 
     def close(self):
         self.closed = True
@@ -1381,7 +1405,218 @@ class HostRegistry:
         return out
 
 
+REMOTE_STREAM_W = 1920
+REMOTE_STREAM_H = 1200
+REMOTE_DIRECT_FPS, REMOTE_DIRECT_KBPS = 60, 2500
+REMOTE_RELAY_FPS, REMOTE_RELAY_KBPS = 30, 1500
+# Adaptive tiers (mirror agent.ps1 $script:StreamTiers): RustDesk-
+# scale bitrates (desktop frames mostly repeat; 3-9Mbps only bought
+# queueing delay). Adaptation drops bitrate first, then fps, driven
+# by ffmpeg speed on the client and browser lag feedback via
+# /admin/api/remote/feedback. Resolution is fixed per session.
+REMOTE_TIERS = [
+    {"tier": 0, "fps": 60, "bitrate_kbps": 2500},
+    {"tier": 1, "fps": 60, "bitrate_kbps": 1800},
+    {"tier": 2, "fps": 30, "bitrate_kbps": 1500},
+    {"tier": 3, "fps": 30, "bitrate_kbps": 1000},
+    {"tier": 4, "fps": 15, "bitrate_kbps": 800},
+]
+
+
+def remote_tier(tier):
+    try:
+        tier = int(tier)
+    except (TypeError, ValueError):
+        tier = 0
+    return REMOTE_TIERS[max(0, min(tier, len(REMOTE_TIERS) - 1))]
+
+
+def choose_remote_channel(direct_ok):
+    """Direct RTSP when reachable; else 443 relay at reduced quality."""
+    if direct_ok:
+        return {"channel": "direct", "fps": REMOTE_DIRECT_FPS,
+                "bitrate_kbps": REMOTE_DIRECT_KBPS}
+    return {"channel": "relay443", "fps": REMOTE_RELAY_FPS,
+            "bitrate_kbps": REMOTE_RELAY_KBPS}
+
+
+def remote_path(host_id):
+    return "desktop-" + re.sub(r"[^A-Za-z0-9_-]", "-", str(host_id))
+
+
+def map_remote_coord(nx, ny, real_w, real_h):
+    """Normalized (0..1) video coords -> real screen pixels, clamped."""
+    x = int(round(min(max(float(nx), 0.0), 1.0) * (real_w - 1)))
+    y = int(round(min(max(float(ny), 0.0), 1.0) * (real_h - 1)))
+    return x, y
+
+
+REMOTE_KEY_ALLOW = {
+    "Escape", "Tab", "Enter", "Backspace", "Delete", "Insert", "Home",
+    "End", "PageUp", "PageDown", "ArrowUp", "ArrowDown", "ArrowLeft",
+    "ArrowRight", "Shift", "Control", "Alt", "Meta", "CapsLock",
+    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11",
+    "F12", " ", "Space",
+}
+
+
+def clean_remote_events(events, real_w, real_h):
+    """Validate browser input events; map coords to real pixels.
+
+    Returns list of client events. Raises ValueError on bad input.
+    Text is capped; keys are allowlisted (single chars pass as text).
+    """
+    if not isinstance(events, list) or not events or len(events) > 200:
+        raise ValueError("events must be a list of 1..200")
+    out = []
+    for ev in events:
+        if not isinstance(ev, dict):
+            raise ValueError("bad event")
+        kind = ev.get("type")
+        if kind in ("move", "down", "up", "wheel"):
+            try:
+                x, y = map_remote_coord(ev["nx"], ev["ny"],
+                                        real_w, real_h)
+            except (KeyError, TypeError, ValueError):
+                raise ValueError("bad coordinates")
+            item = {"type": kind, "x": x, "y": y}
+            if kind in ("down", "up"):
+                button = ev.get("button", "left")
+                if button not in ("left", "right", "middle"):
+                    raise ValueError("bad button")
+                item["button"] = button
+            if kind == "wheel":
+                item["delta_y"] = max(-2400, min(2400,
+                                                 int(ev.get("delta_y", 0))))
+                item["delta_x"] = max(-2400, min(2400,
+                                                 int(ev.get("delta_x", 0))))
+            if kind == "move" and out and out[-1]["type"] == "move":
+                out[-1] = item  # coalesce moves only; down/up kept
+            else:
+                out.append(item)
+        elif kind in ("key_down", "key_up"):
+            key = str(ev.get("key", ""))
+            if key not in REMOTE_KEY_ALLOW and len(key) != 1:
+                raise ValueError(f"key not allowed: {key[:20]}")
+            out.append({"type": kind, "key": key})
+        elif kind == "text":
+            text = str(ev.get("text", ""))
+            if not text or len(text) > 2000:
+                raise ValueError("bad text")
+            out.append({"type": "text", "text": text})
+        else:
+            raise ValueError(f"unknown event type: {kind}")
+    return out
+
+
+class RemoteSessions:
+    """Remote-desktop sessions: random publish/view keys, expiry, audit
+    hooks live in the handler. Persisted to state (keys at rest, like
+    tokens, per owner choice); never in git."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.lock = threading.Lock()
+        self.sessions = {}
+        try:
+            data = json.loads(Path(cfg.remote_sessions_file).read_text())
+            if isinstance(data, dict):
+                self.sessions = data
+        except Exception:
+            pass
+        self._prune()
+
+    def _save(self):
+        try:
+            atomic_write_json(self.cfg.remote_sessions_file, self.sessions)
+        except Exception as e:
+            log(f"remote sessions save failed: {e}")
+
+    def _prune(self):
+        now = time.time()
+        dead = [k for k, v in self.sessions.items()
+                if v.get("expires_at", 0) <= now]
+        for k in dead:
+            del self.sessions[k]
+        if dead:
+            self._save()
+
+    def create(self, host_name, host_id):
+        with self.lock:
+            self._prune()
+            # one live session per host: replace any previous
+            for k in [k for k, v in self.sessions.items()
+                      if v.get("host") == host_name]:
+                del self.sessions[k]
+            sid = secrets.token_urlsafe(24)
+            rec = {
+                "id": sid, "host": host_name, "host_id": host_id,
+                "path": remote_path(host_id),
+                "publish_key": secrets.token_urlsafe(32),
+                "view_key": secrets.token_urlsafe(32),
+                "created_at": time.time(),
+                "expires_at": time.time() + self.cfg.remote_session_ttl,
+                "real_w": 0, "real_h": 0, "encoder": "",
+                "channel": "", "fps": 0, "bitrate_kbps": 0,
+            }
+            self.sessions[sid] = rec
+            self._save()
+            return dict(rec)
+
+    def get(self, sid):
+        with self.lock:
+            self._prune()
+            rec = self.sessions.get(str(sid or ""))
+            return dict(rec) if rec else None
+
+    def update(self, sid, **kw):
+        with self.lock:
+            if sid in self.sessions:
+                self.sessions[sid].update(kw)
+                self._save()
+
+    def delete(self, sid):
+        with self.lock:
+            rec = self.sessions.pop(str(sid or ""), None)
+            if rec:
+                self._save()
+            return rec
+
+    def authorize(self, action, path, user, password):
+        """MediaMTX HTTP auth callback check."""
+        with self.lock:
+            self._prune()
+            for rec in self.sessions.values():
+                if rec["path"] != path:
+                    continue
+                if action == "publish" and user == "publisher" and \
+                        hmac.compare_digest(password, rec["publish_key"]):
+                    return True
+                if action in ("read", "playback") and user == "viewer" \
+                        and hmac.compare_digest(password,
+                                                rec["view_key"]):
+                    return True
+            return False
+
+
+    def authorize_tunnel(self, session_id, publish_key, path):
+        """443-relay tunnel hello check: session + publish key + path
+        must all match one live session."""
+        with self.lock:
+            self._prune()
+            rec = self.sessions.get(str(session_id or ""))
+            if not rec or rec["path"] != path:
+                return None
+            if not hmac.compare_digest(str(publish_key or ""),
+                                       rec["publish_key"]):
+                return None
+            return dict(rec)
+
+
 def make_handler(cfg, audit, guard, admin, registry=None):
+    remote = RemoteSessions(cfg)
+    active_tunnels = {}
+    tunnels_lock = threading.Lock()
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         server_version = f"win-agent-remote/{VERSION}"
@@ -1421,6 +1656,8 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                 self._send_json(200, {"ok": True})
             elif path == "/agent":
                 self._agent_ws()
+            elif path == "/remote-tunnel":
+                self._remote_tunnel_ws()
             elif path == "/client.ps1":
                 self._serve_file(cfg.client_ps1)
             elif path == "/client.py":
@@ -1507,6 +1744,25 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                     "wheel": wheel.name if wheel else "",
                     "wheel_sha256": wheel_sha,
                     "gateway_version": VERSION,
+                    "ffmpeg_exe": ("ffmpeg.exe" if
+                                   (vendor / "ffmpeg.exe").is_file()
+                                   else ""),
+                    "ffmpeg_sha256": _sha(vendor / "ffmpeg.exe"),
+                    "ffmpeg_version": (
+                        (vendor / "ffmpeg-version.txt").read_text().strip()
+                        if (vendor / "ffmpeg-version.txt").is_file()
+                        else ""),
+                    # Native streamer (preferred over ffmpeg when
+                    # present): hot bitrate/fps, no gear-change
+                    # reconnect. Client pre-downloads like ffmpeg.
+                    "streamer_exe": ("streamer.exe" if
+                                     (vendor / "streamer.exe").is_file()
+                                     else ""),
+                    "streamer_sha256": _sha(vendor / "streamer.exe"),
+                    "streamer_version": (
+                        (vendor / "streamer-version.txt").read_text().strip()
+                        if (vendor / "streamer-version.txt").is_file()
+                        else ""),
                 })
             elif path == "/update.ps1":
                 proto = self.headers.get("X-Forwarded-Proto", "https")
@@ -1764,6 +2020,104 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                                     host=agent.record["name"], ip=ip)
                 ws.close()
 
+        def _remote_tunnel_ws(self):
+            """443 relay for PCs that cannot reach RTSP 8554 directly.
+
+            Independent WSS connection (the agent RPC channel is
+            request/response and must not block). First frame is a JSON
+            hello bound to one live remote session + its publish key;
+            after that, binary frames are raw RTSP/TCP bytes forwarded
+            ONLY to the local MediaMTX RTSP port (config-fixed target,
+            never client-chosen)."""
+            key = self.headers.get("Sec-WebSocket-Key", "")
+            if self.headers.get("Upgrade", "").lower() != "websocket" or not key:
+                self._send_json(400, {"error": "websocket upgrade required"})
+                return
+            accept = base64.b64encode(hashlib.sha1(
+                (key + WS_GUID).encode()).digest()).decode()
+            self.send_response(101, "Switching Protocols")
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", accept)
+            self.end_headers()
+            self.close_connection = True
+            ip = self._client_ip()
+            ws = WSConnection(self.connection)
+            upstream = None
+            rec = None
+            try:
+                self.connection.settimeout(15)
+                _, payload = ws.recv_message()
+                hello = json.loads(payload.decode())
+                if hello.get("type") != "tunnel_hello":
+                    ws.send_json({"type": "error",
+                                  "message": "expected tunnel_hello"})
+                    return
+                rec = remote.authorize_tunnel(
+                    hello.get("session_id", ""),
+                    hello.get("publish_key", ""), hello.get("path", ""))
+                if rec is None:
+                    audit.write({"event": "remote_tunnel_denied",
+                                 "ip": ip})
+                    ws.send_json({"type": "error",
+                                  "message": "invalid or expired session"})
+                    return
+                with tunnels_lock:
+                    if rec["id"] in active_tunnels:
+                        ws.send_json({"type": "error",
+                                      "message": "tunnel already active"})
+                        return
+                    active_tunnels[rec["id"]] = ws
+                upstream = socket.create_connection(
+                    (cfg.remote_tunnel_target_host,
+                     cfg.remote_tunnel_target_port), timeout=10)
+                upstream.settimeout(30)
+                ws.send_json({"type": "tunnel_ok", "path": rec["path"]})
+                audit.write({"event": "remote_tunnel_open", "ip": ip,
+                             "host": rec["host"], "channel": "relay443"})
+                self.connection.settimeout(None)
+
+                def pump_up():
+                    # also enforces session stop/expiry mid-stream
+                    try:
+                        while True:
+                            if remote.get(rec["id"]) is None:
+                                break
+                            try:
+                                data = upstream.recv(65536)
+                            except socket.timeout:
+                                continue
+                            if not data:
+                                break
+                            ws.send_binary(data)
+                    except Exception:
+                        pass
+                    finally:
+                        ws.close()
+
+                threading.Thread(target=pump_up, daemon=True).start()
+                while True:
+                    opcode, payload = ws.recv_message()
+                    if opcode == 0x2 and payload:
+                        upstream.sendall(payload)
+            except Exception as e:
+                log(f"remote tunnel closed ({ip}): {e}")
+            finally:
+                if rec is not None:
+                    with tunnels_lock:
+                        if active_tunnels.get(rec["id"]) is ws:
+                            del active_tunnels[rec["id"]]
+                    audit.write({"event": "remote_tunnel_close",
+                                 "ip": ip, "host": rec["host"],
+                                 "channel": "relay443"})
+                if upstream is not None:
+                    try:
+                        upstream.close()
+                    except Exception:
+                        pass
+                ws.close()
+
+
         def do_DELETE(self):
             self._send_json(405, {"error": "stateless server; no session to delete"},
                             {"Allow": "POST"})
@@ -1783,6 +2137,26 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                              "ip": self._client_ip(),
                              "host": record["name"]})
                 self._send_json(200, {"ok": True})
+                return
+            if path == "/internal/mediamtx/auth":
+                # MediaMTX runs beside the gateway (same compose network);
+                # never accept this callback from the public internet,
+                # even though keys are long random strings.
+                import ipaddress
+                try:
+                    peer = ipaddress.ip_address(self.client_address[0])
+                    local = peer.is_loopback or peer.is_private
+                except ValueError:
+                    local = False
+                if not local:
+                    self._send_json(403, {"ok": False})
+                    return
+                body = self._read_json_body()
+                ok = remote.authorize(
+                    str(body.get("action", "")), str(body.get("path", "")),
+                    str(body.get("user", "")),
+                    str(body.get("password", "")))
+                self._send_json(200 if ok else 401, {"ok": ok})
                 return
             if path.startswith("/admin/api/"):
                 self._admin_api("POST", path)
@@ -2263,6 +2637,225 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                 admin.set_password(new)
                 audit.write({"event": "admin_password_change", "ip": ip})
                 self._send_json(200, {"ok": True})
+
+            elif path == "/admin/api/remote/start" and method == "POST":
+                if registry is None:
+                    self._send_json(503, {"error": "agent hosts not enabled"})
+                    return
+                name = str(body.get("host", "")).strip()
+                record, agent = registry.agent_for_name(name)
+                if record is None:
+                    self._send_json(404, {"error": "未知设备"})
+                    return
+                if record.get("disabled"):
+                    self._send_json(403, {"error": "设备已停用"})
+                    return
+                if agent is None:
+                    self._send_json(409, {"error": "设备离线"})
+                    return
+                if (record.get("os") or "windows") != "windows":
+                    self._send_json(400, {"error":
+                        "远程桌面目前只支持 Windows 电脑"})
+                    return
+                rec = remote.create(name, record["id"])
+                host_hdr = (self.headers.get("Host") or "").strip()
+                rtsp_host = cfg.remote_rtsp_host or \
+                    host_hdr.split(":")[0]
+                rtsp_url = (f"rtsp://publisher:{rec['publish_key']}"
+                            f"@{rtsp_host}:{cfg.remote_rtsp_port}"
+                            f"/{rec['path']}")
+                proto = self.headers.get("X-Forwarded-Proto", "https")
+                base = f"{proto}://{host_hdr}"
+                ws_proto = "wss" if proto == "https" else "ws"
+                try:
+                    out = agent.call("start_stream", {
+                        "rtsp_url": rtsp_url,
+                        "downloads_base": base,
+                        "width": REMOTE_STREAM_W,
+                        "height": REMOTE_STREAM_H,
+                        "fps": REMOTE_DIRECT_FPS,
+                        "bitrate_kbps": REMOTE_DIRECT_KBPS,
+                        # 443 auto-fallback: client probes RTSP 3s, else
+                        # tunnels RTSP bytes over wss://<host>/remote-tunnel
+                        "probe_timeout_ms": 3000,
+                        "tier": remote_tier(body.get("tier", 0))["tier"],
+                        "tiers": REMOTE_TIERS,
+                        "relay_fps": REMOTE_RELAY_FPS,
+                        "relay_bitrate_kbps": REMOTE_RELAY_KBPS,
+                        "tunnel_url": f"{ws_proto}://{host_hdr}/remote-tunnel",
+                        "session_id": rec["id"],
+                        "publish_key": rec["publish_key"],
+                        "path": rec["path"],
+                    }, timeout=300)
+                except Exception as e:
+                    remote.delete(rec["id"])
+                    audit.write({"event": "remote_start_fail", "ip": ip,
+                                 "host": name, "error": str(e)[:200]})
+                    self._send_json(502, {"error":
+                        f"电脑启动推流失败（客户端可能还没更新）: {e}"})
+                    return
+                real_w = int((out or {}).get("real_w") or 0)
+                real_h = int((out or {}).get("real_h") or 0)
+                channel = str((out or {}).get("channel") or "direct")
+                if channel not in ("direct", "relay443"):
+                    channel = "direct"
+                fps = int((out or {}).get("fps") or
+                          choose_remote_channel(channel == "direct")["fps"])
+                kbps = int((out or {}).get("bitrate_kbps") or
+                           choose_remote_channel(
+                               channel == "direct")["bitrate_kbps"])
+                tier = remote_tier((out or {}).get("tier", 0))["tier"]
+                stream_w = int((out or {}).get("stream_w") or 0)
+                stream_h = int((out or {}).get("stream_h") or 0)
+                remote.update(rec["id"], real_w=real_w, real_h=real_h,
+                              encoder=str((out or {}).get("encoder", "")),
+                              channel=channel, fps=fps, bitrate_kbps=kbps,
+                              tier=tier, stream_w=stream_w,
+                              stream_h=stream_h, reason="")
+                audit.write({"event": "remote_start", "ip": ip,
+                             "host": name, "channel": channel,
+                             "fps": fps, "bitrate_kbps": kbps,
+                             "encoder": str((out or {}).get("encoder", ""))})
+                self._send_json(200, {
+                    "ok": True, "session_id": rec["id"], "host": name,
+                    "path": rec["path"],
+                    "whep_url": f"{cfg.remote_whep_base}/{rec['path']}/whep",
+                    "view_user": "viewer", "view_key": rec["view_key"],
+                    "expires_at": rec["expires_at"],
+                    "real_w": real_w, "real_h": real_h,
+                    "encoder": str((out or {}).get("encoder", "")),
+                    "channel": channel, "fps": fps,
+                    "bitrate_kbps": kbps, "tier": tier,
+                    "stream_w": stream_w, "stream_h": stream_h,
+                })
+            elif path == "/admin/api/remote/status" and method == "POST":
+                rec = remote.get(body.get("session_id", ""))
+                if rec is None:
+                    self._send_json(404, {"error": "会话不存在或已过期"})
+                    return
+                status = {"ok": True, "tier": rec.get("tier", 0),
+                          "stream_w": rec.get("stream_w", 0),
+                          "stream_h": rec.get("stream_h", 0),
+                          "fps": rec.get("fps", 0),
+                          "bitrate_kbps": rec.get("bitrate_kbps", 0),
+                          "channel": rec.get("channel", ""),
+                          "encoder": rec.get("encoder", ""),
+                          "reason": rec.get("reason", "")}
+                if registry is not None:
+                    _, agent = registry.agent_for_name(rec["host"])
+                    if agent is not None:
+                        try:
+                            out = agent.call("stream_status", {},
+                                             timeout=15) or {}
+                            if out.get("streaming"):
+                                status.update({
+                                    "tier": remote_tier(
+                                        out.get("tier", 0))["tier"],
+                                    "stream_w": int(
+                                        out.get("stream_w") or 0),
+                                    "stream_h": int(
+                                        out.get("stream_h") or 0),
+                                    "fps": int(out.get("fps") or 0),
+                                    "bitrate_kbps": int(
+                                        out.get("bitrate_kbps") or 0),
+                                    "channel": str(
+                                        out.get("channel") or ""),
+                                    "encoder": str(
+                                        out.get("encoder") or ""),
+                                    "speed": out.get("speed"),
+                                    "reason": str(out.get("reason") or ""),
+                                })
+                                remote.update(
+                                    rec["id"], tier=status["tier"],
+                                    stream_w=status["stream_w"],
+                                    stream_h=status["stream_h"],
+                                    fps=status["fps"],
+                                    bitrate_kbps=status["bitrate_kbps"],
+                                    reason=status["reason"])
+                        except Exception:
+                            pass  # old client: stored values stand
+                self._send_json(200, status)
+            elif path == "/admin/api/remote/stop" and method == "POST":
+                rec = remote.delete(body.get("session_id", ""))
+                if rec is None:
+                    self._send_json(404, {"error": "会话不存在或已过期"})
+                    return
+                if registry is not None:
+                    _, agent = registry.agent_for_name(rec["host"])
+                    if agent is not None:
+                        try:
+                            agent.call("stop_stream", {}, timeout=30)
+                        except Exception:
+                            pass
+                audit.write({"event": "remote_stop", "ip": ip,
+                             "host": rec["host"],
+                             "channel": rec.get("channel", "")})
+                self._send_json(200, {"ok": True})
+            elif path == "/admin/api/remote/feedback" and method == "POST":
+                # Browser-measured end-to-end lag (jitter-buffer delay
+                # / frozen picture): forward to the client monitor,
+                # which steps the tier down (bitrate first) or flips
+                # UDP publish to TCP on stall.
+                rec = remote.get(body.get("session_id", ""))
+                if rec is None:
+                    self._send_json(404, {"error": "会话不存在或已过期"})
+                    return
+                action = str(body.get("action", ""))
+                if action not in ("downgrade", "stall"):
+                    self._send_json(400, {"error": "bad action"})
+                    return
+                try:
+                    lag_ms = max(0, min(int(body.get("lag_ms") or 0),
+                                        60000))
+                except (TypeError, ValueError):
+                    lag_ms = 0
+                if registry is None:
+                    self._send_json(503, {"error": "agent hosts not enabled"})
+                    return
+                _, agent = registry.agent_for_name(rec["host"])
+                if agent is None:
+                    self._send_json(409, {"error": "设备离线"})
+                    return
+                try:
+                    out = agent.call("stream_feedback",
+                                     {"action": action, "lag_ms": lag_ms},
+                                     timeout=15) or {}
+                except Exception:
+                    out = {}  # old client without feedback: ignore
+                audit.write({"event": "remote_feedback", "ip": ip,
+                             "host": rec["host"], "action": action,
+                             "lag_ms": lag_ms})
+                self._send_json(200, {"ok": True,
+                                      "tier": out.get("tier"),
+                                      "transport": out.get("transport")})
+            elif path == "/admin/api/remote/input" and method == "POST":
+                rec = remote.get(body.get("session_id", ""))
+                if rec is None:
+                    self._send_json(404, {"error": "会话不存在或已过期"})
+                    return
+                if not rec.get("real_w") or not rec.get("real_h"):
+                    self._send_json(409, {"error": "推流还没就绪"})
+                    return
+                try:
+                    events = clean_remote_events(
+                        body.get("events"), rec["real_w"], rec["real_h"])
+                except ValueError as e:
+                    self._send_json(400, {"error": str(e)})
+                    return
+                if registry is None:
+                    self._send_json(503, {"error": "agent hosts not enabled"})
+                    return
+                _, agent = registry.agent_for_name(rec["host"])
+                if agent is None:
+                    self._send_json(409, {"error": "设备离线"})
+                    return
+                try:
+                    agent.call("remote_input", {"events": events},
+                               timeout=15)
+                except Exception as e:
+                    self._send_json(502, {"error": f"操控失败: {e}"})
+                    return
+                self._send_json(200, {"ok": True, "applied": len(events)})
             else:
                 self._send_json(404, {"error": "unknown admin api"})
 

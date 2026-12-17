@@ -2,7 +2,7 @@ FROM python:3.12-slim
 RUN pip install --no-cache-dir pillow \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY gateway.py admin.html agent.ps1 install.ps1 uninstall.ps1 agent.py install.sh uninstall.sh /app/
+COPY gateway.py admin.html agent.ps1 install.ps1 uninstall.ps1 agent.py install.sh uninstall.sh mediamtx.yml /app/
 COPY vendor /app/vendor
 ARG WMCP_EXE_URL=https://github.com/AhYi8/win-agent-remote/releases/download/wmcp-exe-0.9.1/windows-mcp.exe
 ARG WMCP_EXE_SHA256=2b9bd531eec92f04cd63b76350636b188cd959d40b5d3804fa33e1b5a7a3129b
@@ -19,6 +19,48 @@ for arch, pin in pins.items():
     assert hashlib.sha256(data).hexdigest() == pin, f"sha mismatch {arch}"
     pathlib.Path(f"/app/vendor/macos-mcp-{arch}").write_bytes(data)
 pathlib.Path("/app/vendor/macos-mcp-version.txt").write_text("0.4.7")
+PYEOF
+# Optional ffmpeg for remote-desktop streaming (Windows client downloads
+# it from /downloads/ffmpeg.exe with SHA check). ffmpeg builds are large
+# (~80MB essentials zip); supply a pinned build at image build:
+#   --build-arg FFMPEG_ZIP_URL=... --build-arg FFMPEG_ZIP_SHA256=...
+#   --build-arg FFMPEG_VERSION=7.1
+# Without it, PCs use an ffmpeg already on PATH, or streaming reports a
+# clear error. Use an LGPL build and keep it a separate process.
+ARG FFMPEG_ZIP_URL="https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-essentials_build.zip"
+ARG FFMPEG_ZIP_SHA256="b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
+ARG FFMPEG_VERSION="9.1"
+ENV FFMPEG_ZIP_URL=$FFMPEG_ZIP_URL FFMPEG_ZIP_SHA256=$FFMPEG_ZIP_SHA256 FFMPEG_VERSION=$FFMPEG_VERSION
+RUN python3 - <<'PYEOF'
+import hashlib, io, os, pathlib, urllib.request, zipfile
+url = os.environ.get("FFMPEG_ZIP_URL", "")
+sha = os.environ.get("FFMPEG_ZIP_SHA256", "")
+ver = os.environ.get("FFMPEG_VERSION", "")
+if url:
+    data = urllib.request.urlopen(url, timeout=600).read()
+    assert sha and hashlib.sha256(data).hexdigest() == sha, "ffmpeg sha mismatch"
+    z = zipfile.ZipFile(io.BytesIO(data))
+    name = next(n for n in z.namelist() if n.endswith("bin/ffmpeg.exe"))
+    pathlib.Path("/app/vendor/ffmpeg.exe").write_bytes(z.read(name))
+    pathlib.Path("/app/vendor/ffmpeg-version.txt").write_text(ver or "pinned")
+PYEOF
+# Optional native streamer.exe (built by build-streamer.yml from
+# streamer/; scrap/hwcodec reused from RustDesk). Supply a pinned
+# release asset at image build; without it clients use ffmpeg.
+ARG STREAMER_EXE_URL=""
+ARG STREAMER_EXE_SHA256=""
+ARG STREAMER_VERSION=""
+ENV STREAMER_EXE_URL=$STREAMER_EXE_URL STREAMER_EXE_SHA256=$STREAMER_EXE_SHA256 STREAMER_VERSION=$STREAMER_VERSION
+RUN python3 - <<'PYEOF'
+import hashlib, os, pathlib, urllib.request
+url = os.environ.get("STREAMER_EXE_URL", "")
+sha = os.environ.get("STREAMER_EXE_SHA256", "")
+ver = os.environ.get("STREAMER_VERSION", "")
+if url:
+    data = urllib.request.urlopen(url, timeout=600).read()
+    assert sha and hashlib.sha256(data).hexdigest() == sha, "streamer sha mismatch"
+    pathlib.Path("/app/vendor/streamer.exe").write_bytes(data)
+    pathlib.Path("/app/vendor/streamer-version.txt").write_text(ver or "pinned")
 PYEOF
 RUN chmod 644 /app/gateway.py /app/admin.html /app/agent.ps1 /app/install.ps1 /app/uninstall.ps1 /app/agent.py /app/install.sh /app/uninstall.sh /app/vendor/*
 RUN useradd -r -u 10001 mcpgw && mkdir -p /state \

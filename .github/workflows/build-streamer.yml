@@ -1,0 +1,69 @@
+name: Build streamer exe
+
+# Native remote-desktop streamer (scrap/hwcodec reused from RustDesk).
+# Native deps (ffmpeg/libvpx/aom/libyuv/mfx) come from vcpkg, same
+# pinned baseline as upstream RustDesk; first run is slow, binary
+# cache makes later runs fast.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "streamer/**"
+      - ".github/workflows/build-streamer.yml"
+
+permissions:
+  contents: write
+
+env:
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Set up vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          runVcpkgInstall: false
+      - name: Install native deps
+        shell: bash
+        env:
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+        run: |
+          # Manifest lives in streamer/ (trimmed from RustDesk's:
+          # ffmpeg amf/nvcodec/qsv + libvpx/aom/libyuv/mfx-dispatch).
+          cd streamer
+          $VCPKG_ROOT/vcpkg install --triplet x64-windows-static \
+            --x-install-root="$VCPKG_ROOT/installed"
+      - name: Build streamer
+        shell: bash
+        env:
+          VCPKG_ROOT: ${{ env.VCPKG_ROOT }}
+        run: |
+          cd streamer
+          cargo build --release --target x86_64-pc-windows-msvc
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          .\streamer\target\x86_64-pc-windows-msvc\release\streamer.exe --version
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item streamer\target\x86_64-pc-windows-msvc\release\streamer.exe dist\
+          $hash = (Get-FileHash dist\streamer.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  streamer.exe" | Out-File -Encoding ascii dist\streamer.exe.sha256
+          Get-Item dist\streamer.exe | Select-Object Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: streamer-exe
+          path: |
+            dist/streamer.exe
+            dist/streamer.exe.sha256

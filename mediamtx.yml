@@ -1,0 +1,50 @@
+# MediaMTX: remote-desktop media forwarding for win-agent-remote.
+# Publish: ffmpeg pushes RTSP/UDP (direct, low latency;
+# TCP fallback if UDP is blocked) to rtsp://<host>:8554/desktop-<id>;
+# 443-only PCs auto-relay RTSP bytes via gateway wss /remote-tunnel.
+# Play: browser WHEP via the gateway domain reverse proxy /remote/ -> :8889
+# Auth is delegated to the gateway (random per-session keys, expiry):
+#   publish user "publisher", read user "viewer".
+# No credentials live in this file.
+logLevel: info
+authMethod: http
+authHTTPAddress: http://127.0.0.1:8766/internal/mediamtx/auth
+authHTTPExclude:
+  - action: api
+  - action: metrics
+  - action: pprof
+
+api: yes
+apiAddress: 127.0.0.1:9997
+metrics: no
+pprof: no
+
+rtsp: yes
+rtspAddress: :8554
+# Direct publish prefers UDP (no TCP head-of-line blocking); TCP
+# stays allowed for the 443 relay tunnel and UDP-blocked networks.
+# Firewall: 8554/tcp + 8000/udp + 8001/udp.
+rtspTransports: [udp, tcp]
+
+rtmp: no
+hls: no
+srt: no
+
+webrtc: yes
+webrtcAddress: :8889
+webrtcLocalUDPAddress: :8189
+# ICE TCP fallback for viewers whose network blocks UDP but allows
+# TCP 8189. NOTE: this is NOT 443 -- a viewer on a strict 443-only
+# network still cannot receive media (WHEP signaling via /remote/
+# works, media does not). Publish side is covered by the gateway
+# 443 relay tunnel; viewing side needs UDP or TCP 8189 reachable.
+webrtcLocalTCPAddress: :8189
+# Set webrtcAdditionalHosts to your public IP/domain when browsers
+# cannot reach the container's own addresses (see README 远程桌面).
+webrtcAdditionalHosts: []  # set to your public IP/domain
+webrtcIPsFromInterfaces: no
+
+paths:
+  # desktop-<host_id>, created on demand by the gateway session.
+  "~^desktop-.+$":
+    source: publisher

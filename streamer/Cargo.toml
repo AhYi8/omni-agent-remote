@@ -1,0 +1,32 @@
+[package]
+name = "win-agent-streamer"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Native remote-desktop streamer for win-agent-remote (scrap/hwcodec from RustDesk)"
+
+[[bin]]
+name = "streamer"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+log = "0.4"
+env_logger = "0.11"
+anyhow = "1.0"
+md5 = "0.7"
+base64 = "0.22"
+
+# Capture + hardware encode, reused from RustDesk (scrap MIT, hwcodec MIT/Apache).
+# Pinned to the exact rev audited 2026-12-17. Windows-only: the Linux
+# build keeps QoS/RTSP/input-protocol logic checkable in CI/dev.
+[target.'cfg(target_os = "windows")'.dependencies]
+scrap = { git = "https://github.com/rustdesk/rustdesk", rev = "0ecb288fd10273fc3e5d789ad8cfe6af181aec13", features = ["hwcodec", "vram"] }
+enigo = { git = "https://github.com/rustdesk/rustdesk", rev = "0ecb288fd10273fc3e5d789ad8cfe6af181aec13" }
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+codegen-units = 1

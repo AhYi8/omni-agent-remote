@@ -1,0 +1,155 @@
+//! End-to-end QoS, modelled on RustDesk `video_qos.rs` (algorithm
+//! reference only, written from scratch): drive bitrate/fps from the
+//! *viewer's* measured lag, cut bitrate first and fps last, raise
+//! slowly only after sustained good lag. Changes are applied hot via
+//! `Encoder::set_quality` / capture pacing -- the stream never
+//! restarts, so gear changes are invisible to the viewer.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QosState {
+    pub bitrate_kbps: u32,
+    pub fps: u32,
+}
+
+pub struct Qos {
+    pub state: QosState,
+    min_bitrate: u32,
+    max_bitrate: u32,
+    min_fps: u32,
+    max_fps: u32,
+    good_streak: u32,
+    bad_streak: u32,
+}
+
+/// Lag above this (ms) counts as bad -- RustDesk uses 150ms.
+pub const LAG_BAD_MS: u32 = 150;
+/// Lag below this (ms) counts as good enough to consider raising.
+pub const LAG_GOOD_MS: u32 = 80;
+
+impl Qos {
+    pub fn new(start_bitrate: u32, start_fps: u32, max_bitrate: u32, max_fps: u32) -> Self {
+        Self {
+            state: QosState {
+                bitrate_kbps: start_bitrate,
+                fps: start_fps,
+            },
+            min_bitrate: 300,
+            max_bitrate,
+            min_fps: 10,
+            max_fps,
+            good_streak: 0,
+            bad_streak: 0,
+        }
+    }
+
+    /// Feed one lag sample (viewer jitter-buffer / frame age, ms).
+    /// Returns Some(new state) when a hot adjustment should apply.
+    pub fn on_lag(&mut self, lag_ms: u32) -> Option<QosState> {
+        if lag_ms > LAG_BAD_MS {
+            self.bad_streak += 1;
+            self.good_streak = 0;
+            // React fast: two bad samples in a row cut bitrate 30%.
+            if self.bad_streak >= 2 {
+                self.bad_streak = 0;
+                return self.step_down();
+            }
+            return None;
+        }
+        if lag_ms < LAG_GOOD_MS {
+            self.good_streak += 1;
+            self.bad_streak = 0;
+            // Raise slowly: ~10 good samples before one step up.
+            if self.good_streak >= 10 {
+                self.good_streak = 0;
+                return self.step_up();
+            }
+            return None;
+        }
+        self.good_streak = 0;
+        self.bad_streak = 0;
+        None
+    }
+
+    fn step_down(&mut self) -> Option<QosState> {
+        // Bitrate first (RustDesk: fps cuts don't save bytes on a
+        // bitrate-controlled encoder), fps only at the floor.
+        if self.state.bitrate_kbps > self.min_bitrate {
+            self.state.bitrate_kbps =
+                ((self.state.bitrate_kbps as f32 * 0.7) as u32).max(self.min_bitrate);
+            return Some(self.state);
+        }
+        if self.state.fps > self.min_fps {
+            self.state.fps = (self.state.fps / 2).max(self.min_fps);
+            return Some(self.state);
+        }
+        None
+    }
+
+    fn step_up(&mut self) -> Option<QosState> {
+        // Restore fps first, then bitrate -- inverse of step_down.
+        if self.state.fps < self.max_fps && self.state.bitrate_kbps >= self.max_bitrate / 2 {
+            self.state.fps = (self.state.fps * 2).min(self.max_fps);
+            return Some(self.state);
+        }
+        if self.state.bitrate_kbps < self.max_bitrate {
+            self.state.bitrate_kbps =
+                ((self.state.bitrate_kbps as f32 * 1.25) as u32).min(self.max_bitrate);
+            return Some(self.state);
+        }
+        if self.state.fps < self.max_fps {
+            self.state.fps = (self.state.fps * 2).min(self.max_fps);
+            return Some(self.state);
+        }
+        None
+    }
+
+    /// Direct set (control channel / tests), clamped.
+    pub fn set(&mut self, bitrate_kbps: Option<u32>, fps: Option<u32>) -> QosState {
+        if let Some(b) = bitrate_kbps {
+            self.state.bitrate_kbps = b.clamp(self.min_bitrate, self.max_bitrate);
+        }
+        if let Some(f) = fps {
+            self.state.fps = f.clamp(self.min_fps, self.max_fps);
+        }
+        self.state
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bad_lag_cuts_bitrate_first() {
+        let mut q = Qos::new(2000, 30, 2500, 60);
+        assert!(q.on_lag(300).is_none());
+        let s = q.on_lag(300).unwrap();
+        assert_eq!(s.bitrate_kbps, 1400);
+        assert_eq!(s.fps, 30);
+    }
+
+    #[test]
+    fn fps_only_at_bitrate_floor() {
+        let mut q = Qos::new(300, 30, 2500, 60);
+        q.on_lag(500);
+        let s = q.on_lag(500).unwrap();
+        assert_eq!(s.fps, 15);
+    }
+
+    #[test]
+    fn good_lag_raises_slowly() {
+        let mut q = Qos::new(800, 15, 2500, 60);
+        for _ in 0..9 {
+            assert!(q.on_lag(30).is_none());
+        }
+        assert!(q.on_lag(30).is_some());
+    }
+
+    #[test]
+    fn set_clamps() {
+        let mut q = Qos::new(800, 15, 2500, 60);
+        let s = q.set(Some(99999), Some(999));
+        assert_eq!(s.bitrate_kbps, 2500);
+        assert_eq!(s.fps, 60);
+    }
+}

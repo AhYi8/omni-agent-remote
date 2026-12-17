@@ -1,0 +1,463 @@
+#!/usr/bin/env python3
+"""Remote-desktop tests: session auth, coord mapping, input events,
+admin gating, MediaMTX auth callback, with a fake WS agent."""
+import hashlib
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).parent.parent))
+import gateway as gw  # noqa: E402
+from test_agent_ws import ws_connect, ws_recv, ws_send  # noqa: E402
+import test_agent_ws  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+TMP = Path("/tmp/mcp-gateway-remote-test")
+TMP.mkdir(exist_ok=True)
+PORT = 18798
+test_agent_ws.PORT = PORT
+
+RECEIVED = []
+
+
+def unit_tests():
+    # Windows client: ffmpeg pre-downloads in background on connect,
+    # not on first remote-desktop click (static check; no pwsh here)
+    agent = (ROOT / "agent.ps1").read_text(encoding="utf-8")
+    assert "$script:ClientVersion = '0.6.4'" in agent
+    # PS5.1 without BOM parses as GBK: agent.ps1 must stay pure ASCII
+    # (non-ASCII once crashed every updated client on startup)
+    raw = (ROOT / "agent.ps1").read_bytes()
+    assert all(b < 128 for b in raw), "agent.ps1 has non-ASCII bytes"
+    # half-second keyframe interval so WHEP reconnects show a picture
+    # quickly at every tier (both stream-start and tier-restart paths)
+    assert "$gop = [Math]::Max(1, $Fps)" in agent
+    assert "$gop = [Math]::Max(1, [int]$t.fps)" in agent
+    assert "[Math]::Max(15," not in agent
+    # admin: tier/resolution change or a frozen picture auto-reconnects
+    # WHEP playback without dropping the control session
+    admin = (ROOT / "admin.html").read_text(encoding="utf-8")
+    for frag in ("remoteConnectWhep", "remoteReconnectSoon",
+                 "remoteWatchStall", "requestVideoFrameCallback",
+                 "remote.failSince", "jitterBufferTarget = 0",
+                 "playoutDelayHint = 0", "remoteCheckLag",
+                 "remoteFeedback", "jitterBufferDelay",
+                 "/admin/api/remote/feedback",
+                 "画面卡住了", "正在重新连接画面"):
+        assert frag in admin, frag
+    assert "function Start-FfmpegPredownload" in agent
+    assert agent.count("Start-FfmpegPredownload ((") == 2  # enrolled+hello_ok
+    assert "[runspacefactory]::CreateRunspace()" in agent
+    assert "ffmpeg predownload failed (retry next connect)" in agent
+    # on-demand fallback in Get-Ffmpeg remains
+    assert "ffmpeg not available" in agent
+    # native streamer: preferred publisher, ffmpeg fallback, hot QoS
+    for frag in ("function Start-NativeStream", "streamer.exe",
+                 "streamer predownloaded from gateway",
+                 "falling back to ffmpeg", "Send-StreamerCmd",
+                 '"cmd":"lag"', "native:$($state.Encoder)"):
+        assert frag in agent, frag
+    # streamer crate: scrap/hwcodec/enigo pinned, QoS + RTSP present
+    cargo = (ROOT / "streamer" / "Cargo.toml").read_text()
+    for frag in ("scrap", "hwcodec", "enigo",
+                 "0ecb288fd10273fc3e5d789ad8cfe6af181aec13"):
+        assert frag in cargo, frag
+    assert (ROOT / "streamer" / "src" / "qos.rs").is_file()
+    assert (ROOT / "streamer" / "src" / "rtsp.rs").is_file()
+    assert (ROOT / ".github" / "workflows" /
+            "build-streamer.yml").is_file()
+    # gateway manifest distributes streamer.exe like ffmpeg
+    gw_src = (ROOT / "gateway.py").read_text()
+    for frag in ('"streamer_exe"', '"streamer_sha256"',
+                 '"streamer_version"'):
+        assert frag in gw_src, frag
+    # coordinate mapping: corners, center, clamping
+    assert gw.map_remote_coord(0, 0, 2560, 1600) == (0, 0)
+    assert gw.map_remote_coord(1, 1, 2560, 1600) == (2559, 1599)
+    assert gw.map_remote_coord(0.5, 0.5, 2560, 1600) == (1280, 800)
+    assert gw.map_remote_coord(2, -1, 1920, 1080) == (1919, 0)
+    assert gw.remote_path("abc/def") == "desktop-abc-def"
+    # event cleaning: drag sequence, wheel, combo keys, text
+    ev = gw.clean_remote_events([
+        {"type": "down", "button": "left", "nx": 0.25, "ny": 0.5},
+        {"type": "move", "nx": 0.5, "ny": 0.5},
+        {"type": "up", "button": "left", "nx": 0.5, "ny": 0.5},
+        {"type": "wheel", "delta_y": -120, "nx": 0.5, "ny": 0.5},
+        {"type": "key_down", "key": "Control"},
+        {"type": "key_down", "key": "c"},
+        {"type": "key_up", "key": "c"},
+        {"type": "key_up", "key": "Control"},
+        {"type": "text", "text": "你好"},
+    ], 2560, 1600)
+    assert ev[0] == {"type": "down", "x": 640, "y": 800, "button": "left"}
+    assert ev[3]["delta_y"] == -120
+    assert ev[-1]["text"] == "你好"
+    for bad in ([{"type": "down", "button": "x", "nx": 0, "ny": 0}],
+                [{"type": "key_down", "key": "F13x"}],
+                [{"type": "nope"}], [], [{"type": "text", "text": ""}]):
+        try:
+            gw.clean_remote_events(bad, 1920, 1080)
+            raise AssertionError(f"accepted bad events {bad}")
+        except ValueError:
+            pass
+    # adaptive tiers + GPU scale path + monitor (static; no pwsh)
+    assert gw.remote_tier(0)["fps"] == 60
+    assert gw.remote_tier(99)["tier"] == 4
+    assert gw.remote_tier("x")["tier"] == 0
+    # RustDesk-scale bitrates; bitrate drops before fps
+    assert [t["bitrate_kbps"] for t in gw.REMOTE_TIERS] == \
+        [2500, 1800, 1500, 1000, 800]
+    assert [t["fps"] for t in gw.REMOTE_TIERS] == [60, 60, 30, 30, 15]
+    assert all("width" not in t for t in gw.REMOTE_TIERS)  # fixed res
+    for frag in ("scale_qsv=", "scale_cuda=", "hwmap=derive_device=qsv",
+                 "Start-StreamMonitor", "speed=", "0.9",
+                 "Restart-Tier", "stream_status", "stream_feedback",
+                 "Invoke-StreamFeedback", "PendingAction",
+                 "viewer lag, lowering bitrate",
+                 "udp publish failed, tcp fallback",
+                 "viewer stall, udp publish -> tcp",
+                 "'-preset', 'ultrafast'", "'-preset', 'veryfast'",
+                 "'-low_power', '1'", "'-preset', 'p1'",
+                 "'-rtsp_transport', $Transport",
+                 "Transport = $(if ($channel -eq 'direct')",
+                 "RemoteInput]::Mouse", "input_size="):
+        assert frag in agent, frag
+    # fastest presets only: slower presets are encoder delay
+    for slow in ("'medium'", "superfast", "'p4'"):
+        assert slow not in agent, slow
+    # MediaMTX allows UDP publish (direct) + TCP (relay/fallback)
+    mtx = (ROOT / "mediamtx.yml").read_text(encoding="utf-8")
+    assert "rtspTransports: [udp, tcp]" in mtx
+    assert "rtspTransports: [udp, tcp]" in mtx  # UDP ports default 8000/8001
+    # click bug regression: no PowerShell nested-struct assignment
+    assert "$inp.mi.dwFlags" not in agent
+    assert "$inp.ki." not in agent
+    # move coalescing keeps down/up
+    ev2 = gw.clean_remote_events([
+        {"type": "move", "nx": 0.1, "ny": 0.1},
+        {"type": "move", "nx": 0.2, "ny": 0.2},
+        {"type": "down", "button": "right", "nx": 0.2, "ny": 0.2},
+        {"type": "move", "nx": 0.3, "ny": 0.3},
+        {"type": "up", "button": "right", "nx": 0.3, "ny": 0.3},
+    ], 1000, 1000)
+    assert [e["type"] for e in ev2] == ["move", "down", "move", "up"], ev2
+    assert ev2[0]["x"] == 200 and ev2[1]["button"] == "right"
+    # channel fallback decision
+    assert gw.choose_remote_channel(True) == {
+        "channel": "direct", "fps": 60, "bitrate_kbps": 2500}
+    assert gw.choose_remote_channel(False) == {
+        "channel": "relay443", "fps": 30, "bitrate_kbps": 1500}
+    print("remote unit tests ok")
+
+
+def req(method, path, body=None, cookie="", csrf=""):
+    r = urllib.request.Request(
+        f"http://127.0.0.1:{PORT}{path}", method=method,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"Content-Type": "application/json",
+                 "Cookie": cookie, "X-Admin-CSRF": csrf})
+    try:
+        with urllib.request.urlopen(r, timeout=15) as resp:
+            return resp.status, resp.headers, resp.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers, e.read().decode()
+
+
+def agent_loop(sock, stop):
+    while not stop.is_set():
+        try:
+            msg = ws_recv(sock)
+        except Exception:
+            return
+        if msg.get("type") != "req":
+            continue
+        method, params = msg["method"], msg.get("params") or {}
+        RECEIVED.append((method, params))
+        if method == "start_stream":
+            assert params["rtsp_url"].startswith(
+                "rtsp://publisher:"), params
+            assert ":8554/desktop-" in params["rtsp_url"], params
+            assert params["tunnel_url"].endswith("/remote-tunnel"), params
+            assert params["probe_timeout_ms"] == 3000, params
+            assert params["relay_fps"] == 30, params
+            assert params["tier"] == 0 and len(params["tiers"]) == 5, params
+            assert params["session_id"] and params["publish_key"], params
+            result = {"ok": True, "encoder": "libx264",
+                      "channel": "relay443", "transport": "tcp",
+                      "fps": 30, "bitrate_kbps": 1500,
+                      "real_w": 2560, "real_h": 1600,
+                      "stream_w": 1280, "stream_h": 800, "tier": 2}
+        elif method == "stream_status":
+            result = {"ok": True, "streaming": True, "tier": 3,
+                      "stream_w": 960, "stream_h": 600, "fps": 15,
+                      "bitrate_kbps": 1200, "channel": "relay443",
+                      "encoder": "h264_qsv", "speed": 0.42,
+                      "reason": "电脑推流跟不上，自动降低画质保流畅"}
+        elif method == "stream_feedback":
+            assert params["action"] in ("downgrade", "stall"), params
+            result = {"ok": True, "streaming": True, "tier": 3,
+                      "transport": "tcp"}
+        elif method in ("stop_stream", "remote_input", "ping"):
+            result = {"ok": True, "pong": True}
+        elif method == "tools_list":
+            result = {"tools": []}
+        else:
+            ws_send(sock, {"type": "res", "id": msg["id"], "ok": False,
+                           "error": "unknown"})
+            continue
+        ws_send(sock, {"type": "res", "id": msg["id"], "ok": True,
+                       "result": result})
+
+
+def ws_send_binary(sock, data):
+    mask = os.urandom(4)
+    head = bytes([0x82])
+    n = len(data)
+    if n < 126:
+        head += bytes([0x80 | n])
+    elif n < 65536:
+        head += bytes([0x80 | 126]) + struct.pack(">H", n)
+    else:
+        head += bytes([0x80 | 127]) + struct.pack(">Q", n)
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+    sock.sendall(head + mask + masked)
+
+
+def ws_recv_raw(sock):
+    def exact(n):
+        buf = b""
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            assert chunk, "closed"
+            buf += chunk
+        return buf
+    head = exact(2)
+    length = head[1] & 0x7F
+    if length == 126:
+        length = struct.unpack(">H", exact(2))[0]
+    elif length == 127:
+        length = struct.unpack(">Q", exact(8))[0]
+    return head[0] & 0x0F, exact(length)
+
+
+def fake_rtsp_server():
+    """Echo server standing in for MediaMTX RTSP port."""
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+    received = []
+
+    def loop():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except Exception:
+                return
+            def handle(c=conn):
+                try:
+                    while True:
+                        data = c.recv(65536)
+                        if not data:
+                            break
+                        received.append(data)
+                        c.sendall(b"RTSP/1.0 200 OK\r\n\r\n")
+                except Exception:
+                    pass
+                finally:
+                    c.close()
+            threading.Thread(target=handle, daemon=True).start()
+    threading.Thread(target=loop, daemon=True).start()
+    return srv, srv.getsockname()[1], received
+
+
+def main():
+    unit_tests()
+    for f in ("hosts.json", "enroll.json", "remote_sessions.json",
+              "audit.log"):
+        (TMP / f).unlink(missing_ok=True)
+    (TMP / "tokens.json").write_text("[]")
+    rtsp_srv, rtsp_port, rtsp_received = fake_rtsp_server()
+    cfg = {"listen_port": PORT,
+           "remote_tunnel_target_port": rtsp_port,
+           "tokens_file": str(TMP / "tokens.json"),
+           "audit_log": str(TMP / "audit.log"),
+           "disabled_file": str(TMP / "DISABLED")}
+    (TMP / "config.json").write_text(json.dumps(cfg))
+    admin_pw = subprocess.run(
+        [sys.executable, str(ROOT / "gateway.py"), "admin-password",
+         "--config", str(TMP / "config.json")],
+        check=True, capture_output=True, text=True).stdout.strip()
+    code = "remote-code-123"
+    (TMP / "enroll.json").write_text(json.dumps([{
+        "sha256": hashlib.sha256(code.encode()).hexdigest(),
+        "name_hint": "remotepc", "expires": time.time() + 600}]))
+    proc = subprocess.Popen(
+        [sys.executable, str(ROOT / "gateway.py"), "serve",
+         "--config", str(TMP / "config.json")],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        for _ in range(50):
+            try:
+                urllib.request.urlopen(
+                    f"http://127.0.0.1:{PORT}/healthz", timeout=2)
+                break
+            except Exception:
+                time.sleep(0.2)
+        # unauthenticated: cannot start / input
+        st, _, _ = req("POST", "/admin/api/remote/start",
+                       {"host": "remotepc"})
+        assert st == 401, st
+        # fake agent enrolls (windows)
+        sock = ws_connect()
+        ws_send(sock, {"type": "enroll", "code": code,
+                       "hostname": "REMOTEPC", "username": "tester",
+                       "os": "windows"})
+        enrolled = ws_recv(sock)
+        assert enrolled["type"] == "enrolled", enrolled
+        stop = threading.Event()
+        threading.Thread(target=agent_loop, args=(sock, stop),
+                         daemon=True).start()
+        time.sleep(0.5)
+        # admin login
+        st, headers, body = req("POST", "/admin/api/login",
+                                {"password": admin_pw})
+        assert st == 200, body
+        csrf = json.loads(body)["csrf"]
+        cookie = headers["Set-Cookie"].split(";")[0]
+        # start session
+        st, _, body = req("POST", "/admin/api/remote/start",
+                          {"host": "remotepc"}, cookie, csrf)
+        assert st == 200, body
+        sess = json.loads(body)
+        assert sess["whep_url"].endswith("/whep"), sess
+        assert sess["real_w"] == 2560 and sess["view_key"], sess
+        assert sess["channel"] == "relay443" and sess["fps"] == 30, sess
+        assert sess["tier"] == 2 and sess["stream_w"] == 1280, sess
+        # status endpoint reflects adaptive downgrade from client
+        st, _, body = req("POST", "/admin/api/remote/status",
+                          {"session_id": sess["session_id"]}, cookie, csrf)
+        assert st == 200, body
+        status = json.loads(body)
+        assert status["tier"] == 3 and status["fps"] == 15, status
+        assert "自动降低画质" in status["reason"], status
+        # tunnel: wrong publish key denied
+        sessions = json.loads(
+            (TMP / "remote_sessions.json").read_text())
+        rec = sessions[sess["session_id"]]
+        bad = ws_connect("/remote-tunnel")
+        ws_send(bad, {"type": "tunnel_hello",
+                      "session_id": sess["session_id"],
+                      "publish_key": "wrong", "path": sess["path"]})
+        assert ws_recv(bad)["type"] == "error"
+        bad.close()
+        # tunnel: correct key forwards bytes both ways
+        tun = ws_connect("/remote-tunnel")
+        ws_send(tun, {"type": "tunnel_hello",
+                      "session_id": sess["session_id"],
+                      "publish_key": rec["publish_key"],
+                      "path": sess["path"]})
+        assert ws_recv(tun)["type"] == "tunnel_ok"
+        ws_send_binary(tun, b"OPTIONS rtsp://x RTSP/1.0\r\n\r\n")
+        opcode, payload = ws_recv_raw(tun)
+        assert opcode == 0x2 and b"200 OK" in payload, payload
+        assert any(b"OPTIONS" in d for d in rtsp_received)
+        # duplicate tunnel for same session denied
+        dup = ws_connect("/remote-tunnel")
+        ws_send(dup, {"type": "tunnel_hello",
+                      "session_id": sess["session_id"],
+                      "publish_key": rec["publish_key"],
+                      "path": sess["path"]})
+        assert ws_recv(dup)["type"] == "error"
+        dup.close()
+        # MediaMTX auth: viewer ok, wrong key denied, publisher ok
+        st, _, _ = req("POST", "/internal/mediamtx/auth", {
+            "action": "read", "path": sess["path"], "user": "viewer",
+            "password": sess["view_key"]})
+        assert st == 200, st
+        st, _, _ = req("POST", "/internal/mediamtx/auth", {
+            "action": "read", "path": sess["path"], "user": "viewer",
+            "password": "wrong"})
+        assert st == 401, st
+        st, _, _ = req("POST", "/internal/mediamtx/auth", {
+            "action": "publish", "path": sess["path"],
+            "user": "viewer", "password": sess["view_key"]})
+        assert st == 401, st
+        # input: drag + combo + text reach agent with real coords
+        st, _, body = req("POST", "/admin/api/remote/input", {
+            "session_id": sess["session_id"], "events": [
+                {"type": "down", "button": "left", "nx": 0.5, "ny": 0.5},
+                {"type": "move", "nx": 0.75, "ny": 0.25},
+                {"type": "up", "button": "left", "nx": 0.75, "ny": 0.25},
+                {"type": "key_down", "key": "Control"},
+                {"type": "text", "text": "hi"},
+            ]}, cookie, csrf)
+        assert st == 200, body
+        time.sleep(0.3)
+        inputs = [p for m, p in RECEIVED if m == "remote_input"]
+        assert inputs and inputs[-1]["events"][0]["x"] == 1280, inputs
+        assert inputs[-1]["events"][1]["x"] == 1919, inputs
+        # bad session denied
+        st, _, _ = req("POST", "/admin/api/remote/input", {
+            "session_id": "nope",
+            "events": [{"type": "move", "nx": 0, "ny": 0}]}, cookie, csrf)
+        assert st == 404, st
+        # lag feedback reaches agent; bad action rejected
+        st, _, body = req("POST", "/admin/api/remote/feedback", {
+            "session_id": sess["session_id"], "action": "downgrade",
+            "lag_ms": 320}, cookie, csrf)
+        assert st == 200, body
+        assert json.loads(body)["transport"] == "tcp", body
+        fb = [p for m, p in RECEIVED if m == "stream_feedback"]
+        assert fb and fb[-1] == {"action": "downgrade", "lag_ms": 320}, fb
+        st, _, _ = req("POST", "/admin/api/remote/feedback", {
+            "session_id": sess["session_id"], "action": "nope"},
+            cookie, csrf)
+        assert st == 400, st
+        st, _, _ = req("POST", "/admin/api/remote/feedback", {
+            "session_id": "nope", "action": "stall"}, cookie, csrf)
+        assert st == 404, st
+        # stop: keys die
+        st, _, body = req("POST", "/admin/api/remote/stop",
+                          {"session_id": sess["session_id"]},
+                          cookie, csrf)
+        assert st == 200, body
+        st, _, _ = req("POST", "/internal/mediamtx/auth", {
+            "action": "read", "path": sess["path"], "user": "viewer",
+            "password": sess["view_key"]})
+        assert st == 401, st
+        tun.close()
+        time.sleep(0.3)
+        dead = ws_connect("/remote-tunnel")
+        ws_send(dead, {"type": "tunnel_hello",
+                       "session_id": sess["session_id"],
+                       "publish_key": rec["publish_key"],
+                       "path": sess["path"]})
+        assert ws_recv(dead)["type"] == "error"
+        dead.close()
+        audit = (TMP / "audit.log").read_text()
+        assert "remote_start" in audit and "remote_stop" in audit
+        assert "relay443" in audit and "remote_tunnel_open" in audit
+        assert "remote_tunnel_denied" in audit
+        stop.set()
+        sock.close()
+        print("REMOTE DESKTOP TESTS PASSED")
+    finally:
+        proc.terminate()
+        try:
+            print(proc.stdout.read()[-1500:])
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()

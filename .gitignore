@@ -5,3 +5,5 @@ secrets/
 logs/
 data/
 *.bak
+
+streamer/target/

@@ -78,6 +78,7 @@ h2{font-size:16px;margin:0 0 14px}
     <button data-tab="hosts">电脑管理</button>
     <button data-tab="tokens">Token 管理</button>
     <button data-tab="audit">审计日志</button>
+    <button data-tab="remote">远程桌面</button>
     <button data-tab="tools">工具测试</button>
     <button data-tab="access">接入说明</button>
     <button data-tab="settings">设置</button>
@@ -157,6 +158,21 @@ h2{font-size:16px;margin:0 0 14px}
       <button class="ghost" id="auditRefresh">刷新</button>
       <button class="ghost" id="auditExport">导出 CSV</button></div>
       <div style="height:12px"></div><div id="auditList"></div>
+    </div>
+  </section>
+
+  <section id="tab-remote" class="hidden">
+    <div class="card"><h2>远程桌面</h2>
+      <div class="row">
+        <select id="remoteHost" style="width:230px"></select>
+        <button id="remoteStartBtn" onclick="remoteStart()">连接并操控</button>
+        <button class="ghost" onclick="remoteStop()">断开</button>
+        <span class="muted" id="remoteInfo">选一台在线的 Windows 电脑，点连接后在画面上直接用鼠标键盘操控</span>
+      </div>
+      <div style="height:12px"></div>
+      <video id="remoteVideo" autoplay playsinline muted tabindex="0"
+        style="width:100%;background:#000;border-radius:10px;outline:none;cursor:crosshair"></video>
+      <p class="muted">支持：鼠标移动/点击/拖拽/右键/滚轮、键盘输入、Ctrl/Alt/Shift 组合键。画面 60 帧推流；锁屏和 UAC 弹窗画面看不到（系统限制）。</p>
     </div>
   </section>
 
@@ -455,7 +471,7 @@ function renderHostSelects(){
   const opts = (status.hosts||[]).map(h=>
       `<option value="${esc(h.name)}">${esc(h.name)}${h.disabled?'（已停用）':(h.online?'':'（离线）')}</option>`)
     .join('');
-  for(const id of ['shotHost','toolHost']){
+  for(const id of ['shotHost','toolHost','remoteHost']){
     const sel = $(id), cur = sel.value;
     sel.innerHTML = opts;
     if([...sel.options].some(o=>o.value===cur)) sel.value = cur;
@@ -577,6 +593,7 @@ const EVENT_LABELS = {
   admin_password:'修改密码', admin_toggle:'网关开关',
   host_connected:'电脑连入', host_enrolled:'电脑注册',
   host_unregistered:'电脑注销', enroll_created:'生成安装命令',
+  remote_start:'远程桌面连接', remote_stop:'远程桌面断开', remote_start_fail:'远程桌面启动失败', remote_tunnel_open:'远程桌面443中继开启', remote_tunnel_close:'远程桌面443中继关闭', remote_tunnel_denied:'远程桌面中继被拒',
 };
 function fmtTime(ts){
   const d = new Date(ts);
@@ -641,7 +658,7 @@ $('refreshBtn').onclick = ()=>{ loadStatus(); loadAudit(); toast('已刷新'); }
 document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));
   b.classList.add('on');
-  ['dash','hosts','tokens','audit','tools','access','settings'].forEach(t=>
+  ['dash','hosts','tokens','audit','remote','tools','access','settings'].forEach(t=>
     $('tab-'+t).classList.toggle('hidden', t!==b.dataset.tab));
   if(b.dataset.tab==='audit') loadAudit();
 });
@@ -746,6 +763,294 @@ $('pwChange').onclick = async ()=>{
     toast('密码已修改'); $('pwCur').value=''; $('pwNew').value='';
   }catch(e){ toast(e.message); }
 };
+
+
+// ---- remote desktop: WHEP playback + mouse/keyboard control ----
+let remote = null; // {session_id, pc, queue, timer, ...}
+function remoteStatus(msg){ $('remoteInfo').textContent = msg; }
+function remoteTierTxt(t){
+  return '画质档位 '+(t.tier??0)+'：'+(t.stream_w||'?')+'×'+
+    (t.stream_h||'?')+' · '+(t.fps||'?')+' 帧 · '+
+    ((t.bitrate_kbps||0)/1000)+' Mbps';
+}
+// (Re)negotiate WHEP playback only. The control session (session_id,
+// input queue, status polling) is untouched, so mouse/keyboard keep
+// working while the picture reconnects. Needed because a tier change
+// restarts ffmpeg at a new resolution/fps and the old decoder freezes
+// on the last frame instead of picking up the new stream.
+async function remoteConnectWhep(reason){
+  if(!remote || remote.reconnecting) return;
+  const gen = remote.gen;
+  remote.reconnecting = true;
+  remote.lastReconnect = Date.now();
+  if(reason) remoteStatus(reason+'，正在重新连接画面…（操控不受影响）');
+  const old = remote.pc;
+  const pc = new RTCPeerConnection();
+  remote.pc = pc;
+  pc.addTransceiver('video', {direction:'recvonly'});
+  pc.ontrack = ev=>{ try{ ev.receiver.jitterBufferTarget = 0; }catch(e){}
+    try{ ev.receiver.playoutDelayHint = 0; }catch(e){}
+    const v = $('remoteVideo');
+    v.srcObject = ev.streams[0];
+    v.play().catch(()=>{});
+    remoteMarkFrame();
+  };
+  pc.onconnectionstatechange = ()=>{
+    if(!remote || remote.pc !== pc) return;
+    if(pc.connectionState==='failed' ||
+       pc.connectionState==='disconnected')
+      remoteReconnectSoon('画面连接断了');
+  };
+  try{
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await new Promise(res=>{
+      if(pc.iceGatheringState==='complete') return res();
+      pc.onicegatheringstatechange = ()=>{
+        if(pc.iceGatheringState==='complete') res(); };
+      setTimeout(res, 3000);
+    });
+    const r = await fetch(remote.whep_url, {method:'POST',
+      headers:{'Content-Type':'application/sdp',
+        'Authorization':'Basic '+btoa(remote.view_user+':'+remote.view_key)},
+      body: pc.localDescription.sdp});
+    if(!r.ok) throw new Error('播放连接失败 HTTP '+r.status+
+      '（反代 /remote/ 或 UDP/TCP 8189 可能没通）');
+    await pc.setRemoteDescription({type:'answer', sdp: await r.text()});
+    if(!remote || remote.gen !== gen){ pc.close(); return; }
+    if(old && old !== pc){ try{ old.close(); }catch(e){} }
+    remoteMarkFrame();
+    remote.failSince = 0; remote.failCount = 0;
+    remoteStatus('已连接 · 通道 '+remote.chanTxt+
+      '：点画面即可操控（鼠标/拖拽/滚轮/键盘/组合键）');
+  }catch(e){
+    if(remote && remote.gen === gen){
+      // Transient 404 while ffmpeg restarts between tiers is normal:
+      // retry silently with backoff, only tell the user after 10s.
+      if(!remote.failSince) remote.failSince = Date.now();
+      remote.failCount = (remote.failCount||0)+1;
+      if(Date.now()-remote.failSince > 10000)
+        remoteStatus('画面暂时连不上，正在自动重试…（操控不受影响）');
+      const backoff = Math.min(4000, 500*Math.pow(2, remote.failCount-1));
+      clearTimeout(remote.reconnectTimer);
+      remote.reconnectTimer = setTimeout(()=>{
+        if(remote && remote.gen===gen) remoteConnectWhep('');
+      }, backoff);
+    }
+  }finally{
+    if(remote && remote.gen === gen) remote.reconnecting = false;
+  }
+}
+// Debounced reconnect with cooldown so a flapping stream cannot spin
+// a tight reconnect loop.
+function remoteReconnectSoon(reason, force){
+  if(!remote || remote.reconnecting) return;
+  const wait = force ? 0 :
+    Math.max(0, 8000 - (Date.now()-(remote.lastReconnect||0)));
+  clearTimeout(remote.reconnectTimer);
+  remote.reconnectTimer = setTimeout(()=>{
+    if(remote) remoteConnectWhep(reason);
+  }, wait);
+}
+function remoteMarkFrame(){
+  if(!remote) return;
+  remote.lastFrameAt = Date.now();
+  remote.lastVideoTime = $('remoteVideo').currentTime;
+}
+// Stall watchdog: if no new frame arrives for a few seconds while we
+// believe we are connected, the decoder is frozen -- reconnect WHEP.
+function remoteWatchStall(){
+  if(!remote || remote.reconnecting) return;
+  const v = $('remoteVideo');
+  if(v.currentTime !== remote.lastVideoTime) remoteMarkFrame();
+  else if(remote.lastFrameAt &&
+          Date.now()-remote.lastFrameAt > 4000){
+    remoteFeedback('stall', Date.now()-remote.lastFrameAt);
+    remoteReconnectSoon('画面卡住了');
+  }
+}
+// End-to-end lag signal: the browser measures its own jitter-buffer
+// delay (inbound-rtp stats); sustained >150ms asks the client (via
+// gateway) to step the tier down -- bitrate first, then fps, the
+// RustDesk QoS order. A frozen picture reports 'stall' so a blocked
+// UDP publish can fall back to TCP. Cooldown keeps it from flapping.
+async function remoteFeedback(action, lagMs){
+  if(!remote) return;
+  const now = Date.now();
+  if(now-(remote.lastFeedback||0) < 15000) return;
+  remote.lastFeedback = now;
+  try{ await api('/admin/api/remote/feedback',
+    {session_id:remote.session_id, action, lag_ms:Math.round(lagMs||0)});
+  }catch(e){}
+}
+async function remoteCheckLag(){
+  if(!remote || !remote.pc || remote.reconnecting) return;
+  try{
+    const stats = await remote.pc.getStats();
+    let lagMs = 0;
+    stats.forEach(r=>{
+      if(r.type==='inbound-rtp' && r.kind==='video' &&
+         r.jitterBufferEmittedCount > 0)
+        lagMs = 1000 * r.jitterBufferDelay / r.jitterBufferEmittedCount;
+    });
+    remote.lagMs = lagMs;
+    if(lagMs > 150){
+      remote.lagBad = (remote.lagBad||0)+1;
+      if(remote.lagBad >= 2){
+        remote.lagBad = 0;
+        remoteStatus('画面延迟偏高（约 '+Math.round(lagMs)+
+          ' 毫秒），正在自动降低码率保流畅…');
+        remoteFeedback('downgrade', lagMs);
+      }
+    }else remote.lagBad = 0;
+  }catch(e){}
+}
+async function remoteStart(){
+  const host = $('remoteHost').value;
+  if(!host){ toast('先选一台电脑'); return; }
+  await remoteStop(true);
+  remoteStatus('正在让电脑开始推流…（第一次可能要下载推流组件，稍等）');
+  let s;
+  try{ s = await api('/admin/api/remote/start', {host}); }
+  catch(e){ remoteStatus('启动失败：'+e.message); return; }
+  const chanTxt = (s.channel==='relay443'
+    ? '443 中继（这台电脑网络只放行 443，已自动切换）' : '直连')+
+    ' · '+remoteTierTxt(s)+
+    (s.encoder?' · 编码 '+s.encoder:'')+
+    (s.real_w?' · 屏幕 '+s.real_w+'×'+s.real_h:'');
+  remote = {session_id:s.session_id, pc:null, queue:[], timer:null,
+            real_w:s.real_w, real_h:s.real_h, tier:s.tier,
+            stream_w:s.stream_w, stream_h:s.stream_h,
+            whep_url:s.whep_url, view_user:s.view_user,
+            view_key:s.view_key, chanTxt, gen:Date.now(),
+            reconnecting:false, lastReconnect:0,
+            lastFrameAt:0, lastVideoTime:-1,
+            statusTimer:null, stallTimer:null, reconnectTimer:null};
+  await remoteConnectWhep('');
+  if(!remote) return;
+  $('remoteVideo').focus();
+  // Frame-arrival signal where supported (Chrome/Edge); the stall
+  // watchdog's currentTime check covers other browsers.
+  const v = $('remoteVideo');
+  if(v.requestVideoFrameCallback){
+    const gen = remote.gen;
+    const onFrame = ()=>{ remoteMarkFrame();
+      if(remote && remote.gen===gen) v.requestVideoFrameCallback(onFrame); };
+    v.requestVideoFrameCallback(onFrame);
+  }
+  remote.stallTimer = setInterval(()=>{ remoteWatchStall();
+    remoteCheckLag(); }, 1000);
+  remote.statusTimer = setInterval(async ()=>{
+    if(!remote) return;
+    try{
+      const t = await api('/admin/api/remote/status',
+        {session_id:remote.session_id});
+      const changed = t.tier !== remote.tier ||
+        (t.stream_w && t.stream_w !== remote.stream_w) ||
+        (t.stream_h && t.stream_h !== remote.stream_h);
+      if(changed){
+        remote.tier = t.tier;
+        remote.stream_w = t.stream_w; remote.stream_h = t.stream_h;
+        remote.chanTxt = remote.chanTxt.replace(/画质档位.*?(?= · 编码| · 屏幕|$)/,
+          remoteTierTxt(t));
+        // Resolution is fixed for the session; only fps/bitrate
+        // adapt, so the picture continues without reconnecting.
+        // Reconnect only if the size somehow changed.
+        if(t.stream_w && remote.prevW && t.stream_w !== remote.prevW)
+          remoteReconnectSoon('画质已自动调整 · 当前'+remoteTierTxt(t), true);
+        else
+          remoteStatus('已连接 · 通道 '+remote.chanTxt+
+            '：点画面即可操控（鼠标/拖拽/滚轮/键盘/组合键）');
+        remote.prevW = t.stream_w;
+      }
+    }catch(e){}
+  }, 5000);
+}
+async function remoteStop(notify=true){
+  if(!remote) return;
+  const sid = remote.session_id;
+  clearInterval(remote.statusTimer);
+  clearInterval(remote.stallTimer);
+  clearTimeout(remote.reconnectTimer);
+  try{ if(remote.pc) remote.pc.close(); }catch(e){}
+  $('remoteVideo').srcObject = null;
+  remote = null;
+  if(notify){
+    try{ await api('/admin/api/remote/stop', {session_id:sid}); }catch(e){}
+    remoteStatus('已断开');
+  }
+}
+function remoteQueue(ev){
+  if(!remote) return;
+  // Coalesce moves only (keep latest); down/up/wheel/keys are never
+  // merged or delayed -- flush them immediately so clicks land.
+  if(ev.type==='move' && remote.queue.length &&
+     remote.queue[remote.queue.length-1].type==='move')
+    remote.queue[remote.queue.length-1] = ev;
+  else
+    remote.queue.push(ev);
+  if(ev.type!=='move' || remote.queue.length >= 50)
+    return remoteFlush();
+  if(!remote.timer) remote.timer = setTimeout(remoteFlush, 30);
+}
+async function remoteFlush(){
+  if(!remote) return;
+  clearTimeout(remote.timer); remote.timer = null;
+  const events = remote.queue.splice(0, remote.queue.length);
+  if(!events.length) return;
+  try{ await api('/admin/api/remote/input',
+    {session_id:remote.session_id, events}); }
+  catch(e){ remoteStatus('操控失败：'+e.message); }
+}
+function remoteNorm(e){
+  const v = $('remoteVideo'), r = v.getBoundingClientRect();
+  const vw = v.videoWidth || 1920, vh = v.videoHeight || 1200;
+  const scale = Math.min(r.width/vw, r.height/vh);
+  const cw = vw*scale, ch = vh*scale;
+  const ox = r.left + (r.width-cw)/2, oy = r.top + (r.height-ch)/2;
+  return {nx: Math.min(1, Math.max(0, (e.clientX-ox)/cw)),
+          ny: Math.min(1, Math.max(0, (e.clientY-oy)/ch))};
+}
+(function(){
+  const v = document.getElementById('remoteVideo');
+  if(!v) return;
+  let lastMove = 0;
+  v.addEventListener('mousemove', e=>{
+    const now = performance.now();
+    if(now-lastMove < 33) return; lastMove = now;
+    remoteQueue({type:'move', ...remoteNorm(e)});
+  });
+  v.addEventListener('mousedown', e=>{
+    v.focus(); e.preventDefault();
+    remoteQueue({type:'down', button:['left','middle','right'][e.button]||'left',
+      ...remoteNorm(e)});
+  });
+  window.addEventListener('mouseup', e=>{
+    if(!remote) return;
+    remoteQueue({type:'up', button:['left','middle','right'][e.button]||'left',
+      ...remoteNorm(e)});
+  });
+  v.addEventListener('contextmenu', e=>e.preventDefault());
+  v.addEventListener('wheel', e=>{
+    e.preventDefault();
+    remoteQueue({type:'wheel', delta_y: Math.round(-e.deltaY),
+      delta_x: Math.round(e.deltaX), ...remoteNorm(e)});
+  }, {passive:false});
+  v.addEventListener('keydown', e=>{
+    if(!remote) return;
+    e.preventDefault();
+    if(e.key.length===1 && !e.ctrlKey && !e.altKey && !e.metaKey)
+      remoteQueue({type:'text', text:e.key});
+    else
+      remoteQueue({type:'key_down', key:e.key});
+  });
+  v.addEventListener('keyup', e=>{
+    if(!remote) return;
+    e.preventDefault();
+    if(!(e.key.length===1 && !e.ctrlKey && !e.altKey && !e.metaKey))
+      remoteQueue({type:'key_up', key:e.key});
+  });
+})();
 
 // 已有会话则直接进
 (async ()=>{

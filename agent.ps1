@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.4.2'
+$script:ClientVersion = '0.6.4'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -475,6 +475,21 @@ function Handle-Request {
             'update' {
                 $result = Invoke-UpdateCheck $script:Config
             }
+            'start_stream' {
+                $result = Invoke-StartStream $Msg.params
+            }
+            'stop_stream' {
+                $result = Invoke-StopStream
+            }
+            'remote_input' {
+                $result = Invoke-RemoteInput $Msg.params
+            }
+            'stream_status' {
+                $result = Invoke-StreamStatus
+            }
+            'stream_feedback' {
+                $result = Invoke-StreamFeedback $Msg.params
+            }
             'get_config' {
                 $c = $script:Config
                 $mask = { param($v) if ($v) { '********' } else { '' } }
@@ -537,6 +552,948 @@ $c[$k] = "$($Msg.params.$k)"
             })
         } catch {}
     }
+}
+
+
+# ---------- remote desktop streaming + input ----------
+# ffmpeg ddagrab (DXGI) -> H.264 -> RTSP/TCP to MediaMTX.
+# Verified on lenovo: libx264 ultrafast/zerolatency/baseline 60fps is
+# smooth; AMD h264_amf stream cannot be decoded by browsers (spinner)
+# and ffmpeg WHIP muxer drops packets -- both deliberately unused.
+# Encoder order: NVENC -> QSV -> libx264 (AMD falls back to libx264).
+$script:StreamProc = $null
+$script:TunnelState = $null
+$script:StreamChannel = 'direct'
+$script:StreamFps = 60
+$script:StreamKbps = 6000
+
+# Pre-download the managed ffmpeg in the background right after
+# hello_ok/enrolled (and thus again after a self-update restart), so
+# the first remote-desktop click does not wait on a ~110MB download.
+# Runs in an in-process runspace: no child powershell.exe (hidden-
+# PowerShell AV rules), and the sequential RPC loop never blocks.
+# Failure is silent here (logged); the next connect retries, and
+# Get-Ffmpeg still downloads on demand as a fallback. The managed
+# copy is fetched even when an ffmpeg is on PATH: PATH builds vary
+# (ddagrab/encoder support), the gateway-pinned build is known-good.
+$script:FfmpegPredownload = $null
+
+function Start-FfmpegPredownload {
+    param([string]$DownloadsBase)
+    if (-not $DownloadsBase) { return }
+    $prev = $script:FfmpegPredownload
+    if ($prev -and -not $prev.Async.IsCompleted) { return }  # in flight
+    if ($prev) {
+        try { $prev.PowerShell.Dispose() } catch {}
+        try { $prev.Runspace.Close(); $prev.Runspace.Dispose() } catch {}
+        $script:FfmpegPredownload = $null
+    }
+    $state = [hashtable]::Synchronized(@{ Done = $false; Error = '' })
+    $job = {
+        param($Base, $BaseDir, $LogPath, $State)
+        function Write-JobLog {
+            param([string]$Message)
+            try {
+                $line = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
+                Add-Content -Path $LogPath -Value $line -Encoding UTF8
+            } catch {}
+        }
+        try {
+            try { [Net.ServicePointManager]::SecurityProtocol =
+                [Net.SecurityProtocolType]::Tls12 } catch {}
+            $manifest = Invoke-RestMethod "$Base/downloads/manifest.json" -TimeoutSec 20
+            if (-not $manifest.ffmpeg_exe) {
+                Write-JobLog 'ffmpeg predownload skipped: gateway has no ffmpeg.exe'
+                return
+            }
+            $managed = Join-Path $BaseDir 'ffmpeg.exe'
+            if ((Test-Path $managed) -and $manifest.ffmpeg_sha256 -and
+                (Get-FileHash $managed -Algorithm SHA256).Hash.ToLower() -eq
+                    "$($manifest.ffmpeg_sha256)".ToLower()) {
+                return  # already current; stay quiet on every reconnect
+            }
+            if ((Test-Path $managed) -and -not $manifest.ffmpeg_sha256) {
+                return  # no hash to compare; keep what we have
+            }
+            Write-JobLog "ffmpeg predownload started ($($manifest.ffmpeg_version))"
+            $tmp = "$managed.predownload.tmp"
+            Invoke-WebRequest "$Base/downloads/ffmpeg.exe" -OutFile $tmp `
+                -UseBasicParsing -TimeoutSec 600
+            if ($manifest.ffmpeg_sha256 -and
+                (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower() -ne
+                    "$($manifest.ffmpeg_sha256)".ToLower()) {
+                Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+                throw 'ffmpeg sha256 mismatch'
+            }
+            # If a stream is running from the old copy the move fails;
+            # that is fine, the next connect retries.
+            Move-Item $tmp $managed -Force
+            Write-JobLog "ffmpeg predownloaded from gateway ($($manifest.ffmpeg_version))"
+        } catch {
+            Write-JobLog "ffmpeg predownload failed (retry next connect): $($_.Exception.Message)"
+        }
+        # Native streamer (preferred publisher): same pattern.
+        try {
+            if ($manifest.streamer_exe) {
+                $sm = Join-Path $BaseDir 'streamer.exe'
+                $current = (Test-Path $sm) -and $manifest.streamer_sha256 -and
+                    (Get-FileHash $sm -Algorithm SHA256).Hash.ToLower() -eq
+                        "$($manifest.streamer_sha256)".ToLower()
+                if (-not $current) {
+                    Write-JobLog "streamer predownload started ($($manifest.streamer_version))"
+                    $stmp = "$sm.predownload.tmp"
+                    Invoke-WebRequest "$Base/downloads/streamer.exe" -OutFile $stmp `
+                        -UseBasicParsing -TimeoutSec 600
+                    if ($manifest.streamer_sha256 -and
+                        (Get-FileHash $stmp -Algorithm SHA256).Hash.ToLower() -ne
+                            "$($manifest.streamer_sha256)".ToLower()) {
+                        Remove-Item $stmp -Force -ErrorAction SilentlyContinue
+                        throw 'streamer sha256 mismatch'
+                    }
+                    Move-Item $stmp $sm -Force
+                    Write-JobLog "streamer predownloaded from gateway ($($manifest.streamer_version))"
+                }
+            }
+        } catch {
+            $State.Error = "$($_.Exception.Message)"
+            Write-JobLog "streamer predownload failed (retry next connect): $($_.Exception.Message)"
+        } finally {
+            $State.Done = $true
+        }
+    }
+    try {
+        $rs = [runspacefactory]::CreateRunspace()
+        $rs.Open()
+        $ps = [powershell]::Create()
+        $ps.Runspace = $rs
+        [void]$ps.AddScript($job).AddArgument($DownloadsBase).
+            AddArgument($script:BaseDir).AddArgument($script:LogPath).
+            AddArgument($state)
+        $script:FfmpegPredownload = @{
+            State = $state; PowerShell = $ps; Runspace = $rs
+            Async = $ps.BeginInvoke() }
+    } catch {
+        Write-Log "ffmpeg predownload could not start: $($_.Exception.Message)"
+    }
+}
+
+function Get-Ffmpeg {
+    param([string]$DownloadsBase)
+    $managed = Join-Path $script:BaseDir 'ffmpeg.exe'
+    if (Test-Path $managed) { return $managed }
+    # download from gateway with SHA check (same pattern as windows-mcp.exe)
+    try {
+        $manifest = Invoke-RestMethod "$DownloadsBase/downloads/manifest.json" -TimeoutSec 20
+        if ($manifest.ffmpeg_exe) {
+            $tmp = "$managed.tmp"
+            Invoke-WebRequest "$DownloadsBase/downloads/ffmpeg.exe" -OutFile $tmp -UseBasicParsing -TimeoutSec 600
+            if ($manifest.ffmpeg_sha256 -and
+                (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower() -ne $manifest.ffmpeg_sha256) {
+                Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+                throw 'ffmpeg sha256 mismatch'
+            }
+            Move-Item $tmp $managed -Force
+            Write-Log "ffmpeg downloaded from gateway ($($manifest.ffmpeg_version))"
+            return $managed
+        }
+    } catch {
+        Write-Log "ffmpeg download failed: $($_.Exception.Message)"
+    }
+    $onPath = Get-Command ffmpeg -ErrorAction SilentlyContinue
+    if ($onPath) { return $onPath.Source }
+    throw 'ffmpeg not available: gateway image has no ffmpeg.exe and none on PATH'
+}
+
+function Get-StreamEncoder {
+    param([string]$Ffmpeg)
+    $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
+        ForEach-Object { "$($_.Name)" })
+    $joined = $gpus -join ' '
+    if ($joined -match 'NVIDIA|GeForce|RTX|GTX|Quadro') { return 'h264_nvenc' }
+    if ($joined -match 'Intel') { return 'h264_qsv' }
+    return 'libx264'  # AMD AMF stream is browser-undecodable; soft-encode
+}
+
+function Test-TcpReachable {
+    param([string]$HostName, [int]$Port, [int]$TimeoutMs)
+    $client = New-Object Net.Sockets.TcpClient
+    try {
+        $async = $client.BeginConnect($HostName, $Port, $null, $null)
+        if (-not $async.AsyncWaitHandle.WaitOne($TimeoutMs)) { return $false }
+        $client.EndConnect($async)
+        return $client.Connected
+    } catch { return $false } finally { $client.Close() }
+}
+
+# 443 relay bridge: ffmpeg publishes RTSP to a loopback listener; this
+# runspace forwards those bytes over an independent WSS connection to
+# the gateway /remote-tunnel (the RPC channel must not block). Used
+# automatically when RTSP 8554 is unreachable (443-only networks).
+function Start-RelayTunnel {
+    param($Params)
+    $state = [hashtable]::Synchronized(@{
+        TunnelUrl = "$($Params.tunnel_url)"
+        HelloJson = ([ordered]@{
+            type = 'tunnel_hello'; session_id = "$($Params.session_id)"
+            publish_key = "$($Params.publish_key)"
+            path = "$($Params.path)" } | ConvertTo-Json -Compress)
+        Ready = $false; Port = 0; Error = ''; Stop = $false
+        Listener = $null; Client = $null; Ws = $null })
+    $script:TunnelState = $state
+    $bridge = {
+        param($State)
+        try {
+            $listener = New-Object Net.Sockets.TcpListener(
+                [Net.IPAddress]::Loopback, 0)
+            $listener.Start()
+            $State.Listener = $listener
+            $State.Port = $listener.LocalEndpoint.Port
+            $State.Ready = $true
+            # Re-accept loop: adaptive tier restart kills ffmpeg, which
+            # drops this TCP connection; accept the new ffmpeg and open
+            # a fresh tunnel WSS on the same loopback port.
+            while (-not $State.Stop) {
+            try {
+            $client = $listener.AcceptTcpClient()
+            $State.Client = $client
+            $stream = $client.GetStream()
+            # Hello retry: after an adaptive restart the previous
+            # tunnel may still be deregistering at the gateway.
+            $ws = $null; $reply = ''
+            foreach ($try in 1..6) {
+            $ws = New-Object System.Net.WebSockets.ClientWebSocket
+            $ws.Options.KeepAliveInterval = [TimeSpan]::FromSeconds(30)
+            $State.Ws = $ws
+            $ws.ConnectAsync((New-Object Uri($State.TunnelUrl)),
+                [Threading.CancellationToken]::None).GetAwaiter().GetResult() | Out-Null
+            $hello = [Text.Encoding]::UTF8.GetBytes($State.HelloJson)
+            $seg = New-Object 'System.ArraySegment[byte]' -ArgumentList (, $hello)
+            $ws.SendAsync($seg,
+                [System.Net.WebSockets.WebSocketMessageType]::Text, $true,
+                [Threading.CancellationToken]::None).GetAwaiter().GetResult() | Out-Null
+            $buf = New-Object byte[] 65536
+            $seg = New-Object 'System.ArraySegment[byte]' -ArgumentList (, $buf)
+            $res = $ws.ReceiveAsync($seg,
+                [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+            $reply = [Text.Encoding]::UTF8.GetString($buf, 0, $res.Count)
+            if ($reply -match 'tunnel_ok') { break }
+            try { $ws.Dispose() } catch {}
+            $ws = $null
+            if ($try -eq 6) { throw "tunnel denied: $reply" }
+            Start-Sleep -Seconds 2
+            }
+            $State.Ws = $ws
+            $tcpBuf = New-Object byte[] 65536
+            $wsBuf = New-Object byte[] 65536
+            $tcpTask = $stream.ReadAsync($tcpBuf, 0, $tcpBuf.Length)
+            $wsSeg = New-Object 'System.ArraySegment[byte]' -ArgumentList (, $wsBuf)
+            $wsTask = $ws.ReceiveAsync($wsSeg,
+                [Threading.CancellationToken]::None)
+            while (-not $State.Stop) {
+                $done = [Threading.Tasks.Task]::WaitAny(
+                    @($tcpTask, $wsTask), 1000)
+                if ($done -lt 0) { continue }
+                if ($done -eq 0) {
+                    $n = $tcpTask.Result
+                    if ($n -le 0) { break }
+                    $out = New-Object byte[] $n
+                    [Array]::Copy($tcpBuf, $out, $n)
+                    $outSeg = New-Object 'System.ArraySegment[byte]' -ArgumentList (, $out)
+                    $ws.SendAsync($outSeg,
+                        [System.Net.WebSockets.WebSocketMessageType]::Binary,
+                        $true, [Threading.CancellationToken]::None
+                        ).GetAwaiter().GetResult() | Out-Null
+                    $tcpTask = $stream.ReadAsync($tcpBuf, 0, $tcpBuf.Length)
+                } else {
+                    $r = $wsTask.Result
+                    if ($r.MessageType -eq
+                        [System.Net.WebSockets.WebSocketMessageType]::Close) {
+                        break }
+                    if ($r.Count -gt 0) {
+                        $stream.Write($wsBuf, 0, $r.Count) }
+                    $wsTask = $ws.ReceiveAsync($wsSeg,
+                        [Threading.CancellationToken]::None)
+                }
+            }
+            } catch {
+                if (-not $State.Stop) {
+                    $State.Error = "$($_.Exception.Message)" }
+            } finally {
+                try { if ($State.Ws) { $State.Ws.Dispose() } } catch {}
+                try { if ($State.Client) { $State.Client.Close() } } catch {}
+                $State.Ws = $null; $State.Client = $null
+            }
+            }
+        } catch {
+            if (-not $State.Stop) { $State.Error = "$($_.Exception.Message)" }
+        } finally {
+            try { if ($State.Listener) { $State.Listener.Stop() } } catch {}
+        }
+    }
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    [void]$ps.AddScript($bridge).AddArgument($state)
+    $state.PowerShell = $ps
+    $state.Async = $ps.BeginInvoke()
+    $deadline = (Get-Date).AddSeconds(10)
+    while (-not $state.Ready -and -not $state.Error -and
+           (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
+    if (-not $state.Ready) {
+        throw "relay tunnel failed to start: $($state.Error)" }
+    return $state
+}
+
+function Stop-RelayTunnel {
+    $state = $script:TunnelState
+    if (-not $state) { return }
+    $script:TunnelState = $null
+    $state.Stop = $true
+    try { if ($state.Ws) { $state.Ws.Dispose() } } catch {}
+    try { if ($state.Client) { $state.Client.Close() } } catch {}
+    try { if ($state.Listener) { $state.Listener.Stop() } } catch {}
+}
+
+
+# Adaptive quality tiers: index 0 is best. The monitor runspace watches
+# ffmpeg speed= in the log; sustained <0.85x (encoder cannot keep up,
+# e.g. i5-8250U QSV at 1920x1200@60 measured 0.39x) steps down a tier
+# and restarts only ffmpeg -- the input channel and session stay up.
+# Sustained >=0.98x for 60s may step back up (never above the initial
+# tier), with a 120s cooldown between changes to avoid flapping.
+# Fixed resolution for the whole session (chosen by encoder below);
+# tiers only change fps/bitrate so the browser never has to
+# renegotiate for a new picture size -- adaptation is seamless.
+# Bitrates at RustDesk scale (720p ~1Mbps, 1080p ~2Mbps): desktop
+# frames mostly repeat, so 3-9Mbps only bought queueing delay on
+# weak networks / old CPUs. Adaptation drops bitrate first, then
+# fps (RustDesk video_qos order: ABR before frame-rate cuts).
+$script:StreamTiers = @(
+    @{ tier = 0; fps = 60; kbps = 2500 }
+    @{ tier = 1; fps = 60; kbps = 1800 }
+    @{ tier = 2; fps = 30; kbps = 1500 }
+    @{ tier = 3; fps = 30; kbps = 1000 }
+    @{ tier = 4; fps = 15; kbps = 800 }
+)
+function Get-FixedStreamSize {
+    param([string]$Encoder, [int]$RealW, [int]$RealH)
+    # QSV on old iGPUs (i5-8250U) cannot sustain 1600x1000; 1280x800
+    # with a healthy bitrate looks sharper than a starved bigger frame.
+    if ($Encoder -eq 'h264_qsv') { return Get-ScaledSize $RealW $RealH 1280 800 }
+    return Get-ScaledSize $RealW $RealH 1600 1000
+}
+$script:StreamState = $null
+
+function Get-StreamTier {
+    param([int]$Tier)
+    if ($Tier -lt 0) { $Tier = 0 }
+    if ($Tier -ge $script:StreamTiers.Count) {
+        $Tier = $script:StreamTiers.Count - 1 }
+    return $script:StreamTiers[$Tier]
+}
+
+function Get-ScaledSize {
+    param([int]$RealW, [int]$RealH, [int]$MaxW, [int]$MaxH)
+    $w = $MaxW
+    $h = [int]([Math]::Round($RealH * $w / $RealW / 2) * 2)
+    if ($h -gt $MaxH) {
+        $h = $MaxH
+        $w = [int]([Math]::Round($RealW * $h / $RealH / 2) * 2)
+    }
+    return @($w, $h)
+}
+
+# Build ffmpeg args for one tier. GPU path keeps frames on the GPU
+# (ddagrab D3D11 -> hwmap -> scale_qsv/scale_cuda -> hw encoder),
+# avoiding hwdownload+bgra+CPU scale, the bottleneck on old CPUs.
+# Any GPU-path failure falls back to the CPU path, then libx264.
+function Get-StreamArgs {
+    param([string]$Encoder, [bool]$GpuPath, [int]$W, [int]$H,
+          [int]$Fps, [int]$Kbps, [string]$RtspUrl,
+          [string]$Transport = 'tcp')
+    $gop = [Math]::Max(1, $Fps)
+    # vbv buffer ~250ms of bitrate: bigger buffers are pure delay.
+    $tail = @('-b:v', "${Kbps}k", '-maxrate', "${Kbps}k",
+              '-bufsize', "$([Math]::Max(200,[int]($Kbps/4)))k", '-g', "$gop",
+              '-fflags', 'nobuffer', '-flags', 'low_delay',
+              '-pkt_size', '1200',
+              '-f', 'rtsp', '-rtsp_transport', $Transport, $RtspUrl)
+    if ($GpuPath -and $Encoder -eq 'h264_qsv') {
+        return @('-hide_banner', '-init_hw_device', 'qsv=hw',
+                 '-filter_hw_device', 'hw',
+                 '-f', 'lavfi', '-i', "ddagrab=framerate=$Fps",
+                 '-vf', "hwmap=derive_device=qsv,scale_qsv=${W}:${H}:format=nv12",
+                 '-c:v', 'h264_qsv', '-preset', 'veryfast',
+                 '-profile:v', 'high', '-bf', '0',
+                 '-async_depth', '1', '-low_power', '1') + $tail
+    }
+    if ($GpuPath -and $Encoder -eq 'h264_nvenc') {
+        return @('-hide_banner', '-init_hw_device', 'cuda=hw',
+                 '-filter_hw_device', 'hw',
+                 '-f', 'lavfi', '-i', "ddagrab=framerate=$Fps",
+                 '-vf', "hwmap=derive_device=cuda,scale_cuda=${W}:${H}:format=nv12",
+                 '-c:v', 'h264_nvenc', '-preset', 'p1', '-tune', 'ull',
+                 '-profile:v', 'high', '-bf', '0') + $tail
+    }
+    $vf = "hwdownload,format=bgra,scale=${W}:${H},format=yuv420p"
+    $enc = switch ($Encoder) {
+        'h264_nvenc' { @('-c:v', 'h264_nvenc', '-preset', 'p1',
+                         '-tune', 'ull', '-profile:v', 'high', '-bf', '0') }
+        'h264_qsv'   { @('-c:v', 'h264_qsv', '-preset', 'veryfast',
+                         '-profile:v', 'high', '-bf', '0',
+                         '-async_depth', '1', '-low_power', '1') }
+        default      { @('-c:v', 'libx264', '-preset', 'ultrafast',
+                         '-tune', 'zerolatency', '-profile:v', 'high') }
+    }
+    return @('-hide_banner', '-f', 'lavfi', '-i', "ddagrab=framerate=$Fps",
+             '-vf', $vf) + $enc + $tail
+}
+
+function Start-FfmpegTier {
+    param($State, [int]$Tier)
+    $t = Get-StreamTier $Tier
+    $size = @($State.FixedW, $State.FixedH)
+    $State.Tier = [int]$t.tier; $State.StreamW = $size[0]
+    $State.StreamH = $size[1]; $State.Fps = [int]$t.fps
+    $State.Kbps = [int]$t.kbps
+    $args = Get-StreamArgs $State.Encoder ([bool]$State.GpuPath) `
+        $size[0] $size[1] ([int]$t.fps) ([int]$t.kbps) $State.RtspUrl `
+        "$($State.Transport)"
+    $State.Proc = Start-Process $State.Ffmpeg -ArgumentList $args `
+        -WindowStyle Hidden -PassThru `
+        -RedirectStandardError $State.ErrLog
+    $script:StreamProc = $State.Proc
+    $script:StreamFps = [int]$t.fps; $script:StreamKbps = [int]$t.kbps
+    Write-Log ("stream tier {0}: {1}x{2}@{3} {4}k encoder={5} gpu={6} channel={7}" -f `
+        $t.tier, $size[0], $size[1], $t.fps, $t.kbps, $State.Encoder, `
+        $State.GpuPath, $State.Channel)
+}
+
+
+# Native streamer (scrap/hwcodec from RustDesk): hot bitrate/fps,
+# gear changes never restart the stream. Preferred over ffmpeg when
+# streamer.exe is present; any failure falls back to ffmpeg below.
+$script:NativeStream = $null
+
+function Send-StreamerCmd {
+    param([string]$Json)
+    $n = $script:NativeStream
+    if (-not $n -or $n.Proc.HasExited) { return $false }
+    try {
+        $n.Proc.StandardInput.WriteLine($Json)
+        $n.Proc.StandardInput.Flush()
+        return $true
+    } catch { return $false }
+}
+
+function Start-NativeStream {
+    param($Params, [string]$RtspUrl, [string]$Channel,
+          [int]$RealW, [int]$RealH)
+    $exe = Join-Path $script:BaseDir 'streamer.exe'
+    if (-not (Test-Path $exe)) { return $null }
+    $fixed = Get-FixedStreamSize 'h264_qsv' $RealW $RealH
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $tcpArg = if ($Channel -eq 'relay443') { ' --tcp' } else { '' }
+    $psi.Arguments = ('--rtsp-url "{0}" --width {1} --height {2} ' +
+        '--fps 15 --bitrate-kbps 800 --max-bitrate-kbps 2500 ' +
+        '--max-fps 60{3}') -f $RtspUrl, $fixed[0], $fixed[1], $tcpArg
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $proc = [Diagnostics.Process]::Start($psi)
+    # Drain stdout/stderr in runspaces so pipes never block; mirror
+    # status lines into the agent log and shared state.
+    $state = [hashtable]::Synchronized(@{
+        Proc = $proc; Started = $false; Error = ''
+        Encoder = ''; Transport = ''; Fps = 15; Kbps = 800 })
+    foreach ($stream in @('StandardOutput', 'StandardError')) {
+        $job = {
+            param($Reader, $S, $LogPath)
+            while ($null -ne ($line = $Reader.ReadLine())) {
+                try {
+                    Add-Content -Path $LogPath -Encoding UTF8 -Value (
+                        '{0} streamer: {1}' -f
+                        (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $line)
+                } catch {}
+                try {
+                    $j = $line | ConvertFrom-Json
+                    if ($j.event -eq 'started') {
+                        $S.Started = $true; $S.Encoder = "$($j.encoder)"
+                        $S.Transport = "$($j.transport)"
+                    } elseif ($j.event -eq 'error') {
+                        $S.Error = "$($j.message)"
+                    } elseif ($j.event -in 'qos', 'status') {
+                        $S.Fps = [int]$j.fps; $S.Kbps = [int]$j.bitrate_kbps
+                    }
+                } catch {}
+            }
+        }
+        $rs = [runspacefactory]::CreateRunspace(); $rs.Open()
+        $ps = [powershell]::Create(); $ps.Runspace = $rs
+        [void]$ps.AddScript($job).AddArgument($proc.$stream).
+            AddArgument($state).AddArgument($script:LogPath)
+        [void]$ps.BeginInvoke()
+    }
+    $deadline = (Get-Date).AddSeconds(8)
+    while ((Get-Date) -lt $deadline) {
+        if ($state.Started) {
+            $script:NativeStream = $state
+            $script:StreamProc = $proc
+            Write-Log ("native streamer started encoder={0} transport={1} {2}x{3} channel={4}" -f `
+                $state.Encoder, $state.Transport, $fixed[0], $fixed[1], $Channel)
+            return [ordered]@{ ok = $true; encoder = "native:$($state.Encoder)"
+                channel = $Channel; transport = $state.Transport
+                fps = 15; bitrate_kbps = 800; tier = 4
+                gpu_path = $true; real_w = $RealW; real_h = $RealH
+                stream_w = $fixed[0]; stream_h = $fixed[1] }
+        }
+        if ($proc.HasExited -or $state.Error) { break }
+        Start-Sleep -Milliseconds 200
+    }
+    Write-Log "native streamer failed ($($state.Error)); falling back to ffmpeg"
+    try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
+    return $null
+}
+
+function Invoke-StartStream {
+    param($Params)
+    Invoke-StopStream | Out-Null
+    $rtspUrl = "$($Params.rtsp_url)"
+    if ($rtspUrl -notmatch '^rtsp://') { throw 'bad rtsp_url' }
+    $ffmpeg = Get-Ffmpeg "$($Params.downloads_base)"
+    $encoder = Get-StreamEncoder $ffmpeg
+    Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+    $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $realW = [int]$bounds.Width; $realH = [int]$bounds.Height
+    # Auto channel: probe RTSP direct (3s); unreachable (443-only
+    # network) -> relay RTSP bytes over wss 443, start at a lower tier.
+    $channel = 'direct'
+    $effectiveRtspUrl = $rtspUrl
+    $uri = New-Object Uri($rtspUrl)
+    $probeMs = 3000
+    if ($Params.probe_timeout_ms) { $probeMs = [int]$Params.probe_timeout_ms }
+    $initialTier = $script:StreamTiers.Count - 1
+    $capTier = 0
+    if ($null -ne $Params.tier) { $capTier = [int]$Params.tier }
+    if (-not (Test-TcpReachable $uri.Host $uri.Port $probeMs)) {
+        if (-not $Params.tunnel_url) {
+            throw "RTSP $($uri.Host):$($uri.Port) unreachable and no relay tunnel offered" }
+        $channel = 'relay443'
+        if ($capTier -lt 2) { $capTier = 2 }
+        $tunnel = Start-RelayTunnel $Params
+        $effectiveRtspUrl = 'rtsp://{0}@127.0.0.1:{1}{2}' -f `
+            $uri.UserInfo, $tunnel.Port, $uri.AbsolutePath
+        Write-Log "RTSP direct unreachable, relaying via 443 tunnel port $($tunnel.Port)"
+    }
+    $script:StreamChannel = $channel
+    $native = Start-NativeStream $Params $effectiveRtspUrl $channel $realW $realH
+    if ($native) { return $native }
+    $fixed = Get-FixedStreamSize $encoder $realW $realH
+    $state = [hashtable]::Synchronized(@{
+        FixedW = $fixed[0]; FixedH = $fixed[1]
+        Ffmpeg = $ffmpeg; Encoder = $encoder
+        GpuPath = ($encoder -in 'h264_qsv', 'h264_nvenc')
+        RtspUrl = $effectiveRtspUrl; Channel = $channel
+        # Direct publish over UDP (no TCP head-of-line blocking);
+        # the 443 relay tunnel is a byte stream, so it stays TCP.
+        # UDP failure (ffmpeg exit / viewer stall feedback) flips
+        # Transport to tcp once, in the monitor.
+        Transport = $(if ($channel -eq 'direct') { 'udp' } else { 'tcp' })
+        PendingAction = ''; UdpFailed = $false
+        RealW = $realW; RealH = $realH
+        Tier = $initialTier; InitialTier = $capTier
+        StreamW = 0; StreamH = 0; Fps = 0; Kbps = 0
+        Proc = $null; Stop = $false; Reason = ''
+        Speed = 0.0; LogPath = $script:LogPath
+        ErrLog = (Join-Path $script:BaseDir 'ffmpeg-stream.log')
+        Tiers = $script:StreamTiers
+        LastChange = (Get-Date); Monitor = $null })
+    $script:StreamState = $state
+    # Try GPU path, then CPU path, then libx264: each must survive 2s.
+    $attempts = @(
+        @{ Encoder = $encoder; Gpu = [bool]$state.GpuPath },
+        @{ Encoder = $encoder; Gpu = $false },
+        @{ Encoder = 'libx264'; Gpu = $false })
+    $started = $false
+    foreach ($a in $attempts) {
+        if ($started) { break }
+        if ($a.Encoder -eq 'libx264' -and $encoder -eq 'libx264' -and
+            -not $a.Gpu) { continue }
+        $state.Encoder = $a.Encoder; $state.GpuPath = [bool]$a.Gpu
+        try {
+            Start-FfmpegTier $state $initialTier
+            Start-Sleep -Seconds 2
+            if (-not $state.Proc.HasExited) { $started = $true; break }
+            $tail = ''
+            try { $tail = (Get-Content $state.ErrLog -Tail 3) -join ' ' } catch {}
+            Write-Log "stream attempt encoder=$($a.Encoder) gpu=$($a.Gpu) exited: $tail"
+        } catch {
+            Write-Log "stream attempt encoder=$($a.Encoder) gpu=$($a.Gpu) failed: $($_.Exception.Message)"
+        }
+    }
+    if (-not $started) {
+        # last resort: plain libx264 (also covers encoder=libx264 above)
+        $state.Encoder = 'libx264'; $state.GpuPath = $false
+        Start-FfmpegTier $state $initialTier
+        Start-Sleep -Seconds 2
+        if ($state.Proc.HasExited) { throw 'ffmpeg exited on all paths' }
+    }
+    Start-StreamMonitor $state
+    return [ordered]@{ ok = $true; encoder = $state.Encoder
+                       channel = $channel; transport = $state.Transport
+                       fps = $state.Fps
+                       bitrate_kbps = $state.Kbps; tier = $state.Tier
+                       gpu_path = [bool]$state.GpuPath
+                       real_w = $realW; real_h = $realH
+                       stream_w = $state.StreamW
+                       stream_h = $state.StreamH }
+}
+
+# Monitor runspace: parse ffmpeg speed= from its log (shared read),
+# step down on sustained lag, step up cautiously. Restarts only
+# ffmpeg; relay bridge re-accepts, input RPCs are untouched.
+function Start-StreamMonitor {
+    param($State)
+    $job = {
+        param($S)
+        function Write-JobLog {
+            param([string]$Message)
+            try {
+                Add-Content -Path $S.LogPath -Encoding UTF8 -Value (
+                    '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'),
+                    $Message)
+            } catch {}
+        }
+        function Read-Speed {
+            try {
+                $fs = [IO.File]::Open($S.ErrLog, 'Open', 'Read',
+                                      'ReadWrite')
+                try {
+                    $len = $fs.Length
+                    $take = [Math]::Min($len, 8192)
+                    [void]$fs.Seek($len - $take, 'Begin')
+                    $buf = New-Object byte[] $take
+                    [void]$fs.Read($buf, 0, $take)
+                    $text = [Text.Encoding]::UTF8.GetString($buf)
+                } finally { $fs.Close() }
+                $m = [regex]::Matches($text, 'speed=\s*([0-9.]+)x')
+                if ($m.Count -gt 0) {
+                    return [double]$m[$m.Count - 1].Groups[1].Value }
+            } catch {}
+            return -1.0
+        }
+        function Restart-Tier {
+            param([int]$Tier, [string]$Reason)
+            $t = $S.Tiers[[Math]::Max(0,
+                [Math]::Min($Tier, $S.Tiers.Count - 1))]
+            $w = [int]$S.FixedW; $h = [int]$S.FixedH
+            try {
+                if ($S.Proc -and -not $S.Proc.HasExited) {
+                    Stop-Process -Id $S.Proc.Id -Force } } catch {}
+            Start-Sleep -Milliseconds 500
+            $gop = [Math]::Max(1, [int]$t.fps)
+            $tail = @('-b:v', "$($t.kbps)k", '-maxrate', "$($t.kbps)k",
+                      '-bufsize', "$([Math]::Max(200,[int]($t.kbps/4)))k", '-g', "$gop",
+                      '-fflags', 'nobuffer', '-flags', 'low_delay',
+                      '-pkt_size', '1200',
+                      '-f', 'rtsp', '-rtsp_transport', "$($S.Transport)",
+                      $S.RtspUrl)
+            if ($S.GpuPath -and $S.Encoder -eq 'h264_qsv') {
+                $args = @('-hide_banner', '-init_hw_device', 'qsv=hw',
+                    '-filter_hw_device', 'hw', '-f', 'lavfi', '-i',
+                    "ddagrab=framerate=$($t.fps)", '-vf',
+                    "hwmap=derive_device=qsv,scale_qsv=${w}:${h}:format=nv12",
+                    '-c:v', 'h264_qsv', '-preset', 'veryfast',
+                    '-profile:v', 'high', '-bf', '0',
+                    '-async_depth', '1', '-low_power', '1') + $tail
+            } elseif ($S.GpuPath -and $S.Encoder -eq 'h264_nvenc') {
+                $args = @('-hide_banner', '-init_hw_device', 'cuda=hw',
+                    '-filter_hw_device', 'hw', '-f', 'lavfi', '-i',
+                    "ddagrab=framerate=$($t.fps)", '-vf',
+                    "hwmap=derive_device=cuda,scale_cuda=${w}:${h}:format=nv12",
+                    '-c:v', 'h264_nvenc', '-preset', 'p1', '-tune', 'ull',
+                    '-profile:v', 'high', '-bf', '0') + $tail
+            } else {
+                $enc = switch ($S.Encoder) {
+                    'h264_nvenc' { @('-c:v', 'h264_nvenc', '-preset', 'p1',
+                        '-tune', 'ull', '-profile:v', 'high', '-bf', '0') }
+                    'h264_qsv' { @('-c:v', 'h264_qsv', '-preset', 'veryfast',
+                        '-profile:v', 'high', '-bf', '0',
+                        '-async_depth', '1', '-low_power', '1') }
+                    default { @('-c:v', 'libx264', '-preset', 'ultrafast',
+                        '-tune', 'zerolatency', '-profile:v', 'high') }
+                }
+                $args = @('-hide_banner', '-f', 'lavfi', '-i',
+                    "ddagrab=framerate=$($t.fps)", '-vf',
+                    "hwdownload,format=bgra,scale=${w}:${h},format=yuv420p") +
+                    $enc + $tail
+            }
+            $S.Proc = Start-Process $S.Ffmpeg -ArgumentList $args `
+                -WindowStyle Hidden -PassThru `
+                -RedirectStandardError $S.ErrLog
+            $S.Tier = [int]$t.tier; $S.StreamW = $w; $S.StreamH = $h
+            $S.Fps = [int]$t.fps; $S.Kbps = [int]$t.kbps
+            $S.Reason = $Reason; $S.LastChange = Get-Date
+            Write-JobLog ("stream adaptive: tier {0} {1}x{2}@{3} {4}k ({5})" -f `
+                $t.tier, $w, $h, $t.fps, $t.kbps, $Reason)
+        }
+        $slow = 0; $fast = 0
+        Start-Sleep -Seconds 3   # grace: encoder warm-up
+        while (-not $S.Stop) {
+            Start-Sleep -Seconds 1
+            if ($S.Stop) { break }
+            # Viewer feedback (browser-measured lag / stall) arrives
+            # via stream_feedback RPC; act on it here so only the
+            # monitor ever restarts ffmpeg.
+            if ($S.PendingAction) {
+                $act = "$($S.PendingAction)"; $S.PendingAction = ''
+                if ($act -eq 'stall' -and $S.Transport -eq 'udp') {
+                    $S.Transport = 'tcp'; $S.UdpFailed = $true
+                    Restart-Tier $S.Tier 'viewer stall, udp publish -> tcp'
+                    Start-Sleep -Seconds 4; continue
+                }
+                if ($act -eq 'downgrade' -and
+                    $S.Tier -lt ($S.Tiers.Count - 1)) {
+                    $slow = 0
+                    Restart-Tier ($S.Tier + 1) 'viewer lag, lowering bitrate'
+                    Start-Sleep -Seconds 4; continue
+                }
+            }
+            if (-not $S.Proc -or $S.Proc.HasExited) {
+                # ffmpeg died on UDP publish (blocked UDP often errors
+                # out): fall back to TCP once instead of staying dead.
+                if ($S.Transport -eq 'udp' -and -not $S.UdpFailed) {
+                    $S.Transport = 'tcp'; $S.UdpFailed = $true
+                    Restart-Tier $S.Tier 'udp publish failed, tcp fallback'
+                    Start-Sleep -Seconds 4
+                }
+                continue
+            }
+            $speed = Read-Speed
+            if ($speed -lt 0) { continue }
+            $S.Speed = $speed
+            $sinceChange = ((Get-Date) - $S.LastChange).TotalSeconds
+            if ($speed -lt 0.9) {
+                $slow++; $fast = 0
+                if ($slow -ge 2 -and $S.Tier -lt ($S.Tiers.Count - 1)) {
+                    $slow = 0
+                    Restart-Tier ($S.Tier + 1) `
+                        ("stream speed {0}x, lowering quality" -f $speed)
+                    Start-Sleep -Seconds 4
+                }
+            } elseif ($speed -ge 0.98) {
+                $fast++; $slow = 0
+                if ($fast -ge 15 -and $S.Tier -gt $S.InitialTier -and
+                    $sinceChange -ge 30) {
+                    $fast = 0
+                    Restart-Tier ($S.Tier - 1) 'stream stable, raising quality'
+                    Start-Sleep -Seconds 4
+                }
+            } else { $slow = 0; $fast = 0 }
+        }
+    }
+    try {
+        $rs = [runspacefactory]::CreateRunspace(); $rs.Open()
+        $ps = [powershell]::Create(); $ps.Runspace = $rs
+        [void]$ps.AddScript($job).AddArgument($State)
+        $State.Monitor = @{ PowerShell = $ps; Runspace = $rs
+                            Async = $ps.BeginInvoke() }
+    } catch {
+        Write-Log "stream monitor could not start: $($_.Exception.Message)"
+    }
+}
+
+function Invoke-StreamStatus {
+    $s = $script:StreamState
+    if (-not $s) { return [ordered]@{ ok = $true; streaming = $false } }
+    return [ordered]@{ ok = $true; streaming = $true
+        tier = $s.Tier; stream_w = $s.StreamW; stream_h = $s.StreamH
+        fps = $s.Fps; bitrate_kbps = $s.Kbps; channel = $s.Channel
+        transport = $s.Transport
+        encoder = $s.Encoder; gpu_path = [bool]$s.GpuPath
+        speed = $s.Speed; reason = "$($s.Reason)"
+        real_w = $s.RealW; real_h = $s.RealH }
+}
+
+# Browser-measured end-to-end lag signal (jitter-buffer delay /
+# frozen picture), relayed by the gateway. Only flags the monitor;
+# the monitor performs the tier step / transport flip.
+function Invoke-StreamFeedback {
+    param($Params)
+    if ($script:NativeStream) {
+        $lag = 0
+        try { $lag = [int]$Params.lag_ms } catch {}
+        if ("$($Params.action)" -eq 'stall') { $lag = 600 }
+        [void](Send-StreamerCmd ('{"cmd":"lag","ms":' + $lag + '}'))
+        return [ordered]@{ ok = $true; streaming = $true; tier = 0
+                           transport = $script:NativeStream.Transport }
+    }
+    $s = $script:StreamState
+    if (-not $s) { return [ordered]@{ ok = $true; streaming = $false } }
+    $act = "$($Params.action)"
+    if ($act -notin 'downgrade', 'stall') {
+        return [ordered]@{ ok = $false; error = 'bad action' } }
+    $s.PendingAction = $act
+    Write-Log ("stream feedback {0} lag_ms={1} tier={2} transport={3}" -f `
+        $act, $Params.lag_ms, $s.Tier, $s.Transport)
+    return [ordered]@{ ok = $true; streaming = $true; tier = $s.Tier
+                       transport = $s.Transport }
+}
+
+function Invoke-StopStream {
+    if ($script:NativeStream) {
+        [void](Send-StreamerCmd '{"cmd":"stop"}')
+        Start-Sleep -Milliseconds 300
+        try {
+            if (-not $script:NativeStream.Proc.HasExited) {
+                $script:NativeStream.Proc.Kill()
+            }
+        } catch {}
+        $script:NativeStream = $null
+    }
+    $s = $script:StreamState
+    if ($s) {
+        $s.Stop = $true
+        if ($s.Proc -and -not $s.Proc.HasExited) {
+            try { Stop-Process -Id $s.Proc.Id -Force } catch {}
+        }
+        $script:StreamState = $null
+    }
+    if ($script:StreamProc -and -not $script:StreamProc.HasExited) {
+        try { Stop-Process -Id $script:StreamProc.Id -Force } catch {}
+    }
+    $script:StreamProc = $null
+    Stop-RelayTunnel
+    $script:StreamChannel = 'direct'
+    $script:StreamFps = 60
+    $script:StreamKbps = 2500
+    return [ordered]@{ ok = $true }
+}
+
+
+# Input injection. The previous PowerShell SendInput struct approach
+# silently did nothing for clicks: nested-struct field assignment assigns to a
+# COPY of the nested struct field, so SendInput got dwFlags=0 (move
+# worked only via SetCursorPos). All struct work now happens inside
+# C# helper methods; PowerShell only passes scalars. Clicks logged.
+function Invoke-RemoteInput {
+    param($Params)
+    if ($script:NativeStream) {
+        $json = @{ cmd = 'input'; events = @($Params.events) } |
+            ConvertTo-Json -Depth 6 -Compress
+        if (Send-StreamerCmd $json) {
+            return [ordered]@{ ok = $true
+                               applied = @($Params.events).Count }
+        }
+    }
+    if (-not ('McpGw.RemoteInput' -as [type])) {
+        Add-Type -Namespace McpGw -Name RemoteInput -MemberDefinition @'
+[StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT {
+  public int dx; public int dy; public uint mouseData; public uint dwFlags;
+  public uint time; public System.IntPtr dwExtraInfo; }
+[StructLayout(LayoutKind.Sequential)] public struct KEYBDINPUT {
+  public ushort wVk; public ushort wScan; public uint dwFlags;
+  public uint time; public System.IntPtr dwExtraInfo; }
+[StructLayout(LayoutKind.Explicit)] public struct INPUT {
+  [FieldOffset(0)] public uint type;
+  [FieldOffset(8)] public MOUSEINPUT mi;
+  [FieldOffset(8)] public KEYBDINPUT ki; }
+[DllImport("user32.dll")] public static extern uint SendInput(
+  uint n, INPUT[] inputs, int size);
+[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+[DllImport("user32.dll")] public static extern short VkKeyScan(char ch);
+public static int InputSize() {
+  return System.Runtime.InteropServices.Marshal.SizeOf(typeof(INPUT)); }
+public static uint Mouse(uint flags, int data) {
+  INPUT[] arr = new INPUT[1];
+  arr[0].type = 0; arr[0].mi.dwFlags = flags;
+  arr[0].mi.mouseData = unchecked((uint)data);
+  return SendInput(1, arr, InputSize()); }
+public static uint Key(ushort vk, uint flags) {
+  INPUT[] arr = new INPUT[1];
+  arr[0].type = 1; arr[0].ki.wVk = vk; arr[0].ki.dwFlags = flags;
+  return SendInput(1, arr, InputSize()); }
+public static uint Unicode(string text) {
+  INPUT[] arr = new INPUT[text.Length * 2];
+  for (int i = 0; i < text.Length; i++) {
+    arr[i * 2].type = 1; arr[i * 2].ki.wScan = text[i];
+    arr[i * 2].ki.dwFlags = 0x0004;
+    arr[i * 2 + 1].type = 1; arr[i * 2 + 1].ki.wScan = text[i];
+    arr[i * 2 + 1].ki.dwFlags = 0x0006; }
+  return SendInput((uint)arr.Length, arr, InputSize()); }
+'@
+    }
+    $vkMap = @{
+        Escape=0x1B; Tab=0x09; Enter=0x0D; Backspace=0x08; Delete=0x2E
+        Insert=0x2D; Home=0x24; End=0x23; PageUp=0x21; PageDown=0x22
+        ArrowUp=0x26; ArrowDown=0x28; ArrowLeft=0x25; ArrowRight=0x27
+        Shift=0x10; Control=0x11; Alt=0x12; Meta=0x5B; CapsLock=0x14
+        F1=0x70; F2=0x71; F3=0x72; F4=0x73; F5=0x74; F6=0x75; F7=0x76
+        F8=0x77; F9=0x78; F10=0x79; F11=0x7A; F12=0x7B; Space=0x20; ' '=0x20
+    }
+    $applied = @{ move = 0; down = 0; up = 0; wheel = 0; key = 0; text = 0 }
+    foreach ($ev in @($Params.events)) {
+        switch ("$($ev.type)") {
+            'move' {
+                [void][McpGw.RemoteInput]::SetCursorPos(
+                    [int]$ev.x, [int]$ev.y)
+                $applied.move++
+            }
+            { $_ -in 'down','up' } {
+                [void][McpGw.RemoteInput]::SetCursorPos(
+                    [int]$ev.x, [int]$ev.y)
+                $flag = switch ("$($ev.button)-$($ev.type)") {
+                    'left-down'   { 0x0002 } 'left-up'   { 0x0004 }
+                    'right-down'  { 0x0008 } 'right-up'  { 0x0010 }
+                    'middle-down' { 0x0020 } 'middle-up' { 0x0040 }
+                    default       { 0x0002 }
+                }
+                $sent = [McpGw.RemoteInput]::Mouse([uint32]$flag, 0)
+                $applied[$ev.type]++
+                Write-Log ("remote_input {0} {1} at {2},{3} flag=0x{4:X4} sent={5} input_size={6}" -f `
+                    $ev.type, $ev.button, $ev.x, $ev.y, $flag, $sent, `
+                    [McpGw.RemoteInput]::InputSize())
+            }
+            'wheel' {
+                [void][McpGw.RemoteInput]::SetCursorPos(
+                    [int]$ev.x, [int]$ev.y)
+                if ([int]$ev.delta_y -ne 0) {
+                    [void][McpGw.RemoteInput]::Mouse(
+                        [uint32]0x0800, [int]$ev.delta_y)
+                }
+                if ([int]$ev.delta_x -ne 0) {
+                    [void][McpGw.RemoteInput]::Mouse(
+                        [uint32]0x1000, [int]$ev.delta_x)
+                }
+                $applied.wheel++
+            }
+            { $_ -in 'key_down','key_up' } {
+                $key = "$($ev.key)"
+                $vk = $vkMap[$key]
+                if ($null -eq $vk -and $key.Length -eq 1) {
+                    $scan = [McpGw.RemoteInput]::VkKeyScan([char]$key)
+                    if ($scan -ne -1) { $vk = $scan -band 0xFF }
+                }
+                if ($null -ne $vk) {
+                    $flags = if ($ev.type -eq 'key_up') { 0x0002 } else { 0 }
+                    [void][McpGw.RemoteInput]::Key(
+                        [uint16]$vk, [uint32]$flags)
+                    $applied.key++
+                }
+            }
+            'text' {
+                [void][McpGw.RemoteInput]::Unicode("$($ev.text)")
+                $applied.text++
+            }
+        }
+    }
+    return [ordered]@{ ok = $true
+                       applied = @($Params.events).Count
+                       detail = $applied }
 }
 
 # ---------- self update ----------
@@ -693,11 +1650,16 @@ while ($true) {
                     $authed = $true
                     $backoff = 2
                     Write-Log "enrolled host_id=$($msg.host_id)"
+                    Start-FfmpegPredownload (($cfg.server -replace '^wss://', 'https://' -replace '^ws://', 'http://') -replace '/agent$', '')
                 }
                 'hello_ok' {
                     $authed = $true
                     $backoff = 2
                     Write-Log 'hello_ok'
+                    # Background ffmpeg pre-download first: if the update
+                    # check below self-updates and exits, the restarted
+                    # client re-triggers this on its next hello_ok.
+                    Start-FfmpegPredownload (($cfg.server -replace '^wss://', 'https://' -replace '^ws://', 'http://') -replace '/agent$', '')
                     Invoke-UpdateCheck $cfg | Out-Null
                 }
                 'error' {

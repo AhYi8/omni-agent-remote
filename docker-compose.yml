@@ -10,6 +10,29 @@ services:
       # Leave unset to have them generated and printed to the log once.
       # ADMIN_PASSWORD: "change-me"
       # INITIAL_TOKEN: "lgw_change-me"
+      # Remote desktop: RTSP publish host if it differs from the
+      # admin domain (defaults to the admin Host header).
+      # REMOTE_RTSP_HOST: "your-domain.example.com"
     volumes:
       # Optional but recommended: persist state across restarts.
       - ./state:/state
+    depends_on:
+      - mediamtx
+
+  # Remote-desktop media forwarding (MIT). Browsers play via WHEP
+  # through your reverse proxy: /remote/ -> 127.0.0.1:8889/
+  # PCs publish RTSP/TCP to 8554 (443-only PCs auto-relay via
+  # gateway wss /remote-tunnel, no config); WebRTC media UDP/TCP 8189.
+  mediamtx:
+    image: bluenviron/mediamtx:latest
+    container_name: win-agent-remote-mediamtx
+    restart: unless-stopped
+    ports:
+      - "8554:8554"            # RTSP publish (TCP control)
+      - "8000:8000/udp"        # RTSP publish media (UDP)
+      - "8001:8001/udp"        # RTSP publish RTCP (UDP)
+      - "127.0.0.1:8889:8889"  # WHEP signaling, behind reverse proxy
+      - "8189:8189/udp"        # WebRTC media (ICE UDP)
+      - "8189:8189/tcp"        # WebRTC media (ICE TCP fallback)
+    volumes:
+      - ./mediamtx.yml:/mediamtx.yml:ro
