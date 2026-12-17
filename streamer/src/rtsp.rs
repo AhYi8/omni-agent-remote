@@ -100,6 +100,66 @@ pub enum Transport {
     TcpInterleaved,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum AuthState {
+    Basic,
+    Digest {
+        realm: String,
+        nonce: String,
+        qop: Option<String>,
+        opaque: Option<String>,
+        nc: u32,
+    },
+}
+
+impl AuthState {
+    fn header(&mut self, url: &RtspUrl, method: &str, uri: &str, cseq: u32) -> String {
+        let user = url.user.as_deref().unwrap_or("");
+        let pass = url.pass.as_deref().unwrap_or("");
+        match self {
+            AuthState::Basic => {
+                use base64::Engine;
+                let token = base64::engine::general_purpose::STANDARD
+                    .encode(format!("{user}:{pass}"));
+                format!("Basic {token}")
+            }
+            AuthState::Digest {
+                realm,
+                nonce,
+                qop,
+                opaque,
+                nc,
+            } => {
+                let ha1 = md5_hex(&format!("{user}:{realm}:{pass}"));
+                let ha2 = md5_hex(&format!("{method}:{uri}"));
+                let use_qop_auth = qop
+                    .as_deref()
+                    .map(|q| q.split(',').any(|p| p.trim() == "auth"))
+                    .unwrap_or(false);
+                let mut parts = if use_qop_auth {
+                    *nc += 1;
+                    let nc_hex = format!("{:08x}", *nc);
+                    let cnonce = format!("{:08x}", cseq.wrapping_mul(2654435761));
+                    let response =
+                        md5_hex(&format!("{ha1}:{nonce}:{nc_hex}:{cnonce}:auth:{ha2}"));
+                    format!(
+                        "Digest username=\"{user}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{uri}\", response=\"{response}\", qop=auth, nc={nc_hex}, cnonce=\"{cnonce}\""
+                    )
+                } else {
+                    let response = md5_hex(&format!("{ha1}:{nonce}:{ha2}"));
+                    format!(
+                        "Digest username=\"{user}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{uri}\", response=\"{response}\""
+                    )
+                };
+                if let Some(op) = opaque {
+                    parts.push_str(&format!(", opaque=\"{op}\""));
+                }
+                parts
+            }
+        }
+    }
+}
+
 pub struct Publisher {
     tcp: TcpStream,
     transport: Transport,
@@ -108,7 +168,7 @@ pub struct Publisher {
     cseq: u32,
     session: Option<String>,
     url: RtspUrl,
-    auth: Option<String>, // Authorization header value
+    auth: Option<AuthState>,
     pub sps: Option<Vec<u8>>,
     pub pps: Option<Vec<u8>>,
 }
@@ -223,8 +283,9 @@ impl Publisher {
             if let Some(s) = &self.session {
                 req += &format!("Session: {s}\r\n");
             }
-            if let Some(a) = &self.auth {
-                req += &format!("Authorization: {a}\r\n");
+            if let Some(ref mut a) = self.auth {
+                let hdr = a.header(&self.url, method, &target, self.cseq);
+                req += &format!("Authorization: {hdr}\r\n");
             }
             for (k, v) in headers {
                 req += &format!("{k}: {v}\r\n");
@@ -244,7 +305,7 @@ impl Publisher {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
             if status == 401 && attempt == 0 {
-                self.auth = Some(self.digest_auth(&resp, method, &target)?);
+                self.auth = Some(parse_auth_challenge(&resp)?);
                 continue;
             }
             if !(200..300).contains(&status) {
@@ -273,29 +334,58 @@ impl Publisher {
         bail!("RTSP {method} auth failed")
     }
 
-    fn digest_auth(&self, resp: &str, method: &str, uri: &str) -> Result<String> {
-        let user = self.url.user.clone().unwrap_or_default();
-        let pass = self.url.pass.clone().unwrap_or_default();
-        let line = resp
-            .lines()
-            .find(|l| l.to_lowercase().starts_with("www-authenticate:"))
-            .ok_or_else(|| anyhow!("401 without challenge"))?;
-        let get = |key: &str| -> String {
-            line.split(&format!("{key}=\""))
-                .nth(1)
-                .and_then(|s| s.split('"').next())
-                .unwrap_or("")
-                .to_string()
-        };
-        let realm = get("realm");
-        let nonce = get("nonce");
-        let ha1 = md5_hex(&format!("{user}:{realm}:{pass}"));
-        let ha2 = md5_hex(&format!("{method}:{uri}"));
-        let response = md5_hex(&format!("{ha1}:{nonce}:{ha2}"));
-        Ok(format!(
-            "Digest username=\"{user}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{uri}\", response=\"{response}\""
-        ))
+fn extract_param(line: &str, key: &str) -> Option<String> {
+    let quoted = format!("{key}=\"");
+    if let Some(rest) = line.split(&quoted).nth(1) {
+        return rest.split('"').next().map(|s| s.to_string());
     }
+    let unquoted = format!("{key}=");
+    if let Some(rest) = line.split(&unquoted).nth(1) {
+        let val = rest.split([',', ' ', '\r']).next().unwrap_or("").trim();
+        if !val.is_empty() {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+fn parse_auth_challenge(resp: &str) -> Result<AuthState> {
+    let challenges: Vec<&str> = resp
+        .lines()
+        .filter_map(|l| {
+            let lower = l.to_lowercase();
+            if lower.starts_with("www-authenticate:") {
+                Some(l[17..].trim())
+            } else {
+                None
+            }
+        })
+        .collect();
+    if challenges.is_empty() {
+        bail!("401 without challenge");
+    }
+    for ch in &challenges {
+        if ch.to_lowercase().starts_with("digest") {
+            let realm = extract_param(ch, "realm").unwrap_or_default();
+            if let Some(nonce) = extract_param(ch, "nonce") {
+                return Ok(AuthState::Digest {
+                    realm,
+                    nonce,
+                    qop: extract_param(ch, "qop"),
+                    opaque: extract_param(ch, "opaque"),
+                    nc: 0,
+                });
+            }
+        }
+    }
+    if challenges
+        .iter()
+        .any(|ch| ch.to_lowercase().starts_with("basic"))
+    {
+        return Ok(AuthState::Basic);
+    }
+    bail!("unsupported 401 challenge: {}", challenges[0])
+}
 
     fn read_response(&mut self) -> Result<String> {
         let mut buf = Vec::new();
@@ -437,5 +527,25 @@ mod tests {
         assert_eq!(nals.len(), 3);
         assert_eq!(nals[0][0] & 0x1f, 7);
         assert_eq!(nals[2][0] & 0x1f, 5);
+    }
+
+    #[test]
+    fn auth_basic_and_digest_multi_header() {
+        let resp_both = "RTSP/1.0 401 Unauthorized\r\nCSeq: 1\r\nWWW-Authenticate: Basic realm=\"IPCAM\"\r\nWWW-Authenticate: Digest realm=\"IPCAM\", nonce=\"abc123\", qop=\"auth\"\r\n";
+        let mut st = parse_auth_challenge(resp_both).unwrap();
+        let url = parse_rtsp_url("rtsp://publisher:secret@127.0.0.1:8554/desktop-1").unwrap();
+        let h1 = st.header(&url, "ANNOUNCE", "rtsp://127.0.0.1:8554/desktop-1", 2);
+        assert!(h1.starts_with("Digest username=\"publisher\""));
+        assert!(h1.contains("qop=auth, nc=00000001"));
+        let h2 = st.header(&url, "SETUP", "rtsp://127.0.0.1:8554/desktop-1/trackID=0", 3);
+        assert!(h2.contains("nc=00000002"));
+        assert_ne!(h1, h2);
+
+        let resp_basic = "RTSP/1.0 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"MediaMTX\"\r\n";
+        let mut st_basic = parse_auth_challenge(resp_basic).unwrap();
+        assert_eq!(
+            st_basic.header(&url, "ANNOUNCE", "rtsp://127.0.0.1:8554/desktop-1", 1),
+            "Basic cHVibGlzaGVyOnNlY3JldA=="
+        );
     }
 }

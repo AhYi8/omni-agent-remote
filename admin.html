@@ -902,7 +902,18 @@ async function remoteCheckLag(){
           ' 毫秒），正在自动降低码率保流畅…');
         remoteFeedback('downgrade', lagMs);
       }
-    }else remote.lagBad = 0;
+    }else{
+      remote.lagBad = 0;
+      // Feed periodic low-lag samples so native QoS can step quality back up.
+      const now = Date.now();
+      if(remote.lastFrameAt && now - (remote.lastSample||0) >= 3000){
+        remote.lastSample = now;
+        api('/admin/api/remote/feedback', {
+          session_id:remote.session_id, action:'sample',
+          lag_ms:Math.round(lagMs)
+        }).catch(()=>{});
+      }
+    }
   }catch(e){}
 }
 async function remoteStart(){
@@ -920,6 +931,7 @@ async function remoteStart(){
     (s.real_w?' · 屏幕 '+s.real_w+'×'+s.real_h:'');
   remote = {session_id:s.session_id, pc:null, queue:[], timer:null,
             real_w:s.real_w, real_h:s.real_h, tier:s.tier,
+            fps:s.fps, bitrate_kbps:s.bitrate_kbps,
             stream_w:s.stream_w, stream_h:s.stream_h,
             whep_url:s.whep_url, view_user:s.view_user,
             view_key:s.view_key, chanTxt, gen:Date.now(),
@@ -946,10 +958,13 @@ async function remoteStart(){
       const t = await api('/admin/api/remote/status',
         {session_id:remote.session_id});
       const changed = t.tier !== remote.tier ||
+        (t.fps && t.fps !== remote.fps) ||
+        (t.bitrate_kbps && t.bitrate_kbps !== remote.bitrate_kbps) ||
         (t.stream_w && t.stream_w !== remote.stream_w) ||
         (t.stream_h && t.stream_h !== remote.stream_h);
       if(changed){
         remote.tier = t.tier;
+        remote.fps = t.fps; remote.bitrate_kbps = t.bitrate_kbps;
         remote.stream_w = t.stream_w; remote.stream_h = t.stream_h;
         remote.chanTxt = remote.chanTxt.replace(/画质档位.*?(?= · 编码| · 屏幕|$)/,
           remoteTierTxt(t));

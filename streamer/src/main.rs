@@ -435,7 +435,7 @@ mod windows {
                     height: h,
                     quality,
                     feature,
-                    keyframe_interval: Some(240),
+                    keyframe_interval: Some(60),
                 });
                 match Encoder::new(cfg, false) {
                     Ok(enc) => return Ok((enc, name)),
@@ -456,7 +456,7 @@ mod windows {
                     width: w,
                     height: h,
                     quality,
-                    keyframe_interval: Some(240),
+                    keyframe_interval: Some(60),
                 });
                 match Encoder::new(cfg, false) {
                     Ok(enc) => return Ok((enc, name)),

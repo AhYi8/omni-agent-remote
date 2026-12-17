@@ -2801,7 +2801,7 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                     self._send_json(404, {"error": "会话不存在或已过期"})
                     return
                 action = str(body.get("action", ""))
-                if action not in ("downgrade", "stall"):
+                if action not in ("downgrade", "stall", "sample"):
                     self._send_json(400, {"error": "bad action"})
                     return
                 try:
@@ -2822,9 +2822,10 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                                      timeout=15) or {}
                 except Exception:
                     out = {}  # old client without feedback: ignore
-                audit.write({"event": "remote_feedback", "ip": ip,
-                             "host": rec["host"], "action": action,
-                             "lag_ms": lag_ms})
+                if action != "sample":
+                    audit.write({"event": "remote_feedback", "ip": ip,
+                                 "host": rec["host"], "action": action,
+                                 "lag_ms": lag_ms})
                 self._send_json(200, {"ok": True,
                                       "tier": out.get("tier"),
                                       "transport": out.get("transport")})

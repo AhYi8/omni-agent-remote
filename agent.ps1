@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.6.5'
+$script:ClientVersion = '0.6.6'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -1018,12 +1018,14 @@ function Start-NativeStream {
         return $null
     }
     $fixed = Get-FixedStreamSize 'h264_qsv' $RealW $RealH
+    $startFps = $(if ($Channel -eq 'relay443') { 15 } else { 30 })
+    $startKbps = $(if ($Channel -eq 'relay443') { 800 } else { 1500 })
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = $exe
     $tcpArg = if ($Channel -eq 'relay443') { ' --tcp' } else { '' }
     $psi.Arguments = ('--rtsp-url "{0}" --width {1} --height {2} ' +
-        '--fps 15 --bitrate-kbps 800 --max-bitrate-kbps 2500 ' +
-        '--max-fps 60{3}') -f $RtspUrl, $fixed[0], $fixed[1], $tcpArg
+        '--fps {3} --bitrate-kbps {4} --max-bitrate-kbps 2500 ' +
+        '--max-fps 60{5}') -f $RtspUrl, $fixed[0], $fixed[1], $startFps, $startKbps, $tcpArg
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardInput = $true
@@ -1034,7 +1036,10 @@ function Start-NativeStream {
     # status lines into the agent log and shared state.
     $state = [hashtable]::Synchronized(@{
         Proc = $proc; Started = $false; Error = ''
-        Encoder = ''; Transport = ''; Fps = 15; Kbps = 800 })
+        Encoder = ''; Transport = ''; Channel = $Channel
+        RealW = $RealW; RealH = $RealH
+        StreamW = $fixed[0]; StreamH = $fixed[1]
+        Fps = $startFps; Kbps = $startKbps })
     foreach ($stream in @('StandardOutput', 'StandardError')) {
         $job = {
             param($Reader, $S, $LogPath)
@@ -1063,16 +1068,16 @@ function Start-NativeStream {
             AddArgument($state).AddArgument($script:LogPath)
         [void]$ps.BeginInvoke()
     }
-    $deadline = (Get-Date).AddSeconds(8)
+    $deadline = (Get-Date).AddSeconds(15)
     while ((Get-Date) -lt $deadline) {
         if ($state.Started) {
             $script:NativeStream = $state
             $script:StreamProc = $proc
-            Write-Log ("native streamer started encoder={0} transport={1} {2}x{3} channel={4}" -f `
-                $state.Encoder, $state.Transport, $fixed[0], $fixed[1], $Channel)
+            Write-Log ("native streamer started encoder={0} transport={1} {2}x{3}@{4} {5}k channel={6}" -f `
+                $state.Encoder, $state.Transport, $fixed[0], $fixed[1], $state.Fps, $state.Kbps, $Channel)
             return [ordered]@{ ok = $true; encoder = "native:$($state.Encoder)"
                 channel = $Channel; transport = $state.Transport
-                fps = 15; bitrate_kbps = 800; tier = 4
+                fps = $state.Fps; bitrate_kbps = $state.Kbps; tier = 0
                 gpu_path = $true; real_w = $RealW; real_h = $RealH
                 stream_w = $fixed[0]; stream_h = $fixed[1] }
         }
@@ -1333,6 +1338,16 @@ function Start-StreamMonitor {
 }
 
 function Invoke-StreamStatus {
+    $n = $script:NativeStream
+    if ($n -and $n.Proc -and -not $n.Proc.HasExited) {
+        return [ordered]@{ ok = $true; streaming = $true
+            tier = 0; stream_w = $n.StreamW; stream_h = $n.StreamH
+            fps = $n.Fps; bitrate_kbps = $n.Kbps; channel = $n.Channel
+            transport = $n.Transport
+            encoder = "native:$($n.Encoder)"; gpu_path = $true
+            speed = 1.0; reason = 'native qos'
+            real_w = $n.RealW; real_h = $n.RealH }
+    }
     $s = $script:StreamState
     if (-not $s) { return [ordered]@{ ok = $true; streaming = $false } }
     return [ordered]@{ ok = $true; streaming = $true

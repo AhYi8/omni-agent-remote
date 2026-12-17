@@ -33,7 +33,7 @@ def unit_tests():
     # Windows client: ffmpeg pre-downloads in background on connect,
     # not on first remote-desktop click (static check; no pwsh here)
     agent = (ROOT / "agent.ps1").read_text(encoding="utf-8")
-    assert "$script:ClientVersion = '0.6.5'" in agent
+    assert "$script:ClientVersion = '0.6.6'" in agent
     # PS5.1 without BOM parses as GBK: agent.ps1 must stay pure ASCII
     # (non-ASCII once crashed every updated client on startup)
     raw = (ROOT / "agent.ps1").read_bytes()
@@ -64,7 +64,8 @@ def unit_tests():
     for frag in ("function Start-NativeStream", "streamer.exe",
                  "streamer predownloaded from gateway",
                  "falling back to ffmpeg", "Send-StreamerCmd",
-                 '"cmd":"lag"', "native:$($state.Encoder)"):
+                 '"cmd":"lag"', "native:$($state.Encoder)",
+                 "native:$($n.Encoder)"):
         assert frag in agent, frag
     # streamer crate: scrap/hwcodec/enigo pinned, QoS + RTSP present
     cargo = (ROOT / "streamer" / "Cargo.toml").read_text()
