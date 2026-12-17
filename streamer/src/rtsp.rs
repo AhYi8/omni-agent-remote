@@ -216,7 +216,7 @@ impl Publisher {
                 None,
                 &[(
                     "Transport",
-                    "RTP/AVP/TCP;unicast;interleaved=0-1".to_string(),
+                    "RTP/AVP/TCP;unicast;interleaved=0-1;mode=record".to_string(),
                 )],
             )?;
         }
@@ -243,7 +243,7 @@ impl Publisher {
         for base in (20000..20100).step_by(2) {
             if let Ok(udp) = UdpSocket::bind(("0.0.0.0", base)) {
                 let _rtcp = UdpSocket::bind(("0.0.0.0", base + 1));
-                let transport = format!("RTP/AVP/UDP;unicast;client_port={}-{}", base, base + 1);
+                let transport = format!("RTP/AVP/UDP;unicast;client_port={}-{};mode=record", base, base + 1);
                 let resp = self.request("SETUP", None, &[("Transport", transport)])?;
                 // server_port=a-b in Transport response header.
                 if let Some(sp) = resp
