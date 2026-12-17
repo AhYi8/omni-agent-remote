@@ -167,11 +167,18 @@ h2{font-size:16px;margin:0 0 14px}
         <select id="remoteHost" style="width:230px"></select>
         <button id="remoteStartBtn" onclick="remoteStart()">连接并操控</button>
         <button class="ghost" onclick="remoteStop()">断开</button>
+        <button class="ghost" onclick="remoteFullscreen()">全屏</button>
+        <label class="muted" style="cursor:pointer"><input type="checkbox" id="remoteHudToggle" checked onchange="remoteHudVisible()"> 状态框</label>
         <span class="muted" id="remoteInfo">选一台在线的 Windows 电脑，点连接后在画面上直接用鼠标键盘操控</span>
       </div>
       <div style="height:12px"></div>
-      <video id="remoteVideo" autoplay playsinline muted tabindex="0"
-        style="width:100%;background:#000;border-radius:10px;outline:none;cursor:crosshair"></video>
+      <div id="remoteWrap" style="position:relative;background:#000;border-radius:10px;overflow:hidden">
+        <video id="remoteVideo" autoplay playsinline muted tabindex="0"
+          style="width:100%;height:100%;display:block;background:#000;outline:none;cursor:default;object-fit:contain"></video>
+        <div id="remoteHud" style="position:absolute;top:10px;left:10px;background:rgba(0,0,0,.55);color:#fff;font:12px/1.7 monospace;padding:6px 10px;border-radius:8px;pointer-events:none;white-space:pre"></div>
+        <input id="remoteIme" autocomplete="off" style="position:absolute;opacity:0;width:2px;height:2px;left:0;bottom:0;border:0;padding:0">
+      </div>
+      <style>#remoteWrap:fullscreen{width:100%;height:100%;border-radius:0}#remoteWrap:fullscreen video{width:100%;height:100%}</style>
       <p class="muted">支持：鼠标移动/点击/拖拽/右键/滚轮、键盘输入、Ctrl/Alt/Shift 组合键。画面 60 帧推流；锁屏和 UAC 弹窗画面看不到（系统限制）。</p>
     </div>
   </section>
@@ -768,6 +775,25 @@ $('pwChange').onclick = async ()=>{
 // ---- remote desktop: WHEP playback + mouse/keyboard control ----
 let remote = null; // {session_id, pc, queue, timer, ...}
 function remoteStatus(msg){ $('remoteInfo').textContent = msg; }
+function remoteFullscreen(){
+  const w = $('remoteWrap');
+  if(document.fullscreenElement) document.exitFullscreen();
+  else if(w.requestFullscreen) w.requestFullscreen();
+  setTimeout(()=>{ const i=$('remoteIme'); if(i) i.focus(); }, 300);
+}
+function remoteHudVisible(){
+  $('remoteHud').style.display =
+    $('remoteHudToggle').checked ? '' : 'none';
+}
+function remoteHudUpdate(){
+  const hud = $('remoteHud'); if(!hud || !remote) return;
+  const chan = (remote.chanTxt||'').includes('443') ? '443 中继' : '直连';
+  hud.textContent =
+    chan+'\n'+(remote.fps||'?')+' fps\n'+
+    Math.round(remote.bitrate_kbps||0)+' Kbps\n'+
+    Math.round(remote.lagMs||0)+' ms\n'+
+    (remote.stream_w||'?')+'x'+(remote.stream_h||'?');
+}
 function remoteTierTxt(t){
   return '画质档位 '+(t.tier??0)+'：'+(t.stream_w||'?')+'×'+
     (t.stream_h||'?')+' · '+(t.fps||'?')+' 帧 · '+
@@ -893,7 +919,7 @@ async function remoteCheckLag(){
          r.jitterBufferEmittedCount > 0)
         lagMs = 1000 * r.jitterBufferDelay / r.jitterBufferEmittedCount;
     });
-    remote.lagMs = lagMs;
+    remote.lagMs = lagMs; remoteHudUpdate();
     if(lagMs > 150){
       remote.lagBad = (remote.lagBad||0)+1;
       if(remote.lagBad >= 2){
@@ -949,7 +975,7 @@ async function remoteStart(){
             statusTimer:null, stallTimer:null, reconnectTimer:null};
   await remoteConnectWhep('');
   if(!remote) return;
-  $('remoteVideo').focus();
+  $('remoteIme').focus(); remoteHudUpdate();
   // Frame-arrival signal where supported (Chrome/Edge); the stall
   // watchdog's currentTime check covers other browsers.
   const v = $('remoteVideo');
@@ -985,7 +1011,7 @@ async function remoteStart(){
         else
           remoteStatus('已连接 · 通道 '+remote.chanTxt+
             '：点画面即可操控（鼠标/拖拽/滚轮/键盘/组合键）');
-        remote.prevW = t.stream_w;
+        remote.prevW = t.stream_w; remoteHudUpdate();
       }
     }catch(e){}
   }, 5000);
@@ -1060,16 +1086,41 @@ function remoteNorm(e){
     remoteQueue({type:'wheel', delta_y: Math.round(-e.deltaY),
       delta_x: Math.round(e.deltaX), ...remoteNorm(e)});
   }, {passive:false});
-  v.addEventListener('keydown', e=>{
+  const ime = document.getElementById('remoteIme');
+  v.addEventListener('mousedown', ()=>{ if(ime) ime.focus(); });
+  if(ime){
+    ime.addEventListener('compositionend', e=>{
+      if(remote && e.data) remoteQueue({type:'text', text:e.data});
+      ime.value = '';
+    });
+    ime.addEventListener('input', ()=>{
+      // Non-composition text (some IMEs / paste): forward and clear.
+      if(remote && ime.value && !ime.composing){
+        remoteQueue({type:'text', text:ime.value}); ime.value='';
+      }
+    });
+    ime.addEventListener('compositionstart', ()=>{ ime.composing = true; });
+    ime.addEventListener('compositionend', ()=>{ ime.composing = false; });
+  }
+  const inField = el => el && (el.tagName==='INPUT' ||
+    el.tagName==='TEXTAREA' || el.tagName==='SELECT' ||
+    el.isContentEditable);
+  document.addEventListener('keydown', e=>{
     if(!remote) return;
+    const ae = document.activeElement;
+    if(inField(ae) && ae !== ime) return;
+    if(e.isComposing || e.key==='Process') return;
     e.preventDefault();
     if(e.key.length===1 && !e.ctrlKey && !e.altKey && !e.metaKey)
       remoteQueue({type:'text', text:e.key});
     else
       remoteQueue({type:'key_down', key:e.key});
   });
-  v.addEventListener('keyup', e=>{
+  document.addEventListener('keyup', e=>{
     if(!remote) return;
+    const ae = document.activeElement;
+    if(inField(ae) && ae !== ime) return;
+    if(e.isComposing || e.key==='Process') return;
     e.preventDefault();
     if(!(e.key.length===1 && !e.ctrlKey && !e.altKey && !e.metaKey))
       remoteQueue({type:'key_up', key:e.key});
