@@ -27,6 +27,15 @@ services:
     image: bluenviron/mediamtx:latest
     container_name: win-agent-remote-mediamtx
     restart: unless-stopped
+    environment:
+      # Auth callback must reach the gateway container by service
+      # name: inside this container 127.0.0.1 is MediaMTX itself,
+      # not the gateway (mediamtx.yml keeps the loopback default
+      # for host-network deployments).
+      MTX_AUTHHTTPADDRESS: "http://win-agent-remote:8766/internal/mediamtx/auth"
+      # Browsers need a reachable ICE candidate: set this to your
+      # public domain or IP, e.g. MTX_WEBRTCADDITIONALHOSTS: "mcp.example.com"
+      # MTX_WEBRTCADDITIONALHOSTS: "your-domain.example.com"
     ports:
       - "8554:8554"            # RTSP publish (TCP control)
       - "8000:8000/udp"        # RTSP publish media (UDP)

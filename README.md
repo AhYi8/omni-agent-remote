@@ -123,13 +123,12 @@ docker logs win-agent-remote   # 首次启动会打印管理员密码和初始 t
   客户端会自动探测推流端口，不通就把画面经 443 通道中继（从较低
   画质档位起步保流畅，后台会显示当前通道和档位）。注意观看的浏览器所在网络仍需
   能连 UDP 或 TCP 8189 接收画面，严格只放 443 的网络里看不了。
-  浏览器连不上画面时，多半是 8189 没放行，或 MediaMTX 配置里
-  `webrtcAdditionalHosts` 没填你的公网域名/IP（见 `mediamtx.yml` 注释）。
-- 电脑端推流用 ffmpeg：网关镜像构建时可带上（见 Dockerfile 里
-  `FFMPEG_ZIP_URL` 说明，约 80MB），客户端第一次连接时自动下载并校验；
-  镜像没带时用电脑上已装的 ffmpeg，没有就会报错提示。
-  显卡编码：NVIDIA/Intel 用硬件编码，AMD 用软件编码（AMD 硬编的画面
-  浏览器解不出来，已实测），60 帧依然流畅，只是多吃一点 CPU。
+  浏览器连不上画面时，多半是 8189 没放行，或 `docker-compose.yml` 里
+  `MTX_WEBRTCADDITIONALHOSTS` 没填你的公网域名/IP（取消注释填上即可）。
+- 电脑端推流优先用原生推流组件（复用 RustDesk 的桌面捕获与显卡硬编，
+  约 2MB，随客户端更新自动预下载并校验）：调档时只热调码率/帧率、
+  不断流，换挡无感。原生组件不可用时自动回退 ffmpeg 推流兜底
+  （网关镜像构建时可带上，见 Dockerfile 里 `FFMPEG_ZIP_URL` 说明）。
 
 ## 安全说明
 

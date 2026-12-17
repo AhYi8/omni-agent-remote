@@ -33,7 +33,7 @@ def unit_tests():
     # Windows client: ffmpeg pre-downloads in background on connect,
     # not on first remote-desktop click (static check; no pwsh here)
     agent = (ROOT / "agent.ps1").read_text(encoding="utf-8")
-    assert "$script:ClientVersion = '0.6.4'" in agent
+    assert "$script:ClientVersion = '0.6.5'" in agent
     # PS5.1 without BOM parses as GBK: agent.ps1 must stay pure ASCII
     # (non-ASCII once crashed every updated client on startup)
     raw = (ROOT / "agent.ps1").read_bytes()
@@ -138,6 +138,12 @@ def unit_tests():
     mtx = (ROOT / "mediamtx.yml").read_text(encoding="utf-8")
     assert "rtspTransports: [udp, tcp]" in mtx
     assert "rtspTransports: [udp, tcp]" in mtx  # UDP ports default 8000/8001
+    # repo compose: MediaMTX auth callback targets the gateway
+    # service name (127.0.0.1 inside its container is itself)
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert ("MTX_AUTHHTTPADDRESS: "
+            '"http://win-agent-remote:8766/internal/mediamtx/auth"'
+            in compose)
     # click bug regression: no PowerShell nested-struct assignment
     assert "$inp.mi.dwFlags" not in agent
     assert "$inp.ki." not in agent
@@ -280,8 +286,27 @@ def fake_rtsp_server():
     return srv, srv.getsockname()[1], received
 
 
+def test_streamer_predownload_not_starved():
+    # Regression: ffmpeg-current early return skipped streamer
+    # predownload, so native streamer was never fetched (dell
+    # 2026-12-17). The job must not return before the streamer block.
+    agent = open("agent.ps1", encoding="utf-8").read()
+    job = agent.split("function Start-FfmpegPredownload")[1].split(
+        "function Get-Ffmpeg")[0]
+    assert "ffmpegCurrent" in job
+    body = job.split("$job = {")[1]
+    assert "return" not in body.replace("early return", ""), body
+    assert "streamer predownloaded" in job
+    # On-demand download fallback in Start-NativeStream.
+    native = agent.split("function Start-NativeStream")[1].split(
+        "function Invoke-StartStream")[0]
+    assert "streamer downloaded from gateway" in native
+    assert "streamer.exe missing" in native
+
+
 def main():
     unit_tests()
+    test_streamer_predownload_not_starved()
     for f in ("hosts.json", "enroll.json", "remote_sessions.json",
               "audit.log"):
         (TMP / f).unlink(missing_ok=True)
@@ -461,3 +486,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

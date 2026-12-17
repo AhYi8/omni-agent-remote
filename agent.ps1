@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.6.4'
+$script:ClientVersion = '0.6.5'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -602,19 +602,17 @@ function Start-FfmpegPredownload {
             try { [Net.ServicePointManager]::SecurityProtocol =
                 [Net.SecurityProtocolType]::Tls12 } catch {}
             $manifest = Invoke-RestMethod "$Base/downloads/manifest.json" -TimeoutSec 20
-            if (-not $manifest.ffmpeg_exe) {
-                Write-JobLog 'ffmpeg predownload skipped: gateway has no ffmpeg.exe'
-                return
-            }
+            # NOTE: no early return in this block -- the streamer
+            # predownload below must run even when ffmpeg is already
+            # current (that early return starved streamer.exe on
+            # every machine that already had ffmpeg).
             $managed = Join-Path $BaseDir 'ffmpeg.exe'
-            if ((Test-Path $managed) -and $manifest.ffmpeg_sha256 -and
-                (Get-FileHash $managed -Algorithm SHA256).Hash.ToLower() -eq
-                    "$($manifest.ffmpeg_sha256)".ToLower()) {
-                return  # already current; stay quiet on every reconnect
-            }
-            if ((Test-Path $managed) -and -not $manifest.ffmpeg_sha256) {
-                return  # no hash to compare; keep what we have
-            }
+            $ffmpegCurrent = (-not $manifest.ffmpeg_exe) -or
+                ((Test-Path $managed) -and
+                 ((-not $manifest.ffmpeg_sha256) -or
+                  (Get-FileHash $managed -Algorithm SHA256).Hash.ToLower() -eq
+                      "$($manifest.ffmpeg_sha256)".ToLower()))
+            if (-not $ffmpegCurrent) {
             Write-JobLog "ffmpeg predownload started ($($manifest.ffmpeg_version))"
             $tmp = "$managed.predownload.tmp"
             Invoke-WebRequest "$Base/downloads/ffmpeg.exe" -OutFile $tmp `
@@ -629,6 +627,7 @@ function Start-FfmpegPredownload {
             # that is fine, the next connect retries.
             Move-Item $tmp $managed -Force
             Write-JobLog "ffmpeg predownloaded from gateway ($($manifest.ffmpeg_version))"
+            }
         } catch {
             Write-JobLog "ffmpeg predownload failed (retry next connect): $($_.Exception.Message)"
         }
@@ -991,7 +990,33 @@ function Start-NativeStream {
     param($Params, [string]$RtspUrl, [string]$Channel,
           [int]$RealW, [int]$RealH)
     $exe = Join-Path $script:BaseDir 'streamer.exe'
-    if (-not (Test-Path $exe)) { return $null }
+    if (-not (Test-Path $exe)) {
+        # Predownload may not have run yet (first click right after
+        # an update); fetch on demand like Get-Ffmpeg does.
+        try {
+            $base = "$($Params.downloads_base)"
+            $manifest = Invoke-RestMethod "$base/downloads/manifest.json" -TimeoutSec 20
+            if ($manifest.streamer_exe) {
+                $tmp = "$exe.tmp"
+                Invoke-WebRequest "$base/downloads/streamer.exe" -OutFile $tmp `
+                    -UseBasicParsing -TimeoutSec 120
+                if ($manifest.streamer_sha256 -and
+                    (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower() -ne
+                        "$($manifest.streamer_sha256)".ToLower()) {
+                    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+                    throw 'streamer sha256 mismatch'
+                }
+                Move-Item $tmp $exe -Force
+                Write-Log "streamer downloaded from gateway ($($manifest.streamer_version))"
+            }
+        } catch {
+            Write-Log "streamer download failed: $($_.Exception.Message)"
+        }
+    }
+    if (-not (Test-Path $exe)) {
+        Write-Log 'streamer.exe missing; falling back to ffmpeg'
+        return $null
+    }
     $fixed = Get-FixedStreamSize 'h264_qsv' $RealW $RealH
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = $exe
