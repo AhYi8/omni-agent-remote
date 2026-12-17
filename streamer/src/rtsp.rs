@@ -179,6 +179,11 @@ impl Publisher {
         let tcp = TcpStream::connect((u.host.as_str(), u.port))?;
         tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
         tcp.set_nodelay(true).ok();
+        let initial_auth = if u.user.is_some() && u.pass.is_some() {
+            Some(AuthState::Basic)
+        } else {
+            None
+        };
         let mut p = Publisher {
             tcp,
             transport: Transport::TcpInterleaved,
@@ -187,7 +192,7 @@ impl Publisher {
             cseq: 0,
             session: None,
             url: u,
-            auth: None,
+            auth: initial_auth,
             sps: None,
             pps: None,
         };
@@ -340,7 +345,7 @@ impl Publisher {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
             if status == 401 && attempt == 0 {
-                let st = parse_auth_challenge(&resp)?;
+                let st = parse_auth_challenge(&resp, method)?;
                 eprintln!("rtsp 401 on {method}, using {:?}", st);
                 self.auth = Some(st);
                 if resp
@@ -508,7 +513,7 @@ fn extract_param(line: &str, key: &str) -> Option<String> {
     None
 }
 
-fn parse_auth_challenge(resp: &str) -> Result<AuthState> {
+fn parse_auth_challenge(resp: &str, method: &str) -> Result<AuthState> {
     let challenges: Vec<&str> = resp
         .lines()
         .filter_map(|l| {
@@ -521,7 +526,8 @@ fn parse_auth_challenge(resp: &str) -> Result<AuthState> {
         })
         .collect();
     if challenges.is_empty() {
-        bail!("401 without challenge");
+        let preview: String = resp.chars().take(300).collect();
+        bail!("401 on {method} without challenge; resp={preview:?}");
     }
     // Prefer Basic when offered: MediaMTX authMethod=http forwards
     // plaintext user/pass to the gateway callback and cannot verify
@@ -580,7 +586,7 @@ mod tests {
     #[test]
     fn auth_basic_and_digest_multi_header() {
         let resp_both = "RTSP/1.0 401 Unauthorized\r\nCSeq: 1\r\nWWW-Authenticate: Basic realm=\"IPCAM\"\r\nWWW-Authenticate: Digest realm=\"IPCAM\", nonce=\"abc123\", qop=\"auth\"\r\n";
-        let mut st_both = parse_auth_challenge(resp_both).unwrap();
+        let mut st_both = parse_auth_challenge(resp_both, "ANNOUNCE").unwrap();
         let url = parse_rtsp_url("rtsp://publisher:secret@127.0.0.1:8554/desktop-1").unwrap();
         assert_eq!(
             st_both.header(&url, "ANNOUNCE", "rtsp://127.0.0.1:8554/desktop-1", 1),
@@ -588,7 +594,7 @@ mod tests {
         );
 
         let resp_digest = "RTSP/1.0 401 Unauthorized\r\nCSeq: 1\r\nWWW-Authenticate: Digest realm=\"IPCAM\", nonce=\"abc123\", qop=\"auth\"\r\n";
-        let mut st = parse_auth_challenge(resp_digest).unwrap();
+        let mut st = parse_auth_challenge(resp_digest, "ANNOUNCE").unwrap();
         let h1 = st.header(&url, "ANNOUNCE", "rtsp://127.0.0.1:8554/desktop-1", 2);
         assert!(h1.starts_with("Digest username=\"publisher\""));
         assert!(h1.contains("qop=auth, nc=00000001"));
