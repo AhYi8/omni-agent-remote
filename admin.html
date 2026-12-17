@@ -299,7 +299,7 @@ async function loadStatus(){
   $('stats').innerHTML = [
     ['电脑链路', online?'<span class="dot ok"></span>'+online+' 台在线':'<span class="dot bad"></span>无在线电脑',
       '共注册 '+(status.hosts||[]).length+' 台 · 默认设备 '+(status.default_device||'未设置')],
-    ['MCP 工具', status.tools_count ?? '—', '桌面工具 + ssh_exec + gateway_status + list_devices + 文件传输 + DSH'],
+    ['MCP 工具', status.tools_count ?? '—', '桌面工具 + 拖拽 + 文件/系统/窗口常用工具 + DSH'],
     ['今日调用', status.stats.today_calls,
       '错误 '+status.stats.today_errors+' · 鉴权失败 '+status.stats.today_auth_fails],
     ['网关运行', fmtUptime(status.uptime_sec),

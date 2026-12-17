@@ -1954,7 +1954,7 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                     "uptime_sec": round(time.time() - STARTED_AT),
                     "disabled": bool(cfg.disabled_file
                                      and Path(cfg.disabled_file).exists()),
-                    "tools_count": 24,
+                    "tools_count": 18 + len(LOCAL_TOOLS),
                     "public_url": self._public_url(),
                     "cert": self._cert_info(),
                     "tokens": [{"name": t["name"], "scope": t["scope"],
