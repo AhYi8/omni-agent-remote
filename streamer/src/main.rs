@@ -208,7 +208,7 @@ mod tests {
 #[cfg(target_os = "windows")]
 mod windows {
     use super::*;
-    use scrap::codec::{base_bitrate, Encoder, EncoderCfg};
+    use scrap::codec::{base_bitrate, Encoder, EncoderApi, EncoderCfg};
     use scrap::hwcodec::HwRamEncoder;
     use scrap::vram::VRamEncoder;
     use scrap::{Capturer, Display, TraitCapturer};
@@ -325,6 +325,14 @@ mod windows {
             chosen.ok_or_else(|| {
                 anyhow::anyhow!("no display with a hardware H.264 encoder ({last_err})")
             })?;
+        // Mirror RustDesk video_service: VRAM encoders consume the
+        // DXGI texture directly (input_texture), so the capturer
+        // must output textures. Without this, frame.to() runs CPU
+        // pixfmt conversion against the VRAM encoder's placeholder
+        // BGRA yuvfmt and dies with "unsupported pixfmt conversion:
+        // BGRA -> BGRA". HWRAM encoders get pixel buffers and
+        // convert BGRA -> NV12 as before.
+        capturer.set_output_texture(encoder.input_texture());
         let mut publisher = rtsp::Publisher::connect(&args.rtsp_url, args.prefer_udp)
             .map_err(|e| anyhow::anyhow!("rtsp publish connect: {e:#}"))?;
         let mut qos = qos::Qos::new(
