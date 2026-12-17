@@ -356,6 +356,13 @@ mod windows {
         let mut enigo = enigo::Enigo::new();
         let mut last_status = Instant::now();
         let mut frames: u64 = 0;
+        let mut captured: u64 = 0;
+        let mut would_block: u64 = 0;
+        let mut encode_err: u64 = 0;
+        let mut encode_ms_total: u64 = 0;
+        let mut capture_ms_total: u64 = 0;
+        let mut last_frames: u64 = 0;
+        let mut repeat_counter: u32 = 0;
 
         loop {
             // Drain control commands without blocking capture.
@@ -381,12 +388,18 @@ mod windows {
 
             let frame_deadline = Duration::from_millis((1000 / qos.state.fps.max(1)) as u64);
             let t0 = Instant::now();
-            match capturer.frame(StdDuration::from_millis(100)) {
+            match capturer.frame(frame_deadline) {
                 Ok(frame) => {
+                    captured += 1;
+                    capture_ms_total += t0.elapsed().as_millis() as u64;
                     if frame.valid() {
+                        repeat_counter = 0;
                         let ms = start.elapsed().as_millis() as i64;
                         let input = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid)?;
-                        match encoder.encode_to_message(input, ms) {
+                        let enc_t0 = Instant::now();
+                        let enc_res = encoder.encode_to_message(input, ms);
+                        encode_ms_total += enc_t0.elapsed().as_millis() as u64;
+                        match enc_res {
                             Ok(vf) => {
                                 {
                                     for f in vf.h264s().frames.iter() {
@@ -396,25 +409,52 @@ mod windows {
                                 }
                             }
                             Err(e) => {
-                                // "no valid frame" is routine when the
-                                // desktop is unchanged; anything else
-                                // is logged and capture continues.
+                                encode_err += 1;
                                 log::debug!("encode: {e}");
                             }
                         }
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    // Unchanged desktop: nothing to encode. This is
-                    // RustDesk's dirty-check saving, for free.
+                    would_block += 1;
+                    capture_ms_total += t0.elapsed().as_millis() as u64;
+                    if !encoder.latency_free() && repeat_counter < 10 {
+                        repeat_counter += 1;
+                        let ms = start.elapsed().as_millis() as i64;
+                        // VRAM texture frames repeat via EncodeInput::Repeat;
+                        // HWRAM repeats the last YUV buffer (RustDesk does both).
+                        let input = if yuv.is_empty() {
+                            scrap::EncodeInput::Repeat
+                        } else {
+                            scrap::EncodeInput::YUV(&yuv)
+                        };
+                        if let Ok(vf) = encoder.encode_to_message(input, ms) {
+                            for f in vf.h264s().frames.iter() {
+                                publisher.send_frame(&f.data, f.pts)?;
+                                frames += 1;
+                            }
+                        }
+                    }
                 }
                 Err(e) => return Err(e.into()),
             }
             if last_status.elapsed() >= Duration::from_secs(5) {
+                let dt = last_status.elapsed().as_secs_f64();
                 last_status = Instant::now();
+                let actual_fps = (frames - last_frames) as f64 / dt;
+                last_frames = frames;
                 status(serde_json::json!({
                     "event": "status", "frames": frames,
                     "fps": qos.state.fps,
+                    "actual_fps": (actual_fps * 10.0).round() / 10.0,
+                    "captured": captured, "would_block": would_block,
+                    "encode_err": encode_err,
+                    "avg_capture_ms": if captured + would_block > 0 {
+                        capture_ms_total / (captured + would_block)
+                    } else { 0 },
+                    "avg_encode_ms": if captured > 0 {
+                        encode_ms_total / captured
+                    } else { 0 },
                     "bitrate_kbps": qos.state.bitrate_kbps,
                 }));
             }
@@ -457,7 +497,7 @@ mod windows {
                     height: h,
                     quality,
                     feature,
-                    keyframe_interval: Some(60),
+                    keyframe_interval: Some(30),
                 });
                 match Encoder::new(cfg, false) {
                     Ok(enc) => return Ok((enc, name)),
@@ -478,7 +518,7 @@ mod windows {
                     width: w,
                     height: h,
                     quality,
-                    keyframe_interval: Some(60),
+                    keyframe_interval: Some(30),
                 });
                 match Encoder::new(cfg, false) {
                     Ok(enc) => return Ok((enc, name)),
