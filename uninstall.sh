@@ -1,8 +1,12 @@
 #!/bin/bash
-# Win Agent Remote macOS uninstaller.
+# Win Agent Remote macOS / Linux uninstaller.
 set -e
 SERVER="__SERVER_HTTPS__"
-DIR="$HOME/Library/Application Support/McpGatewayAgent"
+if [ "$(uname -s)" = "Darwin" ]; then
+  DIR="$HOME/Library/Application Support/McpGatewayAgent"
+else
+  DIR="$HOME/.local/share/McpGatewayAgent"
+fi
 if [ -f "$DIR/config.json" ]; then
   python3 - "$DIR" "$SERVER" <<'PYEOF'
 import json, sys, urllib.request
@@ -22,11 +26,17 @@ except Exception as e:
     print(f"unregister skipped: {e}")
 PYEOF
 fi
-launchctl bootout "gui/$(id -u)/com.mcp-gateway.agent" 2>/dev/null || true
-launchctl bootout "gui/$(id -u)/com.mcp-gateway.macos-mcp" 2>/dev/null || true
-rm -f "$HOME/Library/LaunchAgents/com.mcp-gateway.agent.plist" \
-      "$HOME/Library/LaunchAgents/com.mcp-gateway.macos-mcp.plist"
+if [ "$(uname -s)" = "Darwin" ]; then
+  launchctl bootout "gui/$(id -u)/com.mcp-gateway.agent" 2>/dev/null || true
+  launchctl bootout "gui/$(id -u)/com.mcp-gateway.macos-mcp" 2>/dev/null || true
+  rm -f "$HOME/Library/LaunchAgents/com.mcp-gateway.agent.plist" \
+        "$HOME/Library/LaunchAgents/com.mcp-gateway.macos-mcp.plist"
+  pkill -f "$DIR/macos-mcp" 2>/dev/null || true
+else
+  systemctl --user disable --now mcp-gateway-agent.service 2>/dev/null || true
+  rm -f "$HOME/.config/systemd/user/mcp-gateway-agent.service"
+  systemctl --user daemon-reload 2>/dev/null || true
+fi
 pkill -f "$DIR/agent.py" 2>/dev/null || true
-pkill -f "$DIR/macos-mcp" 2>/dev/null || true
 rm -rf "$DIR"
 echo "uninstalled"

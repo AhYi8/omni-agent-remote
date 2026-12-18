@@ -109,29 +109,19 @@ fn parse_args() -> anyhow::Result<Args> {
     Ok(a)
 }
 
-/// Which side of the pipeline an io error belongs to.
+/// Whether a `capturer.frame()` error is just "no new frame yet"
+/// (vs. a broken/invalidated DXGI duplication that needs rebuilding).
 ///
-/// Network/transport failures (e.g. Windows UDP WSAECONNRESET when
-/// the server UDP port is unreachable, surfacing as
-/// ErrorKind::ConnectionReset) must go through the RTSP reconnect
-/// path: they are not capture failures, must not count toward the
-/// consecutive-capture-error limit, and must never kill the stream
-/// loop. Only genuine capture errors count toward that limit
-/// (after which we exit so agent.ps1 can fall back to ffmpeg).
-#[derive(Debug, PartialEq, Eq)]
-enum ErrorClass {
-    Transport,
-    Capture,
-}
-
-fn classify_error(kind: std::io::ErrorKind) -> ErrorClass {
-    use std::io::ErrorKind::*;
-    match kind {
-        ConnectionReset | ConnectionAborted | BrokenPipe | NotConnected => {
-            ErrorClass::Transport
-        }
-        _ => ErrorClass::Capture,
-    }
+/// Note: `capturer.frame()` only performs screen capture; `scrap` maps
+/// DXGI errors such as `DXGI_ERROR_ACCESS_LOST` -> `ConnectionReset`
+/// and `DXGI_ERROR_INVALID_CALL` -> `InvalidData` with
+/// `raw_os_error=None`. None of these are network errors, so they must
+/// never drop the RTSP publisher -- instead we rebuild the capturer.
+fn is_transient_capture_wait(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
 }
 
 fn status(json: serde_json::Value) {
@@ -218,34 +208,30 @@ fn display_order(meta: &[(String, bool)]) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_error, display_order, ErrorClass};
+    use super::{display_order, is_transient_capture_wait};
     use std::io::ErrorKind;
 
     #[test]
-    fn transport_errors_are_not_capture_errors() {
-        // Connection reset (WSAECONNRESET) killed the dell stream
-        // via the capture-error counter in v0.1.12; it must take
-        // the reconnect path instead.
+    fn dxgi_fatal_errors_trigger_capturer_rebuild() {
+        // DXGI_ERROR_ACCESS_LOST -> ConnectionReset,
+        // DXGI_ERROR_INVALID_CALL -> InvalidData,
+        // DXGI_ERROR_SESSION_DISCONNECTED -> ConnectionAborted.
         for kind in [
             ErrorKind::ConnectionReset,
+            ErrorKind::InvalidData,
             ErrorKind::ConnectionAborted,
-            ErrorKind::BrokenPipe,
-            ErrorKind::NotConnected,
+            ErrorKind::AddrNotAvailable,
+            ErrorKind::PermissionDenied,
+            ErrorKind::Other,
         ] {
-            assert_eq!(classify_error(kind), ErrorClass::Transport, "{kind:?}");
+            assert!(!is_transient_capture_wait(kind), "{kind:?}");
         }
     }
 
     #[test]
-    fn genuine_capture_errors_still_count() {
-        for kind in [
-            ErrorKind::Other,
-            ErrorKind::AddrNotAvailable,
-            ErrorKind::PermissionDenied,
-            ErrorKind::InvalidData,
-        ] {
-            assert_eq!(classify_error(kind), ErrorClass::Capture, "{kind:?}");
-        }
+    fn wait_timeouts_do_not_rebuild_capturer() {
+        assert!(is_transient_capture_wait(ErrorKind::WouldBlock));
+        assert!(is_transient_capture_wait(ErrorKind::TimedOut));
     }
     #[test]
     fn primary_first_then_by_name() {
@@ -455,7 +441,7 @@ mod windows {
         let mut last_keepalive = Instant::now();
         let mut send_err: u64 = 0;
         let mut consecutive_capture_err: u32 = 0;
-        let mut consecutive_transport_err: u32 = 0;
+        let mut rebuilds_without_frame: u32 = 0;
         let mut qos = qos::Qos::new(
             args.bitrate_kbps,
             args.fps,
@@ -512,10 +498,10 @@ mod windows {
             match capturer.frame(frame_deadline) {
                 Ok(frame) => {
                     consecutive_capture_err = 0;
-                    consecutive_transport_err = 0;
                     captured += 1;
                     capture_ms_total += t0.elapsed().as_millis() as u64;
                     if frame.valid() {
+                        rebuilds_without_frame = 0;
                         repeat_counter = 0;
                         let ms = start.elapsed().as_millis() as i64;
                         let input = match frame.to(encoder.yuvfmt(), &mut yuv, &mut mid) {
@@ -543,9 +529,10 @@ mod windows {
                         }
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(e) if super::is_transient_capture_wait(e.kind()) => {
                     would_block += 1;
                     capture_ms_total += t0.elapsed().as_millis() as u64;
+                    ensure_connected(&mut publisher, args, &mut next_reconnect);
                     if !encoder.latency_free() && repeat_counter < 10 {
                         repeat_counter += 1;
                         let ms = start.elapsed().as_millis() as i64;
@@ -565,64 +552,53 @@ mod windows {
                     }
                 }
                 Err(e) => {
-                    if super::classify_error(e.kind()) == super::ErrorClass::Transport {
-                        // Could be network (WSAECONNRESET 10054) or a
-                        // dead DXGI capturer surfacing as reset. Drop
-                        // RTSP session, but count consecutively: ~5s
-                        // without a frame means capture itself is
-                        // broken -> rebuild capturer+encoder; rebuild
-                        // failure exits so agent.ps1 falls back to
-                        // ffmpeg. Never spin forever black-screen.
-                        send_err += 1;
-                        consecutive_transport_err += 1;
-                        eprintln!(
-                            "transport error ({consecutive_transport_err}): {e} raw_os_error={:?}",
-                            e.raw_os_error()
-                        );
-                        if publisher.is_some() {
-                            publisher = None;
-                            next_reconnect =
-                                Instant::now() + Duration::from_millis(300);
-                            status(serde_json::json!({
-                                "event": "transport", "transport": "reconnecting",
-                            }));
+                    // Capture error (e.g. DXGI_ERROR_ACCESS_LOST -> ConnectionReset,
+                    // DXGI_ERROR_INVALID_CALL -> InvalidData). Never drop the RTSP
+                    // publisher here; rebuild capturer+encoder after 3 consecutive
+                    // failures, or exit for ffmpeg fallback if rebuilds keep failing.
+                    consecutive_capture_err += 1;
+                    eprintln!(
+                        "capture error ({consecutive_capture_err}): {e} kind={:?} raw_os_error={:?}",
+                        e.kind(),
+                        e.raw_os_error()
+                    );
+                    ensure_connected(&mut publisher, args, &mut next_reconnect);
+                    if consecutive_capture_err >= 3 {
+                        rebuilds_without_frame += 1;
+                        if rebuilds_without_frame > 5 {
+                            return Err(anyhow::anyhow!(
+                                "capturer failed after {rebuilds_without_frame} rebuilds ({e}); exiting for ffmpeg fallback"
+                            ));
                         }
-                        if consecutive_transport_err >= 50 {
-                            eprintln!("rebuilding capturer after sustained transport errors");
-                            match build_capture(args, None) {
-                                Ok((c, enc, name, _dn, rw, rh, nw, nh, nb)) => {
-                                    capturer = c;
-                                    encoder = enc;
-                                    encoder_name = name;
-                                    real_w = rw;
-                                    real_h = rh;
-                                    w = nw;
-                                    h = nh;
-                                    base = nb;
-                                    yuv.clear();
-                                    mid.clear();
-                                    repeat_counter = 0;
-                                    consecutive_transport_err = 0;
-                                    eprintln!(
-                                        "capturer rebuilt encoder={encoder_name} {real_w}x{real_h}"
-                                    );
-                                }
-                                Err(re) => {
-                                    return Err(anyhow::anyhow!(
-                                        "capturer rebuild failed ({re:#}); exiting for ffmpeg fallback"
-                                    ));
-                                }
+                        eprintln!(
+                            "rebuilding capturer (attempt {rebuilds_without_frame}/5) after capture errors"
+                        );
+                        match build_capture(args, None) {
+                            Ok((c, enc, name, _dn, rw, rh, nw, nh, nb)) => {
+                                capturer = c;
+                                encoder = enc;
+                                encoder_name = name;
+                                real_w = rw;
+                                real_h = rh;
+                                w = nw;
+                                h = nh;
+                                base = nb;
+                                yuv.clear();
+                                mid.clear();
+                                repeat_counter = 0;
+                                consecutive_capture_err = 0;
+                                eprintln!(
+                                    "capturer rebuilt encoder={encoder_name} {real_w}x{real_h}"
+                                );
+                            }
+                            Err(re) => {
+                                return Err(anyhow::anyhow!(
+                                    "capturer rebuild failed ({re:#}); exiting for ffmpeg fallback"
+                                ));
                             }
                         }
-                        std::thread::sleep(Duration::from_millis(100));
-                    } else {
-                        consecutive_capture_err += 1;
-                        eprintln!("capture error ({consecutive_capture_err}): {e} raw_os_error={:?}", e.raw_os_error());
-                        if consecutive_capture_err > 300 {
-                            return Err(e.into());
-                        }
-                        std::thread::sleep(Duration::from_millis(100));
                     }
+                    std::thread::sleep(Duration::from_millis(100));
                 }
             }
             if last_keepalive.elapsed() >= Duration::from_secs(20) {
@@ -663,6 +639,29 @@ mod windows {
         }
     }
 
+    fn ensure_connected(
+        publisher: &mut Option<rtsp::Publisher>,
+        args: &Args,
+        next_reconnect: &mut Instant,
+    ) {
+        if publisher.is_some() || Instant::now() < *next_reconnect {
+            return;
+        }
+        match rtsp::Publisher::connect(&args.rtsp_url, false) {
+            Ok(p) => {
+                eprintln!("rtsp reconnected over {}", p.transport_name());
+                status(serde_json::json!({
+                    "event": "transport", "transport": p.transport_name(),
+                }));
+                *publisher = Some(p);
+            }
+            Err(e) => {
+                eprintln!("rtsp reconnect failed ({e:#}), retrying");
+                *next_reconnect = Instant::now() + Duration::from_secs(2);
+            }
+        }
+    }
+
     /// Send one frame, surviving transport failures. On error
     /// (e.g. Windows UDP WSAECONNRESET when the server UDP port is
     /// unreachable) DROP the old publisher first and reconnect over
@@ -679,25 +678,7 @@ mod windows {
         next_reconnect: &mut Instant,
         send_err: &mut u64,
     ) {
-        if publisher.is_none() {
-            if Instant::now() < *next_reconnect {
-                return;
-            }
-            match rtsp::Publisher::connect(&args.rtsp_url, false) {
-                Ok(p) => {
-                    eprintln!("rtsp reconnected over {}", p.transport_name());
-                    status(serde_json::json!({
-                        "event": "transport", "transport": p.transport_name(),
-                    }));
-                    *publisher = Some(p);
-                }
-                Err(e) => {
-                    eprintln!("rtsp reconnect failed ({e:#}), retrying");
-                    *next_reconnect = Instant::now() + Duration::from_secs(2);
-                    return;
-                }
-            }
-        }
+        ensure_connected(publisher, args, next_reconnect);
         if let Some(pub_) = publisher.as_mut() {
             if let Err(e) = pub_.send_frame(data, pts) {
                 *send_err += 1;

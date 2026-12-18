@@ -726,8 +726,8 @@ $('hostAdd').onclick = async ()=>{
       <b>Windows（管理员运行，10 分钟内有效）：</b><pre>${esc(r.install_command)}</pre>
       <button id="copyInstall">复制 Windows 命令</button>
       <div style="height:12px"></div>
-      <b>macOS（终端运行，无需 sudo）：</b><pre>${esc(r.install_command_mac||'')}</pre>
-      <button id="copyInstallMac">复制 macOS 命令</button></div>`;
+      <b>macOS / Linux（终端运行，无需 sudo）：</b><pre>${esc(r.install_command_mac||'')}</pre>
+      <button id="copyInstallMac">复制 macOS / Linux 命令</button></div>`;
     $('copyInstall').onclick = ()=>
       navigator.clipboard.writeText(r.install_command).then(()=>toast('已复制'));
     $('copyInstallMac').onclick = ()=>

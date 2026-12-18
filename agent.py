@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Win Agent Remote macOS client: single file, stdlib only.
+"""Win Agent Remote Unix client (macOS & Linux): single file, stdlib only.
 
-Connects out to the gateway over WSS and serves RPCs: desktop MCP
-proxy (macOS-MCP on 127.0.0.1:8765), shell exec, file transfer,
-DSH bridge, config get/set, self update.
+Connects out to the gateway over WSS and serves RPCs: shell exec,
+file transfer, DSH bridge, config get/set, self update, and on macOS
+desktop MCP proxy (macOS-MCP on 127.0.0.1:8765).
 """
 import base64
 import hashlib
@@ -22,8 +22,12 @@ import urllib.error
 from pathlib import Path
 from urllib.parse import urlparse, quote
 
-CLIENT_VERSION = "0.1.2"
-BASE_DIR = Path.home() / "Library" / "Application Support" / "McpGatewayAgent"
+CLIENT_VERSION = "0.1.3"
+IS_LINUX = sys.platform.startswith("linux")
+OS_NAME = "linux" if IS_LINUX else "macos"
+BASE_DIR = (Path.home() / ".local" / "share" / "McpGatewayAgent") if IS_LINUX else (
+    Path.home() / "Library" / "Application Support" / "McpGatewayAgent"
+)
 CONFIG_PATH = BASE_DIR / "config.json"
 LOG_PATH = BASE_DIR / "agent.log"
 CONFIG = {}
@@ -221,9 +225,14 @@ def mcp_call(method, params):
 
 def do_exec(params):
     cmd = params.get("command", "")
-    shell = (params.get("shell") or "zsh").lower()
+    shell = (params.get("shell") or ("bash" if IS_LINUX else "zsh")).lower()
     timeout = max(1, min(300, int(params.get("timeout") or 60)))
-    exe = "/bin/bash" if shell == "bash" else "/bin/zsh"
+    if shell == "zsh" and os.path.exists("/bin/zsh"):
+        exe = "/bin/zsh"
+    elif shell == "sh" or not os.path.exists("/bin/bash"):
+        exe = "/bin/sh"
+    else:
+        exe = "/bin/bash"
     try:
         p = subprocess.run([exe, "-lc", cmd], capture_output=True,
                            text=True, errors="replace", timeout=timeout)
@@ -329,12 +338,12 @@ def do_update():
     with urllib.request.urlopen(base + "/downloads/manifest.json", timeout=20) as r:
         manifest = json.loads(r.read())
     result = {"client_version": CLIENT_VERSION, "up_to_date": True}
-    # macOS-MCP binary update (installer-managed only)
+    # macOS-MCP binary update (installer-managed, macOS only)
     ver_file = BASE_DIR / "wmcp-version.txt"
     cur = ver_file.read_text().strip() if ver_file.exists() else ""
     mac_ver = manifest.get("macos_mcp_version") or ""
     exe = BASE_DIR / "macos-mcp"
-    if cur and mac_ver and manifest.get("macos_mcp_binary") and (
+    if not IS_LINUX and cur and mac_ver and manifest.get("macos_mcp_binary") and (
             tuple(map(int, mac_ver.split("."))) > tuple(map(int, cur.split(".")))
             or not exe.exists()):
         arch = "arm64" if platform.machine() == "arm64" else "x86_64"
@@ -382,8 +391,12 @@ def handle(method, params):
     if method == "ping":
         return {"pong": True, "version": CLIENT_VERSION}
     if method == "tools_list":
+        if IS_LINUX:
+            raise RuntimeError("desktop MCP is not supported on linux")
         return mcp_call("tools/list", {})
     if method == "mcp_call":
+        if IS_LINUX:
+            raise RuntimeError("desktop MCP is not supported on linux")
         name = params.get("name")
         # macOS-MCP has no Screenshot tool; Snapshot covers it
         args = dict(params.get("arguments") or {})
@@ -421,7 +434,7 @@ def handle(method, params):
                 "dsh_url": CONFIG.get("dsh_url", ""),
                 "dsh_api_key": mask(CONFIG.get("dsh_api_key")),
                 "services": services(), "client_version": CLIENT_VERSION,
-                "os": "macos"}
+                "os": OS_NAME}
     if method == "set_config":
         for k in ("dsh_api_key", "dsh_url", "windows_mcp_url",
                   "windows_mcp_auth"):
@@ -448,11 +461,11 @@ def main():
                 ws.send_json({"type": "hello", "host_id": CONFIG["host_id"],
                               "credential": CONFIG["credential"],
                               "hostname": hostname, "username": username,
-                              "os": "macos", "services": services()})
+                              "os": OS_NAME, "services": services()})
             else:
                 ws.send_json({"type": "enroll", "code": CONFIG.get("code", ""),
                               "hostname": hostname, "username": username,
-                              "os": "macos", "services": services()})
+                              "os": OS_NAME, "services": services()})
             def keepalive():
                 while True:
                     time.sleep(30)

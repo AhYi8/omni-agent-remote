@@ -58,6 +58,19 @@ def unit_tests():
     assert agent.count("Start-FfmpegPredownload ((") == 2  # enrolled+hello_ok
     assert "[runspacefactory]::CreateRunspace()" in agent
     assert "ffmpeg predownload failed (retry next connect)" in agent
+    # Linux support: ssh/file tools work, desktop MCP is disabled
+    cmd_linux, shell_linux = gw.new_tool_command(
+        "list_dir", {"path": "/tmp", "limit": 10}, "linux")
+    assert shell_linux == "bash" and "python3 -" in cmd_linux
+    assert gw.tool_group("Screenshot") == "desktop"
+    assert gw.tool_group("Drag") == "desktop"
+    assert gw.tool_group("ssh_exec") == "command"
+    agent_py = (ROOT / "agent.py").read_text(encoding="utf-8")
+    assert 'OS_NAME = "linux" if IS_LINUX else "macos"' in agent_py
+    assert "desktop MCP is not supported on linux" in agent_py
+    install_sh = (ROOT / "install.sh").read_text(encoding="utf-8")
+    assert '"$OS_TYPE" = "Linux"' in install_sh
+    assert "mcp-gateway-agent.service" in install_sh
     # on-demand fallback in Get-Ffmpeg remains
     assert "ffmpeg not available" in agent
     # native streamer: preferred publisher, ffmpeg fallback, hot QoS

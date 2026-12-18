@@ -744,12 +744,13 @@ def clean_new_tool_args(name, args):
 def new_tool_command(name, params, os_name):
     """Build the exec command for a convenience tool on the target OS."""
     payload = dict(params)
-    if os_name == "macos":
+    if os_name in ("macos", "linux"):
         payload["_tool"] = name
         b64 = base64.b64encode(
             json.dumps(payload, ensure_ascii=False).encode()).decode()
         script = _MAC_SCRIPT.replace("__PARAMS_B64__", b64)
-        return "python3 - <<'PYEOF'\n" + script + "\nPYEOF", "zsh"
+        return "python3 - <<'PYEOF'\n" + script + "\nPYEOF", (
+            "bash" if os_name == "linux" else "zsh")
     b64 = base64.b64encode(
         json.dumps(payload, ensure_ascii=False).encode()).decode()
     return _PS_HEADER.replace("__PARAMS_B64__", b64) + _PS_BODIES[name], \
@@ -1284,7 +1285,7 @@ class HostRegistry:
             self._save(self.cfg.hosts_file, records)
 
     def attach(self, record, ws, services=None, os_name=None):
-        os_name = os_name if os_name in ("macos", "windows") else \
+        os_name = os_name if os_name in ("macos", "windows", "linux") else \
             (record.get("os") or "windows")
         agent = AgentHost(record, ws, os_name)
         with self.lock:
@@ -3079,6 +3080,10 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                     result = {"content": [{"type": "text", "text": json.dumps(
                         {"default_device": default, "devices": devices},
                         ensure_ascii=False)}], "isError": False}
+                elif getattr(agent, "os", "windows") == "linux" and tool_group(name) == "desktop":
+                    result = {"content": [{"type": "text", "text":
+                        f"tool '{name}' is not supported on linux (only ssh_exec and non-desktop tools are supported)"}],
+                        "isError": True}
                 elif name in ("upload_file", "download_file"):
                     result = self._file_transfer(
                         name, args, self._agent(host_name))
@@ -3174,11 +3179,13 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                 elif name == "gateway_status":
                     pong = self._agent(host_name).call(
                         "ping", {}, timeout=15)
+                    agent_os = getattr(self._agent(host_name), "os", "windows")
                     result = {"content": [{"type": "text",
                                             "text": json.dumps({
                         "gateway": "ok", "version": VERSION,
-                        "host": host_name, "transport": "websocket",
-                        "windows_mcp_reachable": True,
+                        "host": host_name, "os": agent_os,
+                        "transport": "websocket",
+                        "windows_mcp_reachable": agent_os != "linux",
                         "agent": pong,
                     })}], "isError": False}
                 else:
