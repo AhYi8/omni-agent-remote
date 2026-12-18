@@ -331,6 +331,7 @@ mod windows {
     fn build_capture(
         args: &Args,
         probe: Option<std::thread::JoinHandle<()>>,
+        use_gdi: bool,
     ) -> anyhow::Result<CaptureSetup> {
         // scrap's Display::primary() is unimplemented upstream
         // (always NotFound "entity not found"); RustDesk itself
@@ -373,7 +374,7 @@ mod windows {
             let enc_h = (real_h & !1).max(2);
             let base = base_bitrate(enc_w as u32, enc_h as u32).max(1);
             let quality = args.bitrate_kbps as f32 / base as f32;
-            let capturer = match Capturer::new(display) {
+            let mut capturer = match Capturer::new(display) {
                 Ok(c) => c,
                 Err(e) => {
                     last_err = format!("capturer {display_name}: {e}");
@@ -381,7 +382,12 @@ mod windows {
                     continue;
                 }
             };
-            match make_encoder(&capturer, enc_w, enc_h, quality) {
+            if use_gdi && !capturer.set_gdi() {
+                last_err = format!("capturer {display_name}: set_gdi failed");
+                eprintln!("{last_err}, trying next display");
+                continue;
+            }
+            match make_encoder(&capturer, enc_w, enc_h, quality, use_gdi) {
                 Ok((encoder, encoder_name)) => {
                     chosen = Some((
                         capturer,
@@ -433,7 +439,7 @@ mod windows {
             mut w,
             mut h,
             mut base,
-        ) = build_capture(args, Some(probe))?;
+        ) = build_capture(args, Some(probe), false)?;
         let publisher = rtsp::Publisher::connect(&args.rtsp_url, args.prefer_udp)
             .map_err(|e| anyhow::anyhow!("rtsp publish connect: {e:#}"))?;
         let mut publisher = Some(publisher);
@@ -442,6 +448,7 @@ mod windows {
         let mut send_err: u64 = 0;
         let mut consecutive_capture_err: u32 = 0;
         let mut rebuilds_without_frame: u32 = 0;
+        let mut use_gdi = false;
         let mut qos = qos::Qos::new(
             args.bitrate_kbps,
             args.fps,
@@ -570,10 +577,14 @@ mod windows {
                                 "capturer failed after {rebuilds_without_frame} rebuilds ({e}); exiting for ffmpeg fallback"
                             ));
                         }
+                        if rebuilds_without_frame >= 2 && !use_gdi {
+                            use_gdi = true;
+                            eprintln!("DXGI capture unstable; falling back to GDI + HwRamEncoder");
+                        }
                         eprintln!(
-                            "rebuilding capturer (attempt {rebuilds_without_frame}/5) after capture errors"
+                            "rebuilding capturer (attempt {rebuilds_without_frame}/5, gdi={use_gdi}) after capture errors"
                         );
-                        match build_capture(args, None) {
+                        match build_capture(args, None, use_gdi) {
                             Ok((c, enc, name, _dn, rw, rh, nw, nh, nb)) => {
                                 capturer = c;
                                 encoder = enc;
@@ -588,7 +599,7 @@ mod windows {
                                 repeat_counter = 0;
                                 consecutive_capture_err = 0;
                                 eprintln!(
-                                    "capturer rebuilt encoder={encoder_name} {real_w}x{real_h}"
+                                    "capturer rebuilt (gdi={use_gdi}) encoder={encoder_name} {real_w}x{real_h}"
                                 );
                             }
                             Err(re) => {
@@ -710,33 +721,35 @@ mod windows {
         w: usize,
         h: usize,
         quality: f32,
+        use_gdi: bool,
     ) -> anyhow::Result<(Encoder, String)> {
         use scrap::CodecFormat;
         // VRAM zero-copy first (dell-class old CPU), then HW RAM.
-        // scrap has no software H.264 encoder (VPX only, not
-        // browser-playable), so agent.ps1's ffmpeg pipeline is
-        // the software fallback if both hardware paths fail.
+        // In GDI mode, frames are CPU pixel buffers (not DXGI textures),
+        // so skip VRamEncoder and use HwRamEncoder directly.
         let mut errors: Vec<String> = Vec::new();
-        match VRamEncoder::try_get(&capturer.device(), CodecFormat::H264) {
-            Some(feature) => {
-                let name = format!("vram:{:?}", feature.driver);
-                let cfg = EncoderCfg::VRAM(scrap::vram::VRamEncoderConfig {
-                    device: capturer.device(),
-                    width: w,
-                    height: h,
-                    quality,
-                    feature,
-                    keyframe_interval: Some(30),
-                });
-                match Encoder::new(cfg, false) {
-                    Ok(enc) => return Ok((enc, name)),
-                    Err(e) => {
-                        log::warn!("vram encoder {name} failed, trying hwram: {e}");
-                        errors.push(format!("{name}: {e}"));
+        if !use_gdi {
+            match VRamEncoder::try_get(&capturer.device(), CodecFormat::H264) {
+                Some(feature) => {
+                    let name = format!("vram:{:?}", feature.driver);
+                    let cfg = EncoderCfg::VRAM(scrap::vram::VRamEncoderConfig {
+                        device: capturer.device(),
+                        width: w,
+                        height: h,
+                        quality,
+                        feature,
+                        keyframe_interval: Some(30),
+                    });
+                    match Encoder::new(cfg, false) {
+                        Ok(enc) => return Ok((enc, name)),
+                        Err(e) => {
+                            log::warn!("vram encoder {name} failed, trying hwram: {e}");
+                            errors.push(format!("{name}: {e}"));
+                        }
                     }
                 }
+                None => errors.push("vram: no H.264 feature on capture adapter".into()),
             }
-            None => errors.push("vram: no H.264 feature on capture adapter".into()),
         }
         match HwRamEncoder::try_get(CodecFormat::H264) {
             Some(hw) => {
