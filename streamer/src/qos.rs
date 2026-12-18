@@ -36,7 +36,7 @@ impl Qos {
                 bitrate_kbps: start_bitrate,
                 fps: start_fps,
             },
-            min_bitrate: 300,
+            min_bitrate: 600,
             max_bitrate,
             min_fps: 10,
             max_fps,
@@ -136,7 +136,7 @@ mod tests {
 
     #[test]
     fn fps_only_at_bitrate_floor() {
-        let mut q = Qos::new(300, 30, 2500, 60);
+        let mut q = Qos::new(600, 30, 2500, 60);
         let s = q.on_lag(500).unwrap();
         assert_eq!(s.fps, 15);
     }

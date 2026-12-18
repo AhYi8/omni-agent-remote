@@ -948,18 +948,22 @@ async function remoteCheckLag(){
     // plain ratio is a since-connect average that hides current
     // lag (and startup spikes). Diff against the last sample for
     // the current window's average instead.
-    let lagMs = remote.lagMs || 0;
+    let lagMs = 0;
+    let updated = false;
     stats.forEach(r=>{
       if(r.type==='inbound-rtp' && r.kind==='video' &&
          r.jitterBufferEmittedCount > 0){
         const prev = remote.lagPrev;
-        if(prev && r.jitterBufferEmittedCount > prev.count)
+        if(prev && r.jitterBufferEmittedCount > prev.count){
           lagMs = 1000 * (r.jitterBufferDelay - prev.delay) /
                   (r.jitterBufferEmittedCount - prev.count);
+          updated = true;
+        }
         remote.lagPrev = {delay:r.jitterBufferDelay,
                           count:r.jitterBufferEmittedCount};
       }
     });
+    if(!updated) return;
     remote.lagMs = lagMs; remoteHudUpdate();
     if(lagMs > 80){
       remote.lagBad = (remote.lagBad||0)+1;
@@ -1081,18 +1085,25 @@ function remoteQueue(ev){
     remote.queue[remote.queue.length-1] = ev;
   else
     remote.queue.push(ev);
-  if(ev.type!=='move' || remote.queue.length >= 50)
+  if(ev.type==='down' || ev.type==='up' || remote.queue.length >= 50)
     return remoteFlush();
-  if(!remote.timer) remote.timer = setTimeout(remoteFlush, 8);
+  if(!remote.timer) remote.timer = setTimeout(remoteFlush, 16);
 }
 async function remoteFlush(){
-  if(!remote) return;
+  if(!remote || remote.flushing) return;
   clearTimeout(remote.timer); remote.timer = null;
   const events = remote.queue.splice(0, remote.queue.length);
   if(!events.length) return;
+  remote.flushing = true;
   try{ await api('/admin/api/remote/input',
     {session_id:remote.session_id, events}); }
   catch(e){ remoteStatus('操控失败：'+e.message); }
+  finally{
+    if(remote){
+      remote.flushing = false;
+      if(remote.queue.length) remoteFlush();
+    }
+  }
 }
 function remoteNorm(e){
   const v = $('remoteVideo'), r = v.getBoundingClientRect();
@@ -1131,7 +1142,9 @@ function remoteNorm(e){
   const ime = document.getElementById('remoteIme');
   v.addEventListener('mousedown', ()=>{ if(ime) ime.focus(); });
   if(ime){
+    ime.addEventListener('compositionstart', ()=>{ ime.composing = true; });
     ime.addEventListener('compositionend', e=>{
+      ime.composing = false;
       if(remote && e.data) remoteQueue({type:'text', text:e.data});
       ime.value = '';
     });
@@ -1141,8 +1154,6 @@ function remoteNorm(e){
         remoteQueue({type:'text', text:ime.value}); ime.value='';
       }
     });
-    ime.addEventListener('compositionstart', ()=>{ ime.composing = true; });
-    ime.addEventListener('compositionend', ()=>{ ime.composing = false; });
   }
   const inField = el => el && (el.tagName==='INPUT' ||
     el.tagName==='TEXTAREA' || el.tagName==='SELECT' ||
