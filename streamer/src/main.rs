@@ -326,10 +326,26 @@ mod windows {
         scrap::hwcodec::HwCodecConfig::set(json);
     }
 
-    pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
-        // Probe (child process, slow) in parallel with display
-        // enumeration; join before encoder creation needs config.
-        let probe = std::thread::spawn(probe_hwcodec);
+    type CaptureSetup = (
+        Capturer,
+        Encoder,
+        String,
+        String,
+        usize,
+        usize,
+        usize,
+        usize,
+        u32,
+    );
+
+    /// Enumerate displays, build capturer + hardware encoder.
+    /// Used at startup and to rebuild after sustained capture
+    /// transport errors (DXGI capturer失效时重建; 失败则退出走
+    /// agent.ps1 ffmpeg 回退, 永不死循环黑屏).
+    fn build_capture(
+        args: &Args,
+        probe: Option<std::thread::JoinHandle<()>>,
+    ) -> anyhow::Result<CaptureSetup> {
         // scrap's Display::primary() is unimplemented upstream
         // (always NotFound "entity not found"); RustDesk itself
         // enumerates Display::all() and picks is_primary().
@@ -358,7 +374,7 @@ mod windows {
             displays.into_iter().map(Some).collect();
         let mut last_err = String::new();
         let mut chosen = None;
-        let _ = probe.join();
+        if let Some(probe) = probe { let _ = probe.join(); }
         for idx in super::display_order(&meta) {
             let display = displays[idx].take().unwrap();
             let display_name = display.name();
@@ -400,7 +416,7 @@ mod windows {
                 }
             }
         }
-        let (mut capturer, mut encoder, encoder_name, _display_name, real_w, real_h, w, h, base) =
+        let (mut capturer, encoder, encoder_name, _display_name, real_w, real_h, w, h, base) =
             chosen.ok_or_else(|| {
                 anyhow::anyhow!("no display with a hardware H.264 encoder ({last_err})")
             })?;
@@ -412,6 +428,26 @@ mod windows {
         // BGRA -> BGRA". HWRAM encoders get pixel buffers and
         // convert BGRA -> NV12 as before.
         capturer.set_output_texture(encoder.input_texture());
+        Ok((
+            capturer, encoder, encoder_name, _display_name, real_w, real_h, w, h, base,
+        ))
+    }
+
+    pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
+        // Probe (child process, slow) in parallel with display
+        // enumeration; join before encoder creation needs config.
+        let probe = std::thread::spawn(probe_hwcodec);
+        let (
+            mut capturer,
+            mut encoder,
+            mut encoder_name,
+            _display_name,
+            mut real_w,
+            mut real_h,
+            mut w,
+            mut h,
+            mut base,
+        ) = build_capture(args, Some(probe))?;
         let publisher = rtsp::Publisher::connect(&args.rtsp_url, args.prefer_udp)
             .map_err(|e| anyhow::anyhow!("rtsp publish connect: {e:#}"))?;
         let mut publisher = Some(publisher);
@@ -419,6 +455,7 @@ mod windows {
         let mut last_keepalive = Instant::now();
         let mut send_err: u64 = 0;
         let mut consecutive_capture_err: u32 = 0;
+        let mut consecutive_transport_err: u32 = 0;
         let mut qos = qos::Qos::new(
             args.bitrate_kbps,
             args.fps,
@@ -475,6 +512,7 @@ mod windows {
             match capturer.frame(frame_deadline) {
                 Ok(frame) => {
                     consecutive_capture_err = 0;
+                    consecutive_transport_err = 0;
                     captured += 1;
                     capture_ms_total += t0.elapsed().as_millis() as u64;
                     if frame.valid() {
@@ -528,19 +566,20 @@ mod windows {
                 }
                 Err(e) => {
                     if super::classify_error(e.kind()) == super::ErrorClass::Transport {
-                        // Transport failure (connection reset/aborted,
-                        // broken pipe): NOT a capture error. Drop the
-                        // RTSP session and let send_resilient reconnect
-                        // over TCP on a later frame. Never counted
-                        // toward the capture-error limit, never exits
-                        // the loop -- counting these killed the stream
-                        // after ~300 resets on dell (v0.1.12) even
-                        // though capture itself was fine.
+                        // Could be network (WSAECONNRESET 10054) or a
+                        // dead DXGI capturer surfacing as reset. Drop
+                        // RTSP session, but count consecutively: ~5s
+                        // without a frame means capture itself is
+                        // broken -> rebuild capturer+encoder; rebuild
+                        // failure exits so agent.ps1 falls back to
+                        // ffmpeg. Never spin forever black-screen.
                         send_err += 1;
+                        consecutive_transport_err += 1;
+                        eprintln!(
+                            "transport error ({consecutive_transport_err}): {e} raw_os_error={:?}",
+                            e.raw_os_error()
+                        );
                         if publisher.is_some() {
-                            eprintln!(
-                                "transport error ({e}), dropping RTSP session, will reconnect over TCP"
-                            );
                             publisher = None;
                             next_reconnect =
                                 Instant::now() + Duration::from_millis(300);
@@ -548,10 +587,37 @@ mod windows {
                                 "event": "transport", "transport": "reconnecting",
                             }));
                         }
+                        if consecutive_transport_err >= 50 {
+                            eprintln!("rebuilding capturer after sustained transport errors");
+                            match build_capture(args, None) {
+                                Ok((c, enc, name, _dn, rw, rh, nw, nh, nb)) => {
+                                    capturer = c;
+                                    encoder = enc;
+                                    encoder_name = name;
+                                    real_w = rw;
+                                    real_h = rh;
+                                    w = nw;
+                                    h = nh;
+                                    base = nb;
+                                    yuv.clear();
+                                    mid.clear();
+                                    repeat_counter = 0;
+                                    consecutive_transport_err = 0;
+                                    eprintln!(
+                                        "capturer rebuilt encoder={encoder_name} {real_w}x{real_h}"
+                                    );
+                                }
+                                Err(re) => {
+                                    return Err(anyhow::anyhow!(
+                                        "capturer rebuild failed ({re:#}); exiting for ffmpeg fallback"
+                                    ));
+                                }
+                            }
+                        }
                         std::thread::sleep(Duration::from_millis(100));
                     } else {
                         consecutive_capture_err += 1;
-                        eprintln!("capture error ({consecutive_capture_err}): {e}");
+                        eprintln!("capture error ({consecutive_capture_err}): {e} raw_os_error={:?}", e.raw_os_error());
                         if consecutive_capture_err > 300 {
                             return Err(e.into());
                         }
