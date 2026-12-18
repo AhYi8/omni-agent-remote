@@ -540,7 +540,7 @@ mod windows {
                     would_block += 1;
                     capture_ms_total += t0.elapsed().as_millis() as u64;
                     ensure_connected(&mut publisher, args, &mut next_reconnect);
-                    if !encoder.latency_free() && repeat_counter < 10 {
+                    if !encoder.latency_free() && repeat_counter < 2 {
                         repeat_counter += 1;
                         let ms = start.elapsed().as_millis() as i64;
                         // VRAM texture frames repeat via EncodeInput::Repeat;

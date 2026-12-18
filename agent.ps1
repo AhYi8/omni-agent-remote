@@ -1019,12 +1019,12 @@ function Start-NativeStream {
     }
     $fixed = Get-FixedStreamSize 'h264_qsv' $RealW $RealH
     $startFps = $(if ($Channel -eq 'relay443') { 15 } else { 30 })
-    $startKbps = $(if ($Channel -eq 'relay443') { 800 } else { 1500 })
+    $startKbps = $(if ($Channel -eq 'relay443') { 600 } else { 1000 })
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = $exe
     $tcpArg = if ($Channel -eq 'relay443') { ' --tcp' } else { '' }
     $psi.Arguments = ('--rtsp-url "{0}" --width {1} --height {2} ' +
-        '--fps {3} --bitrate-kbps {4} --max-bitrate-kbps 2500 ' +
+        '--fps {3} --bitrate-kbps {4} --max-bitrate-kbps 1800 ' +
         '--max-fps 30{5}') -f $RtspUrl, $fixed[0], $fixed[1], $startFps, $startKbps, $tcpArg
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true

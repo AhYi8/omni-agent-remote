@@ -25,9 +25,9 @@ pub struct Qos {
 /// end-to-end delay; our sample is browser jitter-buffer delay
 /// only (capture/encode/network/decode add on top), so react
 /// earlier.
-pub const LAG_BAD_MS: u32 = 100;
+pub const LAG_BAD_MS: u32 = 80;
 /// Lag below this (ms) counts as good enough to consider raising.
-pub const LAG_GOOD_MS: u32 = 50;
+pub const LAG_GOOD_MS: u32 = 40;
 
 impl Qos {
     pub fn new(start_bitrate: u32, start_fps: u32, max_bitrate: u32, max_fps: u32) -> Self {
@@ -51,8 +51,8 @@ impl Qos {
         if lag_ms > LAG_BAD_MS {
             self.bad_streak += 1;
             self.good_streak = 0;
-            // React fast: two bad samples in a row cut bitrate 30%.
-            if self.bad_streak >= 2 {
+            // React immediately on high lag (>120ms), or after 2 moderate samples.
+            if lag_ms > 120 || self.bad_streak >= 2 {
                 self.bad_streak = 0;
                 return self.step_down();
             }
@@ -61,8 +61,8 @@ impl Qos {
         if lag_ms < LAG_GOOD_MS {
             self.good_streak += 1;
             self.bad_streak = 0;
-            // Raise slowly: ~10 good samples before one step up.
-            if self.good_streak >= 10 {
+            // Raise slowly: ~15 good samples before one step up.
+            if self.good_streak >= 15 {
                 self.good_streak = 0;
                 return self.step_up();
             }
@@ -96,7 +96,7 @@ impl Qos {
         }
         if self.state.bitrate_kbps < self.max_bitrate {
             self.state.bitrate_kbps =
-                ((self.state.bitrate_kbps as f32 * 1.25) as u32).min(self.max_bitrate);
+                ((self.state.bitrate_kbps as f32 * 1.15) as u32).min(self.max_bitrate);
             return Some(self.state);
         }
         if self.state.fps < self.max_fps {
@@ -125,16 +125,18 @@ mod tests {
     #[test]
     fn bad_lag_cuts_bitrate_first() {
         let mut q = Qos::new(2000, 30, 2500, 60);
-        assert!(q.on_lag(300).is_none());
-        let s = q.on_lag(300).unwrap();
+        assert!(q.on_lag(100).is_none());
+        let s = q.on_lag(100).unwrap();
         assert_eq!(s.bitrate_kbps, 1400);
         assert_eq!(s.fps, 30);
+        // High lag (>120ms) cuts immediately on first sample.
+        let s2 = q.on_lag(180).unwrap();
+        assert_eq!(s2.bitrate_kbps, 980);
     }
 
     #[test]
     fn fps_only_at_bitrate_floor() {
         let mut q = Qos::new(300, 30, 2500, 60);
-        q.on_lag(500);
         let s = q.on_lag(500).unwrap();
         assert_eq!(s.fps, 15);
     }
@@ -142,7 +144,7 @@ mod tests {
     #[test]
     fn good_lag_raises_slowly() {
         let mut q = Qos::new(800, 15, 2500, 60);
-        for _ in 0..9 {
+        for _ in 0..14 {
             assert!(q.on_lag(30).is_none());
         }
         assert!(q.on_lag(30).is_some());

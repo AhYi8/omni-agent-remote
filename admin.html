@@ -933,7 +933,8 @@ function remoteWatchStall(){
 async function remoteFeedback(action, lagMs){
   if(!remote) return;
   const now = Date.now();
-  if(now-(remote.lastFeedback||0) < 15000) return;
+  const cooldown = action==='downgrade' ? 3000 : 15000;
+  if(now-(remote.lastFeedback||0) < cooldown) return;
   remote.lastFeedback = now;
   try{ await api('/admin/api/remote/feedback',
     {session_id:remote.session_id, action, lag_ms:Math.round(lagMs||0)});
@@ -960,9 +961,9 @@ async function remoteCheckLag(){
       }
     });
     remote.lagMs = lagMs; remoteHudUpdate();
-    if(lagMs > 100){
+    if(lagMs > 80){
       remote.lagBad = (remote.lagBad||0)+1;
-      if(remote.lagBad >= 2){
+      if(lagMs > 120 || remote.lagBad >= 2){
         remote.lagBad = 0;
         remoteStatus('画面延迟偏高（约 '+Math.round(lagMs)+
           ' 毫秒），正在自动降低码率保流畅…');
