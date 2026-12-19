@@ -1,9 +1,7 @@
 name: Build and push Docker image
 
+# Manual trigger only: Docker images are built locally / on server.
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
   workflow_dispatch:
 
 permissions:

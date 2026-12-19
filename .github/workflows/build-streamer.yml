@@ -5,12 +5,9 @@ name: Build streamer exe
 # pinned baseline as upstream RustDesk; first run is slow, binary
 # cache makes later runs fast.
 
+# Manual trigger only: local builds on dev machine replace automatic push CI.
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - "streamer/**"
-      - ".github/workflows/build-streamer.yml"
 
 permissions:
   contents: write
