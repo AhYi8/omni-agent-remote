@@ -693,16 +693,14 @@ mod windows {
                         rebuilds_without_frame = 0;
                         repeat_counter = 0;
                         let ms = start.elapsed().as_millis() as i64;
-                        let input = match frame.to(encoder.yuvfmt(), &mut yuv, &mut mid) {
-                            Ok(i) => i,
-                            Err(e) => {
+                        let need_scale = !encoder.input_texture() && (w < real_w || h < real_h);
+                        let enc_t0;
+                        let enc_res = if need_scale {
+                            if let Err(e) = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid) {
                                 encode_err += 1;
                                 log::debug!("frame convert: {e}");
                                 continue;
                             }
-                        };
-                        let need_scale = !encoder.input_texture() && (w < real_w || h < real_h);
-                        let enc_input = if need_scale {
                             let ok = match encoder.yuvfmt().pixfmt {
                                 scrap::Pixfmt::NV12 => {
                                     super::scale_nv12(&yuv, real_w, real_h, w, h, &mut scaled_yuv)
@@ -712,16 +710,25 @@ mod windows {
                                 }
                                 _ => false,
                             };
-                            if ok {
+                            let enc_input = if ok {
                                 scrap::EncodeInput::YUV(&scaled_yuv)
                             } else {
-                                input
-                            }
+                                scrap::EncodeInput::YUV(&yuv)
+                            };
+                            enc_t0 = Instant::now();
+                            encoder.encode_to_message(enc_input, ms)
                         } else {
-                            input
+                            let input = match frame.to(encoder.yuvfmt(), &mut yuv, &mut mid) {
+                                Ok(i) => i,
+                                Err(e) => {
+                                    encode_err += 1;
+                                    log::debug!("frame convert: {e}");
+                                    continue;
+                                }
+                            };
+                            enc_t0 = Instant::now();
+                            encoder.encode_to_message(input, ms)
                         };
-                        let enc_t0 = Instant::now();
-                        let enc_res = encoder.encode_to_message(enc_input, ms);
                         encode_ms_total += enc_t0.elapsed().as_millis() as u64;
                         match enc_res {
                             Ok(vf) => {
