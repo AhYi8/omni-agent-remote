@@ -812,7 +812,9 @@ function remoteHudUpdate(){
   const hud = $('remoteHud'); if(!hud || !remote) return;
   const chan = remote.p2pActive ? 'P2P 直连' :
     ((remote.chanTxt||'').includes('443') ? '443 中继' : '直连');
-  const lag = Math.round(remote.lagMs||0);
+  const lag = Math.round(remote.p2pActive && remote.rttMs != null ?
+    remote.rttMs : (remote.lagMs||0));
+  const lagLabel = remote.p2pActive && remote.rttMs != null ? 'RTT' : '延迟';
   const lagCls = lag < 60 ? 'lag-ok' : (lag < 120 ? 'lag-warn' : 'lag-bad');
   const row = (k,v,cls)=>'<div class="hud-row"><span class="hud-k">'+k+
     '</span><span'+(cls?' class="'+cls+'"':'')+'>'+v+'</span></div>';
@@ -820,7 +822,7 @@ function remoteHudUpdate(){
     '<div class="hud-chan"><span class="hud-dot"></span>'+chan+'</div>'+
     row('帧率', (remote.fps||'?')+' fps')+
     row('码率', Math.round(remote.bitrate_kbps||0)+' Kbps')+
-    row('延迟', lag+' ms', lagCls)+
+    row(lagLabel, lag+' ms', lagCls)+
     row('分辨率', (remote.stream_w||'?')+'×'+(remote.stream_h||'?'));
   hud.classList.remove('hidden');
   remoteHudVisible();
@@ -1090,14 +1092,34 @@ async function remoteTryP2p(){
         }
         cur.p2pDc = dc;
         cur.p2pActive = true;
+        try{ dc.send(JSON.stringify({type:'force_idr'})); }catch(_){}
+        clearInterval(cur.pingTimer);
+        const sendPing = ()=>{
+          if(!remote || remote.gen !== gen || !cur.p2pActive ||
+             !cur.p2pDc || cur.p2pDc.readyState !== 'open') return;
+          try{ cur.p2pDc.send(JSON.stringify({type:'ping', t:performance.now()})); }catch(_){}
+        };
+        sendPing();
+        cur.pingTimer = setInterval(sendPing, 2000);
         remoteHudUpdate();
         remoteStatus('已连接 · P2P 直连（视频+键鼠低延迟直通）');
       }
     };
+    dc.onmessage = ev=>{
+      if(!remote || remote.gen !== gen) return;
+      try{
+        const msg = JSON.parse(ev.data);
+        if(msg && msg.type === 'pong' && typeof msg.t === 'number'){
+          cur.rttMs = Math.max(0, performance.now() - msg.t);
+          remoteHudUpdate();
+        }
+      }catch(_){}
+    };
     dc.onopen = ()=>{ dcReady = true; activate(); };
     dc.onclose = ()=>{
       if(!remote || remote.gen !== gen) return;
-      cur.p2pActive = false; cur.p2pDc = null;
+      clearInterval(cur.pingTimer); cur.pingTimer = null;
+      cur.p2pActive = false; cur.p2pDc = null; cur.rttMs = null;
       remoteHudUpdate();
     };
     pc.ontrack = ev=>{
@@ -1109,7 +1131,8 @@ async function remoteTryP2p(){
     pc.onconnectionstatechange = ()=>{
       if(!remote || remote.gen !== gen) return;
       if(pc.connectionState === 'failed' || pc.connectionState === 'closed'){
-        cur.p2pActive = false; cur.p2pDc = null;
+        clearInterval(cur.pingTimer); cur.pingTimer = null;
+        cur.p2pActive = false; cur.p2pDc = null; cur.rttMs = null;
         if(cur.whepStream){
           const v = $('remoteVideo');
           if(v && v.srcObject !== cur.whepStream) v.srcObject = cur.whepStream;
@@ -1151,6 +1174,7 @@ async function remoteStop(notify=true){
   const sid = remote.session_id;
   clearInterval(remote.statusTimer);
   clearInterval(remote.stallTimer);
+  clearInterval(remote.pingTimer);
   clearTimeout(remote.reconnectTimer);
   try{ if(remote.pc) remote.pc.close(); }catch(e){}
   try{ if(remote.p2pPc) remote.p2pPc.close(); }catch(e){}

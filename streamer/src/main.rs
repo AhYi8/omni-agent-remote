@@ -62,6 +62,7 @@ pub struct Args {
     pub rtsp_url: String,
     pub width: u32,
     pub height: u32,
+    pub max_width: u32,
     pub fps: u32,
     pub bitrate_kbps: u32,
     pub max_bitrate_kbps: u32,
@@ -74,6 +75,7 @@ fn parse_args() -> anyhow::Result<Args> {
         rtsp_url: String::new(),
         width: 1280,
         height: 800,
+        max_width: 1920,
         fps: 15,
         bitrate_kbps: 800,
         max_bitrate_kbps: 2500,
@@ -88,6 +90,7 @@ fn parse_args() -> anyhow::Result<Args> {
             "--rtsp-url" => a.rtsp_url = v,
             "--width" => a.width = v.parse().unwrap_or(a.width),
             "--height" => a.height = v.parse().unwrap_or(a.height),
+            "--max-width" => a.max_width = v.parse().unwrap_or(a.max_width),
             "--fps" => a.fps = v.parse().unwrap_or(a.fps),
             "--bitrate-kbps" => a.bitrate_kbps = v.parse().unwrap_or(a.bitrate_kbps),
             "--max-bitrate-kbps" => a.max_bitrate_kbps = v.parse().unwrap_or(a.max_bitrate_kbps),
@@ -223,10 +226,117 @@ fn display_order(meta: &[(String, bool)]) -> Vec<usize> {
     idx
 }
 
+/// Compute aspect-preserving, even encoder dimensions capped at `max_width`
+/// (0 = native resolution).
+fn compute_enc_dims(real_w: usize, real_h: usize, max_w: usize) -> (usize, usize) {
+    if max_w == 0 || real_w <= max_w {
+        return ((real_w & !1).max(2), (real_h & !1).max(2));
+    }
+    let enc_w = (max_w & !1).max(2);
+    let enc_h = (((real_h as u64 * enc_w as u64) / real_w.max(1) as u64) as usize & !1).max(2);
+    (enc_w, enc_h)
+}
+
+/// Fast NV12 downscaler (nearest integer coordinate map).
+/// Expects tightly-packed Y (sw*sh) + interleaved UV (sw*sh/2).
+fn scale_nv12(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize, dst: &mut Vec<u8>) -> bool {
+    let sy_len = sw * sh;
+    let dy_len = dw * dh;
+    if src.len() < sy_len + sy_len / 2 || dw == 0 || dh == 0 {
+        return false;
+    }
+    dst.resize(dy_len + dy_len / 2, 0);
+    // Y plane
+    for y in 0..dh {
+        let sy = (y * sh) / dh;
+        let src_row = &src[sy * sw..(sy + 1) * sw];
+        let dst_row = &mut dst[y * dw..(y + 1) * dw];
+        for x in 0..dw {
+            let sx = (x * sw) / dw;
+            dst_row[x] = src_row[sx];
+        }
+    }
+    // Interleaved UV plane (half height, pairs of bytes)
+    let sh_uv = sh / 2;
+    let dh_uv = dh / 2;
+    let sw_uv = sw / 2;
+    let dw_uv = dw / 2;
+    let src_uv = &src[sy_len..];
+    let dst_uv = &mut dst[dy_len..];
+    for y in 0..dh_uv {
+        let sy = (y * sh_uv) / dh_uv;
+        let sr = sy * sw;
+        let dr = y * dw;
+        for x in 0..dw_uv {
+            let sx = (x * sw_uv) / dw_uv;
+            dst_uv[dr + x * 2] = src_uv[sr + sx * 2];
+            dst_uv[dr + x * 2 + 1] = src_uv[sr + sx * 2 + 1];
+        }
+    }
+    true
+}
+
+/// Fast I420 downscaler. Expects tightly-packed Y + U + V planes.
+fn scale_i420(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize, dst: &mut Vec<u8>) -> bool {
+    let sy_len = sw * sh;
+    let su_len = (sw / 2) * (sh / 2);
+    let dy_len = dw * dh;
+    let du_len = (dw / 2) * (dh / 2);
+    if src.len() < sy_len + su_len * 2 || dw == 0 || dh == 0 {
+        return false;
+    }
+    dst.resize(dy_len + du_len * 2, 0);
+    // Y
+    for y in 0..dh {
+        let sy = (y * sh) / dh;
+        let sr = &src[sy * sw..(sy + 1) * sw];
+        let dr = &mut dst[y * dw..(y + 1) * dw];
+        for x in 0..dw {
+            dr[x] = sr[(x * sw) / dw];
+        }
+    }
+    // U and V
+    let (sh_uv, sw_uv, dh_uv, dw_uv) = (sh / 2, sw / 2, dh / 2, dw / 2);
+    for plane in 0..2 {
+        let s_off = sy_len + plane * su_len;
+        let d_off = dy_len + plane * du_len;
+        for y in 0..dh_uv {
+            let sy = (y * sh_uv) / dh_uv;
+            let sr = s_off + sy * sw_uv;
+            let dr = d_off + y * dw_uv;
+            for x in 0..dw_uv {
+                dst[dr + x] = src[sr + (x * sw_uv) / dw_uv];
+            }
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{display_order, is_transient_capture_wait};
+    use super::{compute_enc_dims, display_order, is_transient_capture_wait, scale_i420, scale_nv12};
     use std::io::ErrorKind;
+
+    #[test]
+    fn enc_dims_caps_and_preserves_aspect() {
+        assert_eq!(compute_enc_dims(2560, 1600, 1920), (1920, 1200));
+        assert_eq!(compute_enc_dims(2560, 1600, 0), (2560, 1600));
+        assert_eq!(compute_enc_dims(1920, 1080, 1920), (1920, 1080));
+        assert_eq!(compute_enc_dims(1280, 720, 1920), (1280, 720));
+    }
+
+    #[test]
+    fn yuv_downscalers_produce_exact_size() {
+        let src = vec![42u8; 8 * 8 * 3 / 2];
+        let mut dst = Vec::new();
+        assert!(scale_nv12(&src, 8, 8, 4, 4, &mut dst));
+        assert_eq!(dst.len(), 4 * 4 * 3 / 2);
+        assert!(dst.iter().all(|&b| b == 42));
+        dst.clear();
+        assert!(scale_i420(&src, 8, 8, 4, 4, &mut dst));
+        assert_eq!(dst.len(), 4 * 4 * 3 / 2);
+        assert!(dst.iter().all(|&b| b == 42));
+    }
 
     #[test]
     fn dxgi_fatal_errors_trigger_capturer_rebuild() {
@@ -384,11 +494,14 @@ mod windows {
             let display_name = display.name();
             let real_w = display.width();
             let real_h = display.height();
-            // Match encoder dimensions to the captured frame: VRAM
-            // zero-copy requires src rect <= dst rect, and native
-            // resolution avoids blurry downscaling.
-            let enc_w = (real_w & !1).max(2);
-            let enc_h = (real_h & !1).max(2);
+            // Match encoder dimensions to the captured frame for VRAM
+            // zero-copy (requires src rect <= dst rect). In GDI/HwRam
+            // mode, downscale to max_width (e.g. 1920) to slash bytes/frame.
+            let (enc_w, enc_h) = if use_gdi {
+                super::compute_enc_dims(real_w, real_h, args.max_width as usize)
+            } else {
+                ((real_w & !1).max(2), (real_h & !1).max(2))
+            };
             let base = base_bitrate(enc_w as u32, enc_h as u32).max(1);
             let quality = args.bitrate_kbps as f32 / base as f32;
             let mut capturer = match Capturer::new(display) {
@@ -483,6 +596,7 @@ mod windows {
 
         let start = Instant::now();
         let mut yuv: Vec<u8> = Vec::new();
+        let mut scaled_yuv: Vec<u8> = Vec::new();
         let mut mid: Vec<u8> = Vec::new();
         struct InputGuard {
             tx: Option<mpsc::Sender<Vec<InputEvent>>>,
@@ -504,7 +618,8 @@ mod windows {
             }
             super::input::release_modifiers(&mut enigo);
         });
-        let p2p = super::p2p::P2pHandle::spawn(input_tx.clone());
+        let (p2p_ctrl_tx, p2p_ctrl_rx) = mpsc::channel::<super::p2p::P2pControl>();
+        let p2p = super::p2p::P2pHandle::spawn(input_tx.clone(), p2p_ctrl_tx);
         let input_guard = InputGuard {
             tx: Some(input_tx),
             handle: Some(input_handle),
@@ -552,6 +667,20 @@ mod windows {
                     Err(mpsc::TryRecvError::Disconnected) => { eprintln!("control channel closed"); return Ok(()); }
                 }
             }
+            // Drain fast P2P DataChannel control updates.
+            while let Ok(ctrl) = p2p_ctrl_rx.try_recv() {
+                match ctrl {
+                    super::p2p::P2pControl::Config { bitrate_kbps, fps } => {
+                        let s = qos.set(bitrate_kbps, fps);
+                        apply_qos(&mut encoder, base, s);
+                    }
+                }
+            }
+            // Honor PLI/FIR or viewer-requested keyframe nudge (QSV emits IDR on set_quality).
+            if p2p.take_keyframe_request() {
+                let ratio = qos.state.bitrate_kbps as f32 / base.max(1) as f32;
+                let _ = encoder.set_quality(ratio);
+            }
 
             let frame_deadline = Duration::from_millis((1000 / qos.state.fps.max(1)) as u64);
             let t0 = Instant::now();
@@ -572,8 +701,27 @@ mod windows {
                                 continue;
                             }
                         };
+                        let need_scale = !encoder.input_texture() && (w < real_w || h < real_h);
+                        let enc_input = if need_scale {
+                            let ok = match encoder.yuvfmt().pixfmt {
+                                scrap::PixFmt::NV12 => {
+                                    super::scale_nv12(&yuv, real_w, real_h, w, h, &mut scaled_yuv)
+                                }
+                                scrap::PixFmt::I420 => {
+                                    super::scale_i420(&yuv, real_w, real_h, w, h, &mut scaled_yuv)
+                                }
+                                _ => false,
+                            };
+                            if ok {
+                                scrap::EncodeInput::YUV(&scaled_yuv)
+                            } else {
+                                input
+                            }
+                        } else {
+                            input
+                        };
                         let enc_t0 = Instant::now();
-                        let enc_res = encoder.encode_to_message(input, ms);
+                        let enc_res = encoder.encode_to_message(enc_input, ms);
                         encode_ms_total += enc_t0.elapsed().as_millis() as u64;
                         match enc_res {
                             Ok(vf) => {
@@ -592,13 +740,15 @@ mod windows {
                 Err(e) if super::is_transient_capture_wait(e.kind()) => {
                     would_block += 1;
                     capture_ms_total += t0.elapsed().as_millis() as u64;
-                    ensure_connected(&mut publisher, args, &mut next_reconnect);
+                    ensure_connected(&mut publisher, args, &p2p, &mut next_reconnect);
                     if !encoder.latency_free() && repeat_counter < 2 {
                         repeat_counter += 1;
                         let ms = start.elapsed().as_millis() as i64;
                         // VRAM texture frames repeat via EncodeInput::Repeat;
-                        // HWRAM repeats the last YUV buffer (RustDesk does both).
-                        let input = if yuv.is_empty() {
+                        // HWRAM repeats the last (possibly downscaled) YUV buffer.
+                        let input = if !scaled_yuv.is_empty() && !encoder.input_texture() && (w < real_w || h < real_h) {
+                            scrap::EncodeInput::YUV(&scaled_yuv)
+                        } else if yuv.is_empty() {
                             scrap::EncodeInput::Repeat
                         } else {
                             scrap::EncodeInput::YUV(&yuv)
@@ -622,7 +772,7 @@ mod windows {
                         e.kind(),
                         e.raw_os_error()
                     );
-                    ensure_connected(&mut publisher, args, &mut next_reconnect);
+                    ensure_connected(&mut publisher, args, &p2p, &mut next_reconnect);
                     if consecutive_capture_err >= 3 {
                         rebuilds_without_frame += 1;
                         if rebuilds_without_frame > 5 {
@@ -648,6 +798,7 @@ mod windows {
                                 h = nh;
                                 base = nb;
                                 yuv.clear();
+                                scaled_yuv.clear();
                                 mid.clear();
                                 repeat_counter = 0;
                                 consecutive_capture_err = 0;
@@ -686,7 +837,13 @@ mod windows {
                     "actual_fps": (actual_fps * 10.0).round() / 10.0,
                     "captured": captured, "would_block": would_block,
                     "encode_err": encode_err, "send_err": send_err,
-                    "transport": publisher.as_ref().map(|p| p.transport_name()).unwrap_or("reconnecting"),
+                    "transport": if p2p.is_connected() {
+                        "p2p"
+                    } else {
+                        publisher.as_ref().map(|p| p.transport_name()).unwrap_or("reconnecting")
+                    },
+                    "p2p": p2p.is_connected(),
+                    "enc_w": w, "enc_h": h,
                     "avg_capture_ms": if captured + would_block > 0 {
                         capture_ms_total / (captured + would_block)
                     } else { 0 },
@@ -706,9 +863,10 @@ mod windows {
     fn ensure_connected(
         publisher: &mut Option<rtsp::Publisher>,
         args: &Args,
+        p2p: &super::p2p::P2pHandle,
         next_reconnect: &mut Instant,
     ) {
-        if publisher.is_some() || Instant::now() < *next_reconnect {
+        if p2p.is_connected() || publisher.is_some() || Instant::now() < *next_reconnect {
             return;
         }
         match rtsp::Publisher::connect(&args.rtsp_url, false) {
@@ -744,7 +902,12 @@ mod windows {
         send_err: &mut u64,
     ) {
         p2p.send_frame(data, (pts.max(0) as u64) * 90);
-        ensure_connected(publisher, args, next_reconnect);
+        // Save ~50% uplink bandwidth while direct WebRTC P2P is active;
+        // resume RTSP automatically if P2P disconnects.
+        if p2p.is_connected() {
+            return;
+        }
+        ensure_connected(publisher, args, p2p, next_reconnect);
         if let Some(pub_) = publisher.as_mut() {
             if let Err(e) = pub_.send_frame(data, pts) {
                 *send_err += 1;

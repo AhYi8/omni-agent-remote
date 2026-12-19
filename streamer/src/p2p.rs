@@ -8,10 +8,13 @@
 
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
 use str0m::change::SdpOffer;
+use str0m::channel::ChannelId;
 use str0m::crypto::from_feature_flags;
 use str0m::format::Codec;
 use str0m::media::{MediaKind, MediaTime, Mid, Pt};
@@ -22,6 +25,58 @@ use crate::InputEvent;
 
 const STUN_SERVERS: &[&str] = &["stun.cloudflare.com:3478", "stun.l.google.com:19302"];
 const STUN_MAGIC: u32 = 0x2112_A442;
+
+#[derive(Debug, Clone)]
+pub enum P2pControl {
+    Config {
+        bitrate_kbps: Option<u32>,
+        fps: Option<u32>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum DcEnvelope {
+    Input {
+        events: Vec<InputEvent>,
+    },
+    Ping {
+        t: f64,
+    },
+    ForceIdr,
+    Config {
+        bitrate_kbps: Option<u32>,
+        fps: Option<u32>,
+    },
+}
+
+enum DcAction {
+    Input(Vec<InputEvent>),
+    Ping(f64),
+    ForceIdr,
+    Config {
+        bitrate_kbps: Option<u32>,
+        fps: Option<u32>,
+    },
+    Unknown,
+}
+
+fn parse_dc_message(data: &[u8]) -> DcAction {
+    // Tagged control envelope (v0.1.23+).
+    if let Ok(env) = serde_json::from_slice::<DcEnvelope>(data) {
+        return match env {
+            DcEnvelope::Input { events } => DcAction::Input(events),
+            DcEnvelope::Ping { t } => DcAction::Ping(t),
+            DcEnvelope::ForceIdr => DcAction::ForceIdr,
+            DcEnvelope::Config { bitrate_kbps, fps } => DcAction::Config { bitrate_kbps, fps },
+        };
+    }
+    // Legacy format: bare JSON array of InputEvent.
+    if let Ok(events) = serde_json::from_slice::<Vec<InputEvent>>(data) {
+        return DcAction::Input(events);
+    }
+    DcAction::Unknown
+}
 
 enum P2pCmd {
     Offer {
@@ -39,21 +94,43 @@ struct P2pFrame {
 pub struct P2pHandle {
     cmd_tx: mpsc::Sender<P2pCmd>,
     frame_tx: mpsc::SyncSender<P2pFrame>,
+    connected: Arc<AtomicBool>,
+    keyframe_req: Arc<AtomicBool>,
 }
 
 impl P2pHandle {
-    pub fn spawn(input_tx: mpsc::Sender<Vec<InputEvent>>) -> Self {
+    pub fn spawn(
+        input_tx: mpsc::Sender<Vec<InputEvent>>,
+        ctrl_tx: mpsc::Sender<P2pControl>,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<P2pCmd>();
         // Bounded queue: if P2P falls behind, drop frames instead of stalling capture.
         let (frame_tx, frame_rx) = mpsc::sync_channel::<P2pFrame>(8);
+        let connected = Arc::new(AtomicBool::new(false));
+        let keyframe_req = Arc::new(AtomicBool::new(false));
+        let conn_flag = Arc::clone(&connected);
+        let kf_flag = Arc::clone(&keyframe_req);
         std::thread::Builder::new()
             .name("p2p-webrtc".into())
             .spawn(move || {
                 from_feature_flags().install_process_default();
-                run_loop(cmd_rx, frame_rx, input_tx);
+                run_loop(cmd_rx, frame_rx, input_tx, ctrl_tx, conn_flag, kf_flag);
             })
             .expect("spawn p2p thread");
-        Self { cmd_tx, frame_tx }
+        Self {
+            cmd_tx,
+            frame_tx,
+            connected,
+            keyframe_req,
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
+    }
+
+    pub fn take_keyframe_request(&self) -> bool {
+        self.keyframe_req.swap(false, Ordering::Relaxed)
     }
 
     pub fn accept_offer(&self, sdp: String) -> anyhow::Result<String> {
@@ -83,6 +160,7 @@ struct Session {
     local_addr: SocketAddr,
     video_mid: Option<Mid>,
     h264_pt: Option<Pt>,
+    dc_id: Option<ChannelId>,
     connected: bool,
 }
 
@@ -90,6 +168,9 @@ fn run_loop(
     cmd_rx: mpsc::Receiver<P2pCmd>,
     frame_rx: mpsc::Receiver<P2pFrame>,
     input_tx: mpsc::Sender<Vec<InputEvent>>,
+    ctrl_tx: mpsc::Sender<P2pControl>,
+    conn_flag: Arc<AtomicBool>,
+    kf_flag: Arc<AtomicBool>,
 ) {
     let mut session: Option<Session> = None;
     let mut buf = vec![0u8; 2048];
@@ -100,6 +181,7 @@ fn run_loop(
             Ok(P2pCmd::Offer { sdp, reply }) => {
                 // Replace any previous peer cleanly.
                 session = None;
+                conn_flag.store(false, Ordering::Relaxed);
                 match create_session(&sdp) {
                     Ok((sess, answer)) => {
                         session = Some(sess);
@@ -158,14 +240,19 @@ fn run_loop(
                             IceConnectionState::Checking => "checking",
                             IceConnectionState::Connected => {
                                 sess.connected = true;
+                                conn_flag.store(true, Ordering::Relaxed);
+                                kf_flag.store(true, Ordering::Relaxed);
                                 "connected"
                             }
                             IceConnectionState::Completed => {
                                 sess.connected = true;
+                                conn_flag.store(true, Ordering::Relaxed);
+                                kf_flag.store(true, Ordering::Relaxed);
                                 "completed"
                             }
                             IceConnectionState::Disconnected => {
                                 sess.connected = false;
+                                conn_flag.store(false, Ordering::Relaxed);
                                 drop_session = true;
                                 "disconnected"
                             }
@@ -174,6 +261,9 @@ fn run_loop(
                             "event": "p2p",
                             "state": name,
                         }));
+                    }
+                    Event::KeyframeRequest(_) => {
+                        kf_flag.store(true, Ordering::Relaxed);
                     }
                     Event::MediaAdded(m) => {
                         if m.kind == MediaKind::Video {
@@ -188,15 +278,31 @@ fn run_loop(
                         }
                     }
                     Event::ChannelOpen(id, label) => {
+                        sess.dc_id = Some(id);
                         eprintln!("p2p: datachannel open id={id:?} label={label}");
                     }
-                    Event::ChannelData(cd) => {
-                        if let Ok(events) = serde_json::from_slice::<Vec<InputEvent>>(&cd.data) {
+                    Event::ChannelData(cd) => match parse_dc_message(&cd.data) {
+                        DcAction::Input(events) => {
                             if !events.is_empty() {
                                 let _ = input_tx.send(events);
                             }
                         }
-                    }
+                        DcAction::Ping(t) => {
+                            if let Some(id) = sess.dc_id.or(Some(cd.id)) {
+                                if let Some(mut ch) = sess.rtc.channel(id) {
+                                    let pong = serde_json::json!({"type":"pong","t":t}).to_string();
+                                    let _ = ch.write(false, pong.as_bytes());
+                                }
+                            }
+                        }
+                        DcAction::ForceIdr => {
+                            kf_flag.store(true, Ordering::Relaxed);
+                        }
+                        DcAction::Config { bitrate_kbps, fps } => {
+                            let _ = ctrl_tx.send(P2pControl::Config { bitrate_kbps, fps });
+                        }
+                        DcAction::Unknown => {}
+                    },
                     _ => {}
                 },
                 Err(e) => {
@@ -208,6 +314,7 @@ fn run_loop(
         };
 
         if drop_session {
+            conn_flag.store(false, Ordering::Relaxed);
             session = None;
             continue;
         }
@@ -243,6 +350,7 @@ fn run_loop(
         };
         if let Err(e) = sess.rtc.handle_input(input) {
             eprintln!("p2p: handle_input error: {e}");
+            conn_flag.store(false, Ordering::Relaxed);
             session = None;
         }
     }
@@ -286,6 +394,7 @@ fn create_session(offer_sdp: &str) -> anyhow::Result<(Session, String)> {
             local_addr,
             video_mid: None,
             h264_pt: None,
+            dc_id: None,
             connected: false,
         },
         answer.to_sdp_string(),
@@ -413,5 +522,29 @@ mod tests {
         }
         let parsed = parse_stun_binding_response(&pkt, &tid).unwrap();
         assert_eq!(parsed, "192.0.2.42:54321".parse().unwrap());
+    }
+
+    #[test]
+    fn parse_dc_messages() {
+        assert!(matches!(
+            parse_dc_message(br#"[{"type":"move","x":1,"y":2}]"#),
+            DcAction::Input(v) if v.len() == 1
+        ));
+        assert!(matches!(
+            parse_dc_message(br#"{"type":"input","events":[{"type":"down","x":1,"y":2}]}"#),
+            DcAction::Input(v) if v.len() == 1
+        ));
+        assert!(matches!(
+            parse_dc_message(br#"{"type":"ping","t":123.5}"#),
+            DcAction::Ping(t) if (t - 123.5).abs() < 0.001
+        ));
+        assert!(matches!(
+            parse_dc_message(br#"{"type":"force_idr"}"#),
+            DcAction::ForceIdr
+        ));
+        assert!(matches!(
+            parse_dc_message(br#"{"type":"config","bitrate_kbps":1200,"fps":30}"#),
+            DcAction::Config { bitrate_kbps: Some(1200), fps: Some(30) }
+        ));
     }
 }
