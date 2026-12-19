@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.6.13'
+$script:ClientVersion = '0.6.14'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -1003,28 +1003,35 @@ function Start-NativeStream {
     param($Params, [string]$RtspUrl, [string]$Channel,
           [int]$RealW, [int]$RealH)
     $exe = Join-Path $script:BaseDir 'streamer.exe'
-    if (-not (Test-Path $exe)) {
-        # Predownload may not have run yet (first click right after
-        # an update); fetch on demand like Get-Ffmpeg does.
-        try {
-            $base = "$($Params.downloads_base)"
-            $manifest = Invoke-RestMethod "$base/downloads/manifest.json" -TimeoutSec 20
+    # Verify local streamer.exe matches gateway manifest SHA256 so devices
+    # never stay stuck on an outdated binary after a server release.
+    try {
+        $base = "$($Params.downloads_base)"
+        if ($base) {
+            $manifest = Invoke-RestMethod "$base/downloads/manifest.json" -TimeoutSec 10
             if ($manifest.streamer_exe) {
-                $tmp = "$exe.tmp"
-                Invoke-WebRequest "$base/downloads/streamer.exe" -OutFile $tmp `
-                    -UseBasicParsing -TimeoutSec 120
-                if ($manifest.streamer_sha256 -and
-                    (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower() -ne
-                        "$($manifest.streamer_sha256)".ToLower()) {
-                    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
-                    throw 'streamer sha256 mismatch'
+                $wantSha = "$($manifest.streamer_sha256)".ToLower()
+                $localSha = if (Test-Path $exe) {
+                    (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+                } else { '' }
+                if (-not $localSha -or ($wantSha -and $localSha -ne $wantSha)) {
+                    $tmp = "$exe.tmp"
+                    Invoke-WebRequest "$base/downloads/streamer.exe" -OutFile $tmp `
+                        -UseBasicParsing -TimeoutSec 120
+                    $gotSha = (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower()
+                    if ($wantSha -and $gotSha -ne $wantSha) {
+                        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+                        throw 'streamer sha256 mismatch'
+                    }
+                    Get-Process -Name streamer -ErrorAction SilentlyContinue | Stop-Process -Force
+                    Start-Sleep -Milliseconds 300
+                    Move-Item $tmp $exe -Force
+                    Write-Log "streamer updated from gateway ($($manifest.streamer_version))"
                 }
-                Move-Item $tmp $exe -Force
-                Write-Log "streamer downloaded from gateway ($($manifest.streamer_version))"
             }
-        } catch {
-            Write-Log "streamer download failed: $($_.Exception.Message)"
         }
+    } catch {
+        Write-Log "streamer update check failed: $($_.Exception.Message)"
     }
     if (-not (Test-Path $exe)) {
         Write-Log 'streamer.exe missing; falling back to ffmpeg'
