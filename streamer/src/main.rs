@@ -823,16 +823,16 @@ mod input {
                     }
                 }
                 "wheel" => {
-                    // enigo scroll is button-based in this rev; use
-                    // repeated clicks scaled by delta (120 = 1 notch).
+                    if let (Some(x), Some(y)) = (ev.x, ev.y) {
+                        enigo.mouse_move_to(x, y);
+                    }
                     let dy = ev.delta_y.unwrap_or(0);
-                    let btn = if dy > 0 {
-                        MouseButton::ScrollUp
-                    } else {
-                        MouseButton::ScrollDown
-                    };
-                    for _ in 0..(dy.abs() / 120).max(1).min(10) {
-                        enigo.mouse_click(btn);
+                    let dx = ev.delta_x.unwrap_or(0);
+                    if dy != 0 {
+                        enigo.mouse_scroll_y(dy);
+                    }
+                    if dx != 0 {
+                        enigo.mouse_scroll_x(dx);
                     }
                 }
                 "key_down" | "key_up" => {
