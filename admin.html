@@ -940,7 +940,8 @@ function remoteSyncCcUi(){
   const v = $('remoteVideo');
   if(v){
     v.style.objectFit = remotePrefs.fitMode;
-    v.style.cursor = remotePrefs.mouseMode === 'remote' ? 'none' : 'default';
+    // Keep local cursor visible until remote OS cursor shape capture/overlay is added.
+    v.style.cursor = 'default';
   }
   const mn = $('ccMouseNote');
   if(mn){
@@ -948,7 +949,7 @@ function remoteSyncCcUi(){
       ? '显示本地系统光标，零输入滞后感'
       : (remotePrefs.mouseMode === 'smart'
         ? '智能模式：本地光标即时响应，点击拖拽保持精确'
-        : '隐藏本地光标，使用被控端系统光标');
+        : '暂使用本地光标叠加显示（避免虚拟屏无光标）');
   }
   remoteUpdateLockBadge();
 }
@@ -958,16 +959,29 @@ function remoteToggleCc(){
   remoteSyncCcUi();
   if(cc.classList.contains('hidden')) remoteFocusVideo();
 }
-function remoteApplyConfig(bitrate_kbps, fps){
-  if(!remote) return;
+async function remoteApplyConfig(bitrate_kbps, fps){
+  if(!remote){ toast('请先连接远程桌面'); return; }
+  remote.bitrate_kbps = bitrate_kbps;
+  remote.fps = fps;
+  remoteHudUpdate();
   if(remote.p2pActive && remote.p2pDc && remote.p2pDc.readyState === 'open'){
     try{
       remote.p2pDc.send(JSON.stringify({type:'config', bitrate_kbps, fps}));
-      toast('已切换：'+bitrate_kbps+' kbps / '+fps+' fps');
+      toast('已切换：'+bitrate_kbps+' kbps / '+fps+' fps（P2P 直连即时生效）');
       return;
     }catch(_){}
   }
-  toast('当前未走 P2P，参数将在直连后即时生效');
+  try{
+    const res = await api('/admin/api/remote/set', {
+      session_id: remote.session_id,
+      bitrate_kbps,
+      fps,
+    });
+    if(res && res.ok) toast('已切换：'+bitrate_kbps+' kbps / '+fps+' fps');
+    else toast('切换失败：'+(res && res.error ? res.error : '设备未就绪'));
+  }catch(e){
+    toast('切换失败：'+(e.message||e));
+  }
 }
 function remoteSetQuality(name){
   const p = QUALITY_PRESETS[name]; if(!p) return;

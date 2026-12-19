@@ -2856,6 +2856,38 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                     self._send_json(502, {"error": str(out.get("error") or "no answer")})
                     return
                 self._send_json(200, {"ok": True, "sdp": out["sdp"]})
+            elif path == "/admin/api/remote/set" and method == "POST":
+                rec = remote.get(body.get("session_id", ""))
+                if rec is None:
+                    self._send_json(404, {"error": "会话不存在或已过期"})
+                    return
+                if registry is None:
+                    self._send_json(503, {"error": "agent hosts not enabled"})
+                    return
+                _, agent = registry.agent_for_name(rec["host"])
+                if agent is None:
+                    self._send_json(409, {"error": "设备离线"})
+                    return
+                params = {}
+                if body.get("bitrate_kbps") is not None:
+                    try:
+                        params["bitrate_kbps"] = max(300, min(int(body["bitrate_kbps"]), 20000))
+                    except (TypeError, ValueError):
+                        self._send_json(400, {"error": "bad bitrate_kbps"})
+                        return
+                if body.get("fps") is not None:
+                    try:
+                        params["fps"] = max(5, min(int(body["fps"]), 60))
+                    except (TypeError, ValueError):
+                        self._send_json(400, {"error": "bad fps"})
+                        return
+                try:
+                    out = agent.call("stream_set", params, timeout=10) or {}
+                except Exception as e:
+                    self._send_json(502, {"error": f"stream_set failed: {e}"})
+                    return
+                self._send_json(200, {"ok": bool(out.get("ok")),
+                                      "error": out.get("error")})
             elif path == "/admin/api/remote/input" and method == "POST":
                 rec = remote.get(body.get("session_id", ""))
                 if rec is None:

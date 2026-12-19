@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.6.10'
+$script:ClientVersion = '0.6.11'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -492,6 +492,9 @@ function Handle-Request {
             }
             'webrtc_offer' {
                 $result = Invoke-WebRtcOffer $Msg.params
+            }
+            'stream_set' {
+                $result = Invoke-StreamSet $Msg.params
             }
             'get_config' {
                 $c = $script:Config
@@ -1433,6 +1436,26 @@ function Invoke-WebRtcOffer {
         Start-Sleep -Milliseconds 50
     }
     return [ordered]@{ ok = $false; error = 'webrtc answer timeout' }
+}
+
+function Invoke-StreamSet {
+    param($Params)
+    $n = $script:NativeStream
+    if (-not $n -or $n.Proc.HasExited) {
+        return [ordered]@{ ok = $false; error = 'native streamer not running' }
+    }
+    $cmd = @{ cmd = 'set' }
+    if ($null -ne $Params.bitrate_kbps) {
+        $cmd['bitrate_kbps'] = [int]$Params.bitrate_kbps
+    }
+    if ($null -ne $Params.fps) {
+        $cmd['fps'] = [int]$Params.fps
+    }
+    $json = $cmd | ConvertTo-Json -Compress
+    if (-not (Send-StreamerCmd $json)) {
+        return [ordered]@{ ok = $false; error = 'stdin write failed' }
+    }
+    return [ordered]@{ ok = $true }
 }
 
 function Invoke-StopStream {
