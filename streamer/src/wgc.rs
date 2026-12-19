@@ -9,7 +9,7 @@ mod imp {
     use std::ffi::c_void;
     use std::time::{Duration, Instant};
 
-    use windows::core::Interface;
+    use windows::core::ComInterface;
     use windows::Graphics::Capture::{
         Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
     };

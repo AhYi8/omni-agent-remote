@@ -44,7 +44,7 @@ pub fn bgra_to_nv12_scaled(
     for y in 0..dh {
         let sy = (y * sh) / dh;
         let srow = &src[sy * src_stride..sy * src_stride + sw * 4];
-        let drow = &mut dst[y * ys..y * ys + dw];
+        let y_row = y * ys;
         let do_uv = (y & 1) == 0 && (y / 2) < (dh / 2);
         let uv_base = if do_uv { u_off + (y / 2) * uvs } else { 0 };
         for x in 0..dw {
@@ -53,7 +53,7 @@ pub fn bgra_to_nv12_scaled(
             let g = srow[si + 1] as i32;
             let r = srow[si + 2] as i32;
             let yy = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-            drow[x] = yy.clamp(0, 255) as u8;
+            dst[y_row + x] = yy.clamp(0, 255) as u8;
             if do_uv && (x & 1) == 0 {
                 let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
                 let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
@@ -106,7 +106,7 @@ pub fn bgra_to_i420_scaled(
     for y in 0..dh {
         let sy = (y * sh) / dh;
         let srow = &src[sy * src_stride..sy * src_stride + sw * 4];
-        let drow = &mut dst[y * ys..y * ys + dw];
+        let y_row = y * ys;
         let do_uv = (y & 1) == 0 && (y / 2) < (dh / 2);
         let u_base = if do_uv { u_off + (y / 2) * us } else { 0 };
         let v_base = if do_uv { v_off + (y / 2) * vs } else { 0 };
@@ -116,7 +116,7 @@ pub fn bgra_to_i420_scaled(
             let g = srow[si + 1] as i32;
             let r = srow[si + 2] as i32;
             let yy = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-            drow[x] = yy.clamp(0, 255) as u8;
+            dst[y_row + x] = yy.clamp(0, 255) as u8;
             if do_uv && (x & 1) == 0 {
                 let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
                 let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
