@@ -316,7 +316,7 @@ background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);color:#e
             </div>
             <input id="ccFileUpload" type="file" style="display:none" onchange="remoteUploadFile(this.files[0]);this.value=''">
             <div class="cc-note" id="ccFileStatus">上传自动保存到被控端 Downloads 目录（单文件上限 100 MB）。</div>
-            <div id="ccFileList" style="display:none;max-height:140px;overflow:auto;margin-top:6px;display:flex;flex-direction:column;gap:4px"></div>
+            <div id="ccFileList" style="display:none;max-height:140px;overflow:auto;margin-top:6px;flex-direction:column;gap:4px"></div>
           </div>
           <div class="cc-sec" id="ccMonitorsSec" style="display:none">
             <div class="cc-title"><span>显示器切换</span></div>
@@ -336,7 +336,21 @@ background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);color:#e
         </div>
         <input id="remoteIme" autocomplete="off" style="position:absolute;opacity:0;width:2px;height:2px;left:0;bottom:0;border:0;padding:0">
       </div>
-      <p class="muted">支持：鼠标移动/点击/拖拽/右键/滚轮、键盘输入、Ctrl/Alt/Shift 组合键。画面 60 帧推流；锁屏和 UAC 弹窗画面看不到（系统限制）。</p>
+      <div id="remoteVkeys" style="display:none;flex-wrap:wrap;gap:6px;margin-top:8px">
+        <button type="button" class="cc-btn" onclick="remoteSendCombo(['Escape'])">Esc</button>
+        <button type="button" class="cc-btn" onclick="remoteSendCombo(['Tab'])">Tab</button>
+        <button type="button" class="cc-btn" onclick="remoteSendCombo(['Meta'])">Win</button>
+        <button type="button" class="cc-btn" onclick="remoteSendCombo(['Delete'])">Del</button>
+        <button type="button" class="cc-btn" onclick="remoteSendCombo(['ArrowLeft'])">←</button>
+        <button type="button" class="cc-btn" onclick="remoteSendCombo(['ArrowUp'])">↑</button>
+        <button type="button" class="cc-btn" onclick="remoteSendCombo(['ArrowDown'])">↓</button>
+        <button type="button" class="cc-btn" onclick="remoteSendCombo(['ArrowRight'])">→</button>
+        <button type="button" class="cc-btn" onclick="remoteSendCombo(['Control','c'])">Ctrl+C</button>
+        <button type="button" class="cc-btn" onclick="remoteSendCombo(['Control','v'])">Ctrl+V</button>
+        <button type="button" class="cc-btn" onclick="remoteSendCombo(['Control','z'])">Ctrl+Z</button>
+        <button type="button" class="cc-btn" onclick="remoteSendCombo(['Alt','Tab'])">Alt+Tab</button>
+      </div>
+      <p class="muted">支持：P2P 直连、多显示器热切、声音传输（WASAPI）、剪贴板文本/图片双向同步、拖拽文件传输、智能节能降帧、隐私屏、鼠标/拖拽/滚轮/键盘与组合键。 <a href="#" onclick="const el=$('remoteVkeys');if(el)el.style.display=el.style.display==='flex'?'none':'flex';return false;" style="color:#7fb2ff">显隐虚拟按键栏</a></p>
     </div>
   </section>
 
