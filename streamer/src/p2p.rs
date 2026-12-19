@@ -136,10 +136,9 @@ fn run_loop(
             if let (Some(mid), Some(pt)) = (sess.video_mid, sess.h264_pt) {
                 for f in latest_frames {
                     let now = Instant::now();
-                    let _ = sess
-                        .rtc
-                        .writer(mid)
-                        .write(pt, now, MediaTime::from_90khz(f.pts_90k), f.data);
+                    if let Some(w) = sess.rtc.writer(mid) {
+                        let _ = w.write(pt, now, MediaTime::from_90khz(f.pts_90k), f.data);
+                    }
                 }
             }
         }
@@ -178,12 +177,11 @@ fn run_loop(
                     }
                     Event::MediaAdded(m) => {
                         if m.kind == MediaKind::Video {
-                            let pt = sess
-                                .rtc
-                                .writer(m.mid)
-                                .payload_params()
-                                .find(|p| p.spec().codec == Codec::H264)
-                                .map(|p| p.pt());
+                            let pt = sess.rtc.writer(m.mid).and_then(|w| {
+                                w.payload_params()
+                                    .find(|p| p.spec().codec == Codec::H264)
+                                    .map(|p| p.pt())
+                            });
                             sess.video_mid = Some(m.mid);
                             sess.h264_pt = pt;
                             eprintln!("p2p: video mid={:?} h264_pt={:?}", m.mid, pt);
