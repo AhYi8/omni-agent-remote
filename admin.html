@@ -802,7 +802,7 @@ function remoteFullscreen(){
   const w = $('remoteWrap');
   if(document.fullscreenElement) document.exitFullscreen();
   else if(w.requestFullscreen) w.requestFullscreen();
-  setTimeout(()=>{ const i=$('remoteIme'); if(i) i.focus(); }, 300);
+  setTimeout(()=>{ const v=$('remoteVideo'); if(v) v.focus(); }, 300);
 }
 function remoteHudVisible(){
   $('remoteHud').style.display =
@@ -1020,10 +1020,9 @@ async function remoteStart(){
             statusTimer:null, stallTimer:null, reconnectTimer:null};
   await remoteConnectWhep('');
   if(!remote) return;
-  $('remoteIme').focus(); remoteHudUpdate();
-  // Frame-arrival signal where supported (Chrome/Edge); the stall
-  // watchdog's currentTime check covers other browsers.
   const v = $('remoteVideo');
+  if(v) v.focus();
+  remoteHudUpdate();
   if(v.requestVideoFrameCallback){
     const gen = remote.gen;
     const onFrame = ()=>{ remoteMarkFrame();
@@ -1061,8 +1060,16 @@ async function remoteStart(){
     }catch(e){}
   }, 5000);
 }
+function remoteReleaseHeldKeys(){
+  if(!remote || !remote.heldKeys || !remote.heldKeys.size) return;
+  const keys = Array.from(remote.heldKeys);
+  remote.heldKeys.clear();
+  for(const k of keys) remoteQueue({type:'key_up', key:k});
+  remoteFlush();
+}
 async function remoteStop(notify=true){
   if(!remote) return;
+  remoteReleaseHeldKeys();
   const sid = remote.session_id;
   clearInterval(remote.statusTimer);
   clearInterval(remote.stallTimer);
@@ -1140,7 +1147,6 @@ function remoteNorm(e){
       delta_x: Math.round(e.deltaX), ...remoteNorm(e)});
   }, {passive:false});
   const ime = document.getElementById('remoteIme');
-  v.addEventListener('mousedown', ()=>{ if(ime) ime.focus(); });
   if(ime){
     ime.addEventListener('compositionstart', ()=>{ ime.composing = true; });
     ime.addEventListener('compositionend', e=>{
@@ -1149,35 +1155,74 @@ function remoteNorm(e){
       ime.value = '';
     });
     ime.addEventListener('input', ()=>{
-      // Non-composition text (some IMEs / paste): forward and clear.
+      // Non-composition text (only when user explicitly focuses ime).
       if(remote && ime.value && !ime.composing){
         remoteQueue({type:'text', text:ime.value}); ime.value='';
       }
     });
   }
+  const CODE_MAP = {
+    Minus:'-', Equal:'=', BracketLeft:'[', BracketRight:']',
+    Backslash:'\\', Semicolon:';', Quote:"'", Backquote:'`',
+    Comma:',', Period:'.', Slash:'/', Space:' ',
+    Escape:'Escape', Tab:'Tab', Enter:'Enter', NumpadEnter:'Enter',
+    Backspace:'Backspace', Delete:'Delete', Insert:'Insert',
+    Home:'Home', End:'End', PageUp:'PageUp', PageDown:'PageDown',
+    ArrowUp:'ArrowUp', ArrowDown:'ArrowDown',
+    ArrowLeft:'ArrowLeft', ArrowRight:'ArrowRight',
+    ShiftLeft:'Shift', ShiftRight:'Shift',
+    ControlLeft:'Control', ControlRight:'Control',
+    AltLeft:'Alt', AltRight:'Alt',
+    MetaLeft:'Meta', MetaRight:'Meta',
+    CapsLock:'CapsLock',
+  };
+  function remoteKeyName(e){
+    const c = e.code || '';
+    if(/^Key[A-Z]$/.test(c)) return c[3].toLowerCase();
+    if(/^Digit[0-9]$/.test(c)) return c[5];
+    if(/^F([1-9]|1[0-2])$/.test(c)) return c;
+    if(CODE_MAP[c]) return CODE_MAP[c];
+    return e.key;
+  }
+  const isAllowedKey = k => !!k && (k.length === 1 || [
+    'Escape','Tab','Enter','Backspace','Delete','Insert','Home','End',
+    'PageUp','PageDown','ArrowUp','ArrowDown','ArrowLeft','ArrowRight',
+    'Shift','Control','Alt','Meta','CapsLock','Space',
+    'F1','F2','F3','F4','F5','F6','F7','F8','F9','F10','F11','F12'
+  ].includes(k));
   const inField = el => el && (el.tagName==='INPUT' ||
     el.tagName==='TEXTAREA' || el.tagName==='SELECT' ||
     el.isContentEditable);
-  document.addEventListener('keydown', e=>{
+  window.addEventListener('blur', ()=>remoteReleaseHeldKeys());
+  document.addEventListener('visibilitychange', ()=>{
+    if(document.hidden) remoteReleaseHeldKeys();
+  });
+  // Capture phase on window: intercept physical keys before browser/local IME
+  // shortcuts (Ctrl+V, Ctrl+W, Space, etc.) and forward scancode-equivalent
+  // key_down/key_up so the remote PC's own IME and shortcuts handle them.
+  window.addEventListener('keydown', e=>{
     if(!remote) return;
     const ae = document.activeElement;
     if(inField(ae) && ae !== ime) return;
-    if(e.isComposing || e.key==='Process') return;
+    const key = remoteKeyName(e);
+    if(!isAllowedKey(key)) return;
     e.preventDefault();
-    if(e.key.length===1 && !e.ctrlKey && !e.altKey && !e.metaKey)
-      remoteQueue({type:'text', text:e.key});
-    else
-      remoteQueue({type:'key_down', key:e.key});
-  });
-  document.addEventListener('keyup', e=>{
+    e.stopPropagation();
+    if(!remote.heldKeys) remote.heldKeys = new Set();
+    remote.heldKeys.add(key);
+    remoteQueue({type:'key_down', key});
+  }, true);
+  window.addEventListener('keyup', e=>{
     if(!remote) return;
     const ae = document.activeElement;
     if(inField(ae) && ae !== ime) return;
-    if(e.isComposing || e.key==='Process') return;
+    const key = remoteKeyName(e);
+    if(!isAllowedKey(key)) return;
     e.preventDefault();
-    if(!(e.key.length===1 && !e.ctrlKey && !e.altKey && !e.metaKey))
-      remoteQueue({type:'key_up', key:e.key});
-  });
+    e.stopPropagation();
+    if(remote.heldKeys) remote.heldKeys.delete(key);
+    remoteQueue({type:'key_up', key});
+  }, true);
 })();
 
 // 已有会话则直接进
