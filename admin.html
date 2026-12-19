@@ -229,10 +229,10 @@ background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);color:#e
           <div class="cc-sec">
             <div class="cc-title"><span>画质与帧率（免重启热切）</span></div>
             <div class="cc-grid">
-              <button type="button" class="cc-btn" data-q="smooth" onclick="remoteSetQuality('smooth')">流畅 · 800k</button>
-              <button type="button" class="cc-btn" data-q="balanced" onclick="remoteSetQuality('balanced')">均衡 · 2.5M</button>
-              <button type="button" class="cc-btn" data-q="hd" onclick="remoteSetQuality('hd')">高清 · 5M</button>
-              <button type="button" class="cc-btn" data-q="orig" onclick="remoteSetQuality('orig')">原画 · 8M/60</button>
+              <button type="button" class="cc-btn" data-q="smooth" onclick="remoteSetQuality('smooth')">流畅 · 720p</button>
+              <button type="button" class="cc-btn" data-q="balanced" onclick="remoteSetQuality('balanced')">均衡 · 1080p</button>
+              <button type="button" class="cc-btn" data-q="hd" onclick="remoteSetQuality('hd')">高清 · 6M</button>
+              <button type="button" class="cc-btn" data-q="orig" onclick="remoteSetQuality('orig')">原画 · 12M</button>
             </div>
             <div class="cc-grid3" style="margin-top:6px">
               <button type="button" class="cc-btn" data-fps="15" onclick="remoteSetFps(15)">15 fps</button>
@@ -892,10 +892,10 @@ let remotePrefs = {
 };
 let remoteKeysLocked = false;
 const QUALITY_PRESETS = {
-  smooth:   {bitrate_kbps: 800,  fps: 20},
-  balanced: {bitrate_kbps: 2500, fps: 30},
-  hd:       {bitrate_kbps: 5000, fps: 30},
-  orig:     {bitrate_kbps: 8000, fps: 60},
+  smooth:   {bitrate_kbps: 800,   fps: 20, max_width: 1280},
+  balanced: {bitrate_kbps: 2500,  fps: 30, max_width: 1920},
+  hd:       {bitrate_kbps: 6000,  fps: 30, max_width: 1920},
+  orig:     {bitrate_kbps: 12000, fps: 60, max_width: 0},
 };
 function remoteStatus(msg){ $('remoteInfo').textContent = msg; }
 function remoteFocusVideo(){
@@ -1007,11 +1007,12 @@ function remoteSetMaxWidth(mw){
 }
 function remoteSetQuality(name){
   const p = QUALITY_PRESETS[name]; if(!p) return;
-  remotePrefs.quality = name; remotePrefs.fps = p.fps;
+  remotePrefs.quality = name; remotePrefs.fps = p.fps; remotePrefs.maxWidth = p.max_width;
   localStorage.setItem('war_cc_quality', name);
   localStorage.setItem('war_cc_fps', String(p.fps));
+  localStorage.setItem('war_cc_maxw', String(p.max_width));
   remoteSyncCcUi();
-  remoteApplyConfig(p.bitrate_kbps, p.fps);
+  remoteApplyConfig(p.bitrate_kbps, p.fps, false, p.max_width);
   remoteFocusVideo();
 }
 function remoteSetFps(fps){
