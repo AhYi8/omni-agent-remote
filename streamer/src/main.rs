@@ -16,6 +16,7 @@
 //!   {"cmd":"input","events":[{...}]}       enigo key/mouse injection
 //!   {"cmd":"stop"}
 
+mod audio;
 mod clipboard;
 mod cursor;
 mod file_transfer;
@@ -688,6 +689,7 @@ mod windows {
         });
         let (p2p_ctrl_tx, p2p_ctrl_rx) = mpsc::channel::<super::p2p::P2pControl>();
         let p2p = super::p2p::P2pHandle::spawn(input_tx.clone(), p2p_ctrl_tx);
+        let audio_guard = super::audio::AudioGuard::spawn(p2p.clone());
         let input_guard = InputGuard {
             tx: Some(input_tx),
             handle: Some(input_handle),
@@ -816,6 +818,10 @@ mod windows {
                             "event": "privacy",
                             "enabled": privacy.is_enabled(),
                         }));
+                    }
+                    super::p2p::P2pControl::Audio { enabled } => {
+                        audio_guard.set_enabled(enabled);
+                        eprintln!("audio enabled={enabled}");
                     }
                     super::p2p::P2pControl::Monitor { index } => {
                         monitors = super::wgc::list_monitors();

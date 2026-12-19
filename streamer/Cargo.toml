@@ -1,6 +1,6 @@
 [package]
 name = "win-agent-streamer"
-version = "0.1.32"
+version = "0.1.33"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "Native remote-desktop streamer for win-agent-remote (scrap/hwcodec from RustDesk)"
@@ -36,6 +36,9 @@ windows = { version = "0.51", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",

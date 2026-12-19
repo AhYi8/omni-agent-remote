@@ -42,6 +42,9 @@ pub enum P2pControl {
     Privacy {
         enabled: bool,
     },
+    Audio {
+        enabled: bool,
+    },
     Monitor {
         index: usize,
     },
@@ -68,6 +71,9 @@ enum DcEnvelope {
         power_save: Option<bool>,
     },
     Privacy {
+        enabled: bool,
+    },
+    Audio {
         enabled: bool,
     },
     Clipboard {
@@ -123,6 +129,7 @@ enum DcAction {
         power_save: Option<bool>,
     },
     Privacy(bool),
+    Audio(bool),
     Clipboard(String),
     ClipImgStart { id: u32, total: usize },
     ClipImgChunk { id: u32, data: String },
@@ -158,6 +165,7 @@ fn parse_dc_message(data: &[u8]) -> DcAction {
                 power_save,
             },
             DcEnvelope::Privacy { enabled } => DcAction::Privacy(enabled),
+            DcEnvelope::Audio { enabled } => DcAction::Audio(enabled),
             DcEnvelope::Clipboard { text } => DcAction::Clipboard(text),
             DcEnvelope::ClipImgStart { id, total } => DcAction::ClipImgStart { id, total },
             DcEnvelope::ClipImgChunk { id, data } => DcAction::ClipImgChunk { id, data },
@@ -510,6 +518,9 @@ fn run_loop(
                         }
                         DcAction::Privacy(enabled) => {
                             let _ = ctrl_tx.send(P2pControl::Privacy { enabled });
+                        }
+                        DcAction::Audio(enabled) => {
+                            let _ = ctrl_tx.send(P2pControl::Audio { enabled });
                         }
                         DcAction::Clipboard(text) => {
                             if crate::clipboard::set_text(&text) {

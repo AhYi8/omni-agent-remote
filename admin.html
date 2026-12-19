@@ -279,6 +279,11 @@ background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);color:#e
             </div>
           </div>
           <div class="cc-sec">
+            <div class="cc-title"><span>声音传输（WASAPI）</span><span class="cc-badge off" id="ccAudioBadge">已静音</span></div>
+            <button type="button" class="cc-btn" id="ccAudioBtn" style="width:100%" onclick="remoteToggleAudio()">开启远端声音</button>
+            <input id="ccAudioVol" type="range" min="0" max="100" value="80" style="width:100%;margin-top:6px" oninput="if(remoteGain)remoteGain.gain.value=this.value/100">
+          </div>
+          <div class="cc-sec">
             <div class="cc-title"><span>智能节能（静态降帧）</span><span class="cc-badge on" id="ccPowerBadge">已开启</span></div>
             <button type="button" class="cc-btn on" id="ccPowerBtn" style="width:100%" onclick="remoteTogglePowerSave()">静止 1.5s 自动降到 2 fps</button>
             <div class="cc-note">鼠标/键盘操作或画面变化瞬间恢复 30/60 帧，大幅省带宽和电量。</div>
@@ -1169,6 +1174,58 @@ async function remoteUploadFile(file){
     if(f) remoteUploadFile(f);
   });
 })();
+let remoteAudioOn = false, remoteAudioCtx = null, remoteGain = null, remoteAudioTime = 0;
+const IMA_STEPS = [7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767];
+const IMA_IDXT = [-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8];
+function remoteToggleAudio(){
+  remoteAudioOn = !remoteAudioOn;
+  const badge = $('ccAudioBadge'), btn = $('ccAudioBtn');
+  if(badge){ badge.textContent = remoteAudioOn ? '传输中' : '已静音'; badge.className = 'cc-badge ' + (remoteAudioOn ? 'on' : 'off'); }
+  if(btn){ btn.className = 'cc-btn' + (remoteAudioOn ? ' on' : ''); btn.textContent = remoteAudioOn ? '静音远端声音' : '开启远端声音'; }
+  if(remoteAudioOn){
+    if(!remoteAudioCtx){
+      remoteAudioCtx = new (window.AudioContext || window.webkitAudioContext)({sampleRate:24000});
+      remoteGain = remoteAudioCtx.createGain();
+      remoteGain.gain.value = (Number(($('ccAudioVol')||{}).value || 80)) / 100;
+      remoteGain.connect(remoteAudioCtx.destination);
+    }
+    if(remoteAudioCtx.state === 'suspended') remoteAudioCtx.resume().catch(()=>{});
+    remoteAudioTime = 0;
+  }
+  if(remote && remote.p2pDc && remote.p2pDc.readyState === 'open'){
+    remote.p2pDc.send(JSON.stringify({type:'audio', enabled:remoteAudioOn}));
+  }
+}
+function remotePlayAdpcm(msg){
+  if(!remoteAudioCtx || !remoteGain) return;
+  const bin = atob(msg.d || '');
+  const n = msg.n || (bin.length * 2);
+  let pred = msg.p || 0, idx = msg.i || 0;
+  const buf = remoteAudioCtx.createBuffer(1, n, msg.sr || 24000);
+  const ch = buf.getChannelData(0);
+  let out = 0;
+  for(let i = 0; i < bin.length && out < n; i++){
+    const b = bin.charCodeAt(i);
+    for(let k = 0; k < 2 && out < n; k++){
+      const nib = k === 0 ? (b & 0xf) : ((b >> 4) & 0xf);
+      const step = IMA_STEPS[idx];
+      let diff = step >> 3;
+      if(nib & 4) diff += step;
+      if(nib & 2) diff += step >> 1;
+      if(nib & 1) diff += step >> 2;
+      pred = (nib & 8) ? (pred - diff) : (pred + diff);
+      if(pred > 32767) pred = 32767; else if(pred < -32768) pred = -32768;
+      idx += IMA_IDXT[nib]; if(idx < 0) idx = 0; else if(idx > 88) idx = 88;
+      ch[out++] = pred / 32768;
+    }
+  }
+  const src = remoteAudioCtx.createBufferSource();
+  src.buffer = buf; src.connect(remoteGain);
+  const now = remoteAudioCtx.currentTime;
+  if(remoteAudioTime < now || remoteAudioTime > now + 0.35) remoteAudioTime = now + 0.04;
+  src.start(remoteAudioTime);
+  remoteAudioTime += buf.duration;
+}
 let remotePowerSave = true;
 function remoteSyncPowerUi(on){
   remotePowerSave = !!on;
@@ -1764,6 +1821,8 @@ async function remoteTryP2p(){
         } else if(msg && msg.type === 'file_down_end' && cur._downFile && cur._downFile.id === msg.id){
           const df = cur._downFile; cur._downFile = null;
           remoteSaveDownloadedFile(df.name, df.chunks);
+        } else if(msg && msg.type === 'audio' && remoteAudioOn){
+          remotePlayAdpcm(msg);
         } else if(msg && msg.type === 'monitors' && Array.isArray(msg.list)){
           remoteRenderMonitors(msg.list, msg.active || 0);
         } else if(msg && msg.type === 'notice' && msg.message){
