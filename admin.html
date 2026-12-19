@@ -291,11 +291,19 @@ background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);color:#e
               <button type="button" class="cc-btn" onclick="remotePasteLocalClipboard()">读取本机并发送</button>
             </div>
           </div>
+          <div class="cc-sec" id="ccMonitorsSec" style="display:none">
+            <div class="cc-title"><span>显示器切换</span></div>
+            <div class="cc-grid" id="ccMonitorsGrid"></div>
+          </div>
           <div class="cc-sec">
             <div class="cc-title"><span>实用操作</span></div>
             <div class="cc-grid">
               <button type="button" class="cc-btn" onclick="remoteReleaseAllMods()">释放修饰键</button>
               <button type="button" class="cc-btn" onclick="remoteToggleHudFromCc()">显隐状态框</button>
+              <button type="button" class="cc-btn" onclick="remoteSnapshot()">截图保存</button>
+              <button type="button" class="cc-btn" onclick="remoteAction('lock_screen')">锁屏被控端</button>
+              <button type="button" class="cc-btn" onclick="remoteAction('restart_explorer')">重启资源管理器</button>
+              <button type="button" class="cc-btn" onclick="remoteAction('force_idr')">刷新关键帧</button>
             </div>
           </div>
         </div>
@@ -1055,6 +1063,56 @@ function remoteForceIdr(){
   try{ remote.p2pDc.send(JSON.stringify({type:'force_idr'})); toast('已请求刷新关键帧'); }catch(_){}
   remoteFocusVideo();
 }
+function remoteRenderMonitors(list, activeIdx){
+  const sec = $('ccMonitorsSec');
+  const grid = $('ccMonitorsGrid');
+  if(!sec || !grid) return;
+  if(!list || list.length <= 1){
+    sec.style.display = 'none';
+    grid.innerHTML = '';
+    return;
+  }
+  sec.style.display = '';
+  grid.innerHTML = '';
+  list.forEach(m=>{
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'cc-btn' + (m.index === activeIdx ? ' on' : '');
+    b.textContent = (m.primary ? '主屏 ' : '副屏 ') + (m.index + 1) + ' (' + m.width + '×' + m.height + ')';
+    b.onclick = ()=>{
+      if(remote && remote.p2pDc && remote.p2pDc.readyState === 'open'){
+        remote.p2pDc.send(JSON.stringify({type:'monitor', index:m.index}));
+        toast('正在切换到显示器 ' + (m.index + 1));
+      } else {
+        toast('当前未建立 P2P 直连，暂不支持热切显示器');
+      }
+    };
+    grid.appendChild(b);
+  });
+}
+function remoteAction(name){
+  if(name === 'lock_screen' && !confirm('确定要锁屏被控电脑吗？锁屏后画面可能暂时无法查看。')) return;
+  if(name === 'restart_explorer' && !confirm('确定要重启被控端资源管理器吗？')) return;
+  if(remote && remote.p2pDc && remote.p2pDc.readyState === 'open'){
+    remote.p2pDc.send(JSON.stringify({type:'action', name}));
+    toast('已发送操作：' + name);
+  } else {
+    toast('需要 P2P 直连后才能执行该系统操作');
+  }
+}
+function remoteSnapshot(){
+  const v = $('remoteVideo');
+  if(!v || !v.videoWidth || !v.videoHeight){ toast('当前没有可截图的画面'); return; }
+  const c = document.createElement('canvas');
+  c.width = v.videoWidth; c.height = v.videoHeight;
+  c.getContext('2d').drawImage(v, 0, 0);
+  const a = document.createElement('a');
+  const ts = new Date().toISOString().replace(/[:.]/g,'-').slice(0,19);
+  a.download = 'remote-' + ts + '.png';
+  a.href = c.toDataURL('image/png');
+  a.click();
+  toast('已保存截图 ' + c.width + '×' + c.height);
+}
 function remoteSendCombo(keys){
   if(!remote){ toast('请先连接远程桌面'); return; }
   for(const k of keys) remoteQueue({type:'key_down', key:k});
@@ -1475,6 +1533,11 @@ async function remoteTryP2p(){
             navigator.clipboard.writeText(msg.text).catch(()=>{});
           }
           toast('已同步远端剪贴板（'+msg.text.length+' 字）');
+        } else if(msg && msg.type === 'monitors' && Array.isArray(msg.list)){
+          remoteRenderMonitors(msg.list, msg.active || 0);
+        } else if(msg && msg.type === 'notice' && msg.message){
+          toast(msg.message);
+          remoteStatus(msg.message);
         }
       }catch(_){}
     };

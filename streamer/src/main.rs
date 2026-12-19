@@ -592,6 +592,15 @@ mod windows {
         let mut cur_max_width: usize = args.max_width as usize;
         let mut privacy = super::privacy::PrivacyScreen::new();
         let mut privacy_p2p_active = false;
+        let mut monitors = super::wgc::list_monitors();
+        let mut active_monitor_idx: usize = 0;
+        let origin_x = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(
+            monitors.first().map(|m| m.x).unwrap_or(0),
+        ));
+        let origin_y = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(
+            monitors.first().map(|m| m.y).unwrap_or(0),
+        ));
+        let mut secure_notice_sent = false;
         let mut qos = qos::Qos::new(
             args.bitrate_kbps,
             args.fps,
@@ -624,10 +633,14 @@ mod windows {
             }
         }
         let (input_tx, input_rx) = mpsc::channel::<Vec<InputEvent>>();
+        let inp_ox = std::sync::Arc::clone(&origin_x);
+        let inp_oy = std::sync::Arc::clone(&origin_y);
         let input_handle = std::thread::spawn(move || {
             let mut enigo = enigo::Enigo::new();
             while let Ok(events) = input_rx.recv() {
-                super::input::apply(&mut enigo, &events);
+                let ox = inp_ox.load(std::sync::atomic::Ordering::Relaxed);
+                let oy = inp_oy.load(std::sync::atomic::Ordering::Relaxed);
+                super::input::apply_with_offset(&mut enigo, &events, ox, oy);
             }
             super::input::release_modifiers(&mut enigo);
         });
@@ -754,7 +767,71 @@ mod windows {
                             "enabled": privacy.is_enabled(),
                         }));
                     }
+                    super::p2p::P2pControl::Monitor { index } => {
+                        monitors = super::wgc::list_monitors();
+                        if let Some(mon) = monitors.iter().find(|m| m.index == index).cloned() {
+                            match super::wgc::WgcCapturer::new_monitor(mon.hmon, mon.x, mon.y) {
+                                Ok(wc) => {
+                                    let rw = wc.width;
+                                    let rh = wc.height;
+                                    let (nw, nh) = super::compute_enc_dims(rw, rh, cur_max_width);
+                                    let nb = base_bitrate(nw as u32, nh as u32).max(1);
+                                    let ratio = qos.state.bitrate_kbps as f32 / nb as f32;
+                                    if let Ok((enc, name)) = make_hwram_encoder(nw, nh, ratio) {
+                                        wgc = Some(wc);
+                                        encoder = enc;
+                                        encoder_name = name;
+                                        real_w = rw;
+                                        real_h = rh;
+                                        w = nw;
+                                        h = nh;
+                                        base = nb;
+                                        capture_mode = "wgc";
+                                        active_monitor_idx = mon.index;
+                                        origin_x.store(mon.x, std::sync::atomic::Ordering::Relaxed);
+                                        origin_y.store(mon.y, std::sync::atomic::Ordering::Relaxed);
+                                        yuv.clear();
+                                        scaled_yuv.clear();
+                                        mid.clear();
+                                        repeat_counter = 0;
+                                        send_monitors_dc(&p2p, &monitors, active_monitor_idx);
+                                        eprintln!("switched to monitor #{index} {} ({rw}x{rh}) -> {w}x{h}", mon.name);
+                                    }
+                                }
+                                Err(e) => {
+                                    p2p.send_dc_json(serde_json::json!({
+                                        "type": "notice",
+                                        "code": "monitor_switch_failed",
+                                        "message": format!("切换显示器失败: {e}"),
+                                    }).to_string());
+                                }
+                            }
+                        }
+                    }
+                    super::p2p::P2pControl::Action { name } => {
+                        match name.as_str() {
+                            "lock_screen" => {
+                                super::input::lock_workstation();
+                            }
+                            "restart_explorer" => {
+                                let _ = std::process::Command::new("cmd")
+                                    .args(["/C", "taskkill /F /IM explorer.exe & start explorer.exe"])
+                                    .spawn();
+                            }
+                            "force_idr" => {
+                                let ratio = qos.state.bitrate_kbps as f32 / base.max(1) as f32;
+                                let _ = encoder.set_quality(ratio);
+                            }
+                            _ => {}
+                        }
+                    }
                 }
+            }
+            // Push monitor list whenever DataChannel finishes opening.
+            if p2p.take_dc_opened() {
+                monitors = super::wgc::list_monitors();
+                send_monitors_dc(&p2p, &monitors, active_monitor_idx);
+                secure_notice_sent = false;
             }
             // Safety: auto-disable privacy screen if the P2P viewer disconnects.
             if privacy_p2p_active && !p2p.is_connected() {
@@ -945,6 +1022,14 @@ mod windows {
                     // publisher here; rebuild capturer+encoder after 3 consecutive
                     // failures, or exit for ffmpeg fallback if rebuilds keep failing.
                     consecutive_capture_err += 1;
+                    if !secure_notice_sent && consecutive_capture_err >= 3 && p2p.is_connected() {
+                        secure_notice_sent = true;
+                        p2p.send_dc_json(serde_json::json!({
+                            "type": "notice",
+                            "code": "secure_desktop",
+                            "message": "画面采集受阻（可能处于锁屏 / UAC 安全桌面），解锁后自动恢复",
+                        }).to_string());
+                    }
                     eprintln!(
                         "capture error ({consecutive_capture_err}): {e} kind={:?} raw_os_error={:?}",
                         e.kind(),
@@ -1080,6 +1165,26 @@ mod windows {
                 std::thread::sleep(frame_deadline - spent);
             }
         }
+    }
+
+    fn send_monitors_dc(p2p: &super::p2p::P2pHandle, monitors: &[super::wgc::MonitorInfo], active: usize) {
+        let list: Vec<serde_json::Value> = monitors
+            .iter()
+            .map(|m| serde_json::json!({
+                "index": m.index,
+                "name": m.name,
+                "x": m.x,
+                "y": m.y,
+                "width": m.width,
+                "height": m.height,
+                "primary": m.primary,
+            }))
+            .collect();
+        p2p.send_dc_json(serde_json::json!({
+            "type": "monitors",
+            "list": list,
+            "active": active,
+        }).to_string());
     }
 
     fn ensure_connected(
@@ -1249,17 +1354,31 @@ mod input {
         }
     }
 
+    pub fn lock_workstation() {
+        #[link(name = "user32")]
+        extern "system" {
+            fn LockWorkStation() -> i32;
+        }
+        unsafe {
+            let _ = LockWorkStation();
+        }
+    }
+
     pub fn apply(enigo: &mut enigo::Enigo, events: &[InputEvent]) {
+        apply_with_offset(enigo, events, 0, 0);
+    }
+
+    pub fn apply_with_offset(enigo: &mut enigo::Enigo, events: &[InputEvent], ox: i32, oy: i32) {
         for ev in events {
             match ev.kind.as_str() {
                 "move" => {
                     if let (Some(x), Some(y)) = (ev.x, ev.y) {
-                        enigo.mouse_move_to(x, y);
+                        enigo.mouse_move_to(ox + x, oy + y);
                     }
                 }
                 "down" | "up" => {
                     if let (Some(x), Some(y)) = (ev.x, ev.y) {
-                        enigo.mouse_move_to(x, y);
+                        enigo.mouse_move_to(ox + x, oy + y);
                     }
                     let btn = match ev.button.as_deref() {
                         Some("right") => MouseButton::Right,
@@ -1267,14 +1386,14 @@ mod input {
                         _ => MouseButton::Left,
                     };
                     if ev.kind == "down" {
-                        enigo.mouse_down(btn);
+                        let _ = enigo.mouse_down(btn);
                     } else {
                         enigo.mouse_up(btn);
                     }
                 }
                 "wheel" => {
                     if let (Some(x), Some(y)) = (ev.x, ev.y) {
-                        enigo.mouse_move_to(x, y);
+                        enigo.mouse_move_to(ox + x, oy + y);
                     }
                     let dy = ev.delta_y.unwrap_or(0);
                     let dx = ev.delta_x.unwrap_or(0);

@@ -41,6 +41,12 @@ pub enum P2pControl {
     Privacy {
         enabled: bool,
     },
+    Monitor {
+        index: usize,
+    },
+    Action {
+        name: String,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -65,6 +71,12 @@ enum DcEnvelope {
     Clipboard {
         text: String,
     },
+    Monitor {
+        index: usize,
+    },
+    Action {
+        name: String,
+    },
 }
 
 enum DcAction {
@@ -79,6 +91,8 @@ enum DcAction {
     },
     Privacy(bool),
     Clipboard(String),
+    Monitor(usize),
+    Action(String),
     Unknown,
 }
 
@@ -102,6 +116,8 @@ fn parse_dc_message(data: &[u8]) -> DcAction {
             },
             DcEnvelope::Privacy { enabled } => DcAction::Privacy(enabled),
             DcEnvelope::Clipboard { text } => DcAction::Clipboard(text),
+            DcEnvelope::Monitor { index } => DcAction::Monitor(index),
+            DcEnvelope::Action { name } => DcAction::Action(name),
         };
     }
     // Legacy format: bare JSON array of InputEvent.
@@ -127,8 +143,10 @@ struct P2pFrame {
 pub struct P2pHandle {
     cmd_tx: mpsc::Sender<P2pCmd>,
     frame_tx: mpsc::SyncSender<P2pFrame>,
+    dc_out_tx: mpsc::SyncSender<String>,
     connected: Arc<AtomicBool>,
     keyframe_req: Arc<AtomicBool>,
+    dc_opened: Arc<AtomicBool>,
 }
 
 impl P2pHandle {
@@ -139,22 +157,27 @@ impl P2pHandle {
         let (cmd_tx, cmd_rx) = mpsc::channel::<P2pCmd>();
         // Bounded queue: if P2P falls behind, drop frames instead of stalling capture.
         let (frame_tx, frame_rx) = mpsc::sync_channel::<P2pFrame>(8);
+        let (dc_out_tx, dc_out_rx) = mpsc::sync_channel::<String>(32);
         let connected = Arc::new(AtomicBool::new(false));
         let keyframe_req = Arc::new(AtomicBool::new(false));
+        let dc_opened = Arc::new(AtomicBool::new(false));
         let conn_flag = Arc::clone(&connected);
         let kf_flag = Arc::clone(&keyframe_req);
+        let dco_flag = Arc::clone(&dc_opened);
         std::thread::Builder::new()
             .name("p2p-webrtc".into())
             .spawn(move || {
                 from_feature_flags().install_process_default();
-                run_loop(cmd_rx, frame_rx, input_tx, ctrl_tx, conn_flag, kf_flag);
+                run_loop(cmd_rx, frame_rx, dc_out_rx, input_tx, ctrl_tx, conn_flag, kf_flag, dco_flag);
             })
             .expect("spawn p2p thread");
         Self {
             cmd_tx,
             frame_tx,
+            dc_out_tx,
             connected,
             keyframe_req,
+            dc_opened,
         }
     }
 
@@ -164,6 +187,14 @@ impl P2pHandle {
 
     pub fn take_keyframe_request(&self) -> bool {
         self.keyframe_req.swap(false, Ordering::Relaxed)
+    }
+
+    pub fn take_dc_opened(&self) -> bool {
+        self.dc_opened.swap(false, Ordering::Relaxed)
+    }
+
+    pub fn send_dc_json(&self, json: String) {
+        let _ = self.dc_out_tx.try_send(json);
     }
 
     pub fn accept_offer(&self, sdp: String) -> anyhow::Result<String> {
@@ -204,10 +235,12 @@ struct Session {
 fn run_loop(
     cmd_rx: mpsc::Receiver<P2pCmd>,
     frame_rx: mpsc::Receiver<P2pFrame>,
+    dc_out_rx: mpsc::Receiver<String>,
     input_tx: mpsc::Sender<Vec<InputEvent>>,
     ctrl_tx: mpsc::Sender<P2pControl>,
     conn_flag: Arc<AtomicBool>,
     kf_flag: Arc<AtomicBool>,
+    dco_flag: Arc<AtomicBool>,
 ) {
     let mut session: Option<Session> = None;
     let mut buf = vec![0u8; 2048];
@@ -249,6 +282,11 @@ fn run_loop(
         while let Ok(f) = frame_rx.try_recv() {
             latest_frames.push(f);
         }
+        // Drain outbound control JSON messages.
+        let mut dc_msgs = Vec::new();
+        while let Ok(m) = dc_out_rx.try_recv() {
+            dc_msgs.push(m);
+        }
 
         let Some(sess) = session.as_mut() else {
             // No active P2P session; sleep briefly to avoid spinning.
@@ -268,6 +306,11 @@ fn run_loop(
             }
             // Push remote OS cursor shape over DataChannel only when it changes.
             if let Some(id) = sess.dc_id {
+                for msg in dc_msgs {
+                    if let Some(mut ch) = sess.rtc.channel(id) {
+                        let _ = ch.write(false, msg.as_bytes());
+                    }
+                }
                 if last_cursor_poll.elapsed() >= Duration::from_millis(40) {
                     last_cursor_poll = Instant::now();
                     let shape = crate::cursor::current_cursor_shape();
@@ -353,6 +396,7 @@ fn run_loop(
                     }
                     Event::ChannelOpen(id, label) => {
                         sess.dc_id = Some(id);
+                        dco_flag.store(true, Ordering::Relaxed);
                         eprintln!("p2p: datachannel open id={id:?} label={label}");
                     }
                     Event::ChannelData(cd) => match parse_dc_message(&cd.data) {
@@ -393,6 +437,12 @@ fn run_loop(
                                 last_clip_seq = crate::clipboard::sequence_number();
                                 last_clip_text = text;
                             }
+                        }
+                        DcAction::Monitor(index) => {
+                            let _ = ctrl_tx.send(P2pControl::Monitor { index });
+                        }
+                        DcAction::Action(name) => {
+                            let _ = ctrl_tx.send(P2pControl::Action { name });
                         }
                         DcAction::Unknown => {}
                     },
@@ -757,6 +807,14 @@ mod tests {
         assert!(matches!(
             parse_dc_message(br#"{"type":"clipboard","text":"hello"}"#),
             DcAction::Clipboard(s) if s == "hello"
+        ));
+        assert!(matches!(
+            parse_dc_message(br#"{"type":"monitor","index":1}"#),
+            DcAction::Monitor(1)
+        ));
+        assert!(matches!(
+            parse_dc_message(br#"{"type":"action","name":"lock_screen"}"#),
+            DcAction::Action(s) if s == "lock_screen"
         ));
     }
 }

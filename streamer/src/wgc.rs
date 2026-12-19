@@ -24,7 +24,7 @@ mod imp {
     };
     use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_DESC1, IDXGIAdapter1, IDXGIDevice};
     use windows::Win32::Graphics::Gdi::{
-        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
     };
     use windows::Win32::System::WinRT::Direct3D11::{
         CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -33,6 +33,18 @@ mod imp {
     use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
     const MONITORINFOF_PRIMARY: u32 = 1;
+
+    #[derive(Debug, Clone)]
+    pub struct MonitorInfo {
+        pub index: usize,
+        pub name: String,
+        pub x: i32,
+        pub y: i32,
+        pub width: i32,
+        pub height: i32,
+        pub primary: bool,
+        pub hmon: isize,
+    }
 
     pub struct WgcCapturer {
         context: ID3D11DeviceContext,
@@ -44,6 +56,8 @@ mod imp {
         staging_h: u32,
         pub width: usize,
         pub height: usize,
+        pub origin_x: i32,
+        pub origin_y: i32,
         bgra: Vec<u8>,
     }
 
@@ -77,6 +91,53 @@ mod imp {
         BOOL(1)
     }
 
+    unsafe extern "system" fn enum_monitors_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let out = &mut *(lparam.0 as *mut Vec<MonitorInfo>);
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi.monitorInfo as *mut MONITORINFO).as_bool() {
+            let r = mi.monitorInfo.rcMonitor;
+            let end = mi.szDevice.iter().position(|&c| c == 0).unwrap_or(mi.szDevice.len());
+            let raw_name = String::from_utf16_lossy(&mi.szDevice[..end]);
+            let name = raw_name.replace("\\\\.\\", "");
+            let primary = (mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
+            out.push(MonitorInfo {
+                index: out.len(),
+                name,
+                x: r.left,
+                y: r.top,
+                width: r.right - r.left,
+                height: r.bottom - r.top,
+                primary,
+                hmon: hmon.0,
+            });
+        }
+        BOOL(1)
+    }
+
+    pub fn list_monitors() -> Vec<MonitorInfo> {
+        let mut list: Vec<MonitorInfo> = Vec::new();
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                HDC::default(),
+                None,
+                Some(enum_monitors_proc),
+                LPARAM(&mut list as *mut _ as isize),
+            );
+        }
+        // Sort primary first, then left-to-right, top-to-bottom.
+        list.sort_by_key(|m| (!m.primary, m.x, m.y));
+        for (i, m) in list.iter_mut().enumerate() {
+            m.index = i;
+        }
+        list
+    }
+
     fn find_primary_monitor() -> Option<HMONITOR> {
         let mut found: Option<HMONITOR> = None;
         unsafe {
@@ -92,6 +153,13 @@ mod imp {
 
     impl WgcCapturer {
         pub fn new_primary() -> anyhow::Result<Self> {
+            let hmon = find_primary_monitor()
+                .ok_or_else(|| anyhow::anyhow!("no primary HMONITOR found"))?;
+            Self::new_monitor(hmon.0, 0, 0)
+        }
+
+        pub fn new_monitor(hmon_raw: isize, origin_x: i32, origin_y: i32) -> anyhow::Result<Self> {
+            let hmon = HMONITOR(hmon_raw);
             unsafe {
                 // Ignore RPC_E_CHANGED_MODE if COM/WinRT already initialized.
                 let _ = RoInitialize(RO_INIT_MULTITHREADED);
@@ -134,8 +202,6 @@ mod imp {
                     .cast()
                     .map_err(|e| anyhow::anyhow!("cast IDirect3DDevice: {e}"))?;
 
-                let hmon = find_primary_monitor()
-                    .ok_or_else(|| anyhow::anyhow!("no primary HMONITOR found"))?;
                 let interop =
                     windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
                         .map_err(|e| anyhow::anyhow!("IGraphicsCaptureItemInterop: {e}"))?;
@@ -177,6 +243,8 @@ mod imp {
                     staging_h: 0,
                     width: size.Width as usize,
                     height: size.Height as usize,
+                    origin_x,
+                    origin_y,
                     bgra: Vec::new(),
                 })
             }
@@ -290,4 +358,4 @@ mod imp {
 }
 
 #[cfg(target_os = "windows")]
-pub use imp::WgcCapturer;
+pub use imp::{list_monitors, MonitorInfo, WgcCapturer};
