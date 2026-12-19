@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.6.8'
+$script:ClientVersion = '0.6.9'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -980,7 +980,14 @@ function Send-StreamerCmd {
     $n = $script:NativeStream
     if (-not $n -or $n.Proc.HasExited) { return $false }
     try {
-        $n.Proc.StandardInput.WriteLine($Json)
+        # Escape non-ASCII to \uXXXX so PS5.1 GBK StandardInput never corrupts UTF-8.
+        $sb = New-Object Text.StringBuilder
+        foreach ($ch in $Json.ToCharArray()) {
+            $code = [int][char]$ch
+            if ($code -gt 127) { [void]$sb.AppendFormat('\u{0:x4}', $code) }
+            else { [void]$sb.Append($ch) }
+        }
+        $n.Proc.StandardInput.WriteLine($sb.ToString())
         $n.Proc.StandardInput.Flush()
         return $true
     } catch { return $false }

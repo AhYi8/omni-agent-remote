@@ -133,18 +133,30 @@ fn status(json: serde_json::Value) {
 fn spawn_stdin(tx: mpsc::Sender<Command>) {
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
-        for line in stdin.lock().lines() {
-            let Ok(line) = line else { break };
-            if line.trim().is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<Command>(&line) {
-                Ok(cmd) => {
-                    if tx.send(cmd).is_err() {
-                        break;
+        let mut lock = stdin.lock();
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match lock.read_until(b'\n', &mut buf) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf);
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    match serde_json::from_str::<Command>(&line) {
+                        Ok(cmd) => {
+                            if tx.send(cmd).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => eprintln!("bad command: {e}"),
                     }
                 }
-                Err(e) => eprintln!("bad command: {e}"),
+                Err(e) => {
+                    eprintln!("stdin read error: {e}");
+                    break;
+                }
             }
         }
         let _ = tx.send(Command::Stop);
@@ -824,17 +836,31 @@ mod input {
                     }
                 }
                 "key_down" | "key_up" => {
-                    if let Some(k) = ev.key.as_deref().and_then(map_key) {
-                        if ev.kind == "key_down" {
-                            let _ = enigo.key_down(k);
-                        } else {
-                            enigo.key_up(k);
+                    if let Some(name) = ev.key.as_deref() {
+                        match map_key(name) {
+                            Some(k) => {
+                                if ev.kind == "key_down" {
+                                    let _ = enigo.key_down(k);
+                                } else {
+                                    enigo.key_up(k);
+                                }
+                            }
+                            None => eprintln!("input: unmapped key {name:?}"),
                         }
                     }
                 }
                 "text" => {
                     if let Some(t) = &ev.text {
-                        enigo.key_sequence(t);
+                        let filtered: String = t.chars().filter(|&c| c != '\r').collect();
+                        eprintln!("input: text len={}", filtered.chars().count());
+                        for part in filtered.split('\n').enumerate() {
+                            if part.0 > 0 {
+                                enigo.key_click(Key::Return);
+                            }
+                            if !part.1.is_empty() {
+                                enigo.key_sequence(part.1);
+                            }
+                        }
                     }
                 }
                 _ => {}

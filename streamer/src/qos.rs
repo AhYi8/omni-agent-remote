@@ -61,8 +61,9 @@ impl Qos {
         if lag_ms < LAG_GOOD_MS {
             self.good_streak += 1;
             self.bad_streak = 0;
-            // Raise slowly: ~15 good samples before one step up.
-            if self.good_streak >= 15 {
+            // Raise very slowly: Intel QSV emits a forced keyframe on every
+            // bitrate change, so oscillating wastes latency and bandwidth.
+            if self.good_streak >= 30 {
                 self.good_streak = 0;
                 return self.step_up();
             }
@@ -144,7 +145,7 @@ mod tests {
     #[test]
     fn good_lag_raises_slowly() {
         let mut q = Qos::new(800, 15, 2500, 60);
-        for _ in 0..14 {
+        for _ in 0..29 {
             assert!(q.on_lag(30).is_none());
         }
         assert!(q.on_lag(30).is_some());
