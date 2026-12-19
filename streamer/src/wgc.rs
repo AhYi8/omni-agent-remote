@@ -22,7 +22,7 @@ mod imp {
         D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
         D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     };
-    use windows::Win32::Graphics::Dxgi::{IDXGIAdapter1, IDXGIDevice};
+    use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_DESC1, IDXGIAdapter1, IDXGIDevice};
     use windows::Win32::Graphics::Gdi::{
         EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
     };
@@ -119,7 +119,8 @@ mod imp {
                 // Skip pure software WARP adapter (vendor 0x1414, device 0x008c).
                 if let Ok(adapter) = dxgi_dev.GetAdapter() {
                     if let Ok(a1) = adapter.cast::<IDXGIAdapter1>() {
-                        if let Ok(desc) = a1.GetDesc1() {
+                        let mut desc = DXGI_ADAPTER_DESC1::default();
+                        if a1.GetDesc1(&mut desc).is_ok() {
                             if desc.VendorId == 0x1414 && desc.DeviceId == 0x008c {
                                 anyhow::bail!("skipping software WARP adapter for WGC");
                             }
