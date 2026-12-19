@@ -79,6 +79,29 @@ font-family:inherit;margin-bottom:2px}
 #remoteWrap:fullscreen{width:100%;height:100%;border:0;border-radius:0}
 #remoteWrap:fullscreen video{width:100%;height:100%}
 #remoteWrap:fullscreen #remoteHud{top:16px;left:16px}
+#remoteCcBtn{position:absolute;top:12px;right:12px;z-index:5;display:inline-flex;align-items:center;gap:6px;
+padding:6px 12px;border-radius:999px;font-size:12px;font-weight:600;color:#eef2fa;cursor:pointer;
+background:rgba(10,13,20,.66);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
+border:1px solid rgba(255,255,255,.18);box-shadow:0 6px 20px rgba(0,0,0,.4)}
+#remoteCcBtn:hover{background:rgba(30,38,56,.85)}
+#remoteWrap:fullscreen #remoteCcBtn{top:16px;right:16px}
+#remoteCc{position:absolute;top:52px;right:12px;z-index:5;width:268px;max-height:calc(100% - 68px);overflow-y:auto;
+background:rgba(12,16,26,.88);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
+border:1px solid rgba(255,255,255,.16);border-radius:14px;padding:12px;color:#eef2fa;
+font-size:12px;box-shadow:0 14px 36px rgba(0,0,0,.55)}
+#remoteWrap:fullscreen #remoteCc{top:56px;right:16px;max-height:calc(100% - 76px)}
+#remoteCc .cc-sec{padding:8px 0;border-bottom:1px solid rgba(255,255,255,.09)}
+#remoteCc .cc-sec:last-child{border-bottom:0;padding-bottom:2px}
+#remoteCc .cc-title{font-weight:650;color:#aeb8cc;margin-bottom:7px;display:flex;justify-content:space-between;align-items:center}
+#remoteCc .cc-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+#remoteCc .cc-grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+#remoteCc .cc-btn{padding:6px 8px;border-radius:8px;font-size:12px;font-weight:500;cursor:pointer;
+background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);color:#eef2fa;text-align:center}
+#remoteCc .cc-btn:hover{background:rgba(255,255,255,.14)}
+#remoteCc .cc-btn.active{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:650}
+#remoteCc .cc-note{margin-top:6px;font-size:11px;line-height:1.45;color:#9aa6be}
+#remoteCc .cc-badge{font-size:10px;padding:1px 6px;border-radius:999px;background:rgba(94,227,154,.16);color:#5ee39a}
+#remoteCc .cc-badge.off{background:rgba(255,255,255,.1);color:#aeb8cc}
 </style>
 </head>
 <body>
@@ -200,6 +223,63 @@ font-family:inherit;margin-bottom:2px}
       <div id="remoteWrap">
         <video id="remoteVideo" autoplay playsinline muted tabindex="0"></video>
         <div id="remoteHud" class="hidden"></div>
+        <button id="remoteCcBtn" type="button" onclick="remoteToggleCc()">控制中心</button>
+        <div id="remoteCc" class="hidden">
+          <div class="cc-sec">
+            <div class="cc-title"><span>画质与帧率（免重启热切）</span></div>
+            <div class="cc-grid">
+              <button type="button" class="cc-btn" data-q="smooth" onclick="remoteSetQuality('smooth')">流畅 · 800k</button>
+              <button type="button" class="cc-btn" data-q="balanced" onclick="remoteSetQuality('balanced')">均衡 · 1.5M</button>
+              <button type="button" class="cc-btn" data-q="hd" onclick="remoteSetQuality('hd')">高清 · 2.5M</button>
+              <button type="button" class="cc-btn" data-q="orig" onclick="remoteSetQuality('orig')">高帧 · 60fps</button>
+            </div>
+            <div class="cc-grid3" style="margin-top:6px">
+              <button type="button" class="cc-btn" data-fps="15" onclick="remoteSetFps(15)">15 fps</button>
+              <button type="button" class="cc-btn" data-fps="30" onclick="remoteSetFps(30)">30 fps</button>
+              <button type="button" class="cc-btn" data-fps="60" onclick="remoteSetFps(60)">60 fps</button>
+            </div>
+          </div>
+          <div class="cc-sec">
+            <div class="cc-title"><span>鼠标模式</span></div>
+            <div class="cc-grid3">
+              <button type="button" class="cc-btn" data-mouse="remote" onclick="remoteSetMouseMode('remote')">被控鼠标</button>
+              <button type="button" class="cc-btn" data-mouse="local" onclick="remoteSetMouseMode('local')">主控鼠标</button>
+              <button type="button" class="cc-btn" data-mouse="smart" onclick="remoteSetMouseMode('smart')">智能鼠标</button>
+            </div>
+            <div class="cc-note" id="ccMouseNote">使用被控端系统光标，适合精确点击</div>
+          </div>
+          <div class="cc-sec">
+            <div class="cc-title"><span>屏幕显示</span><span class="cc-badge off" id="ccLockBadge">未锁键</span></div>
+            <div class="cc-grid3">
+              <button type="button" class="cc-btn" data-fit="contain" onclick="remoteSetFit('contain')">适配</button>
+              <button type="button" class="cc-btn" data-fit="fill" onclick="remoteSetFit('fill')">铺满</button>
+              <button type="button" class="cc-btn" data-fit="none" onclick="remoteSetFit('none')">原尺寸</button>
+            </div>
+            <div class="cc-grid" style="margin-top:6px">
+              <button type="button" class="cc-btn" onclick="remoteFullscreen()">全屏+锁键</button>
+              <button type="button" class="cc-btn" onclick="remoteForceIdr()">强刷画面</button>
+            </div>
+            <div class="cc-note">全屏会自动锁住 Esc / Ctrl+W 等按键（长按 Esc 2秒退出全屏）；Win+E 等系统键可用下方按钮直发。</div>
+          </div>
+          <div class="cc-sec">
+            <div class="cc-title"><span>系统快捷键（直发被控端）</span></div>
+            <div class="cc-grid">
+              <button type="button" class="cc-btn" onclick="remoteSendCombo(['Escape'])">Esc</button>
+              <button type="button" class="cc-btn" onclick="remoteSendCombo(['Meta','e'])">Win + E</button>
+              <button type="button" class="cc-btn" onclick="remoteSendCombo(['Meta','d'])">Win + D</button>
+              <button type="button" class="cc-btn" onclick="remoteSendCombo(['Meta','r'])">Win + R</button>
+              <button type="button" class="cc-btn" onclick="remoteSendCombo(['Alt','Tab'])">Alt + Tab</button>
+              <button type="button" class="cc-btn" onclick="remoteSendCombo(['Control','Shift','Escape'])">任务管理器</button>
+            </div>
+          </div>
+          <div class="cc-sec">
+            <div class="cc-title"><span>实用操作</span></div>
+            <div class="cc-grid">
+              <button type="button" class="cc-btn" onclick="remoteReleaseAllMods()">释放修饰键</button>
+              <button type="button" class="cc-btn" onclick="remoteToggleHudFromCc()">显隐状态框</button>
+            </div>
+          </div>
+        </div>
         <input id="remoteIme" autocomplete="off" style="position:absolute;opacity:0;width:2px;height:2px;left:0;bottom:0;border:0;padding:0">
       </div>
       <p class="muted">支持：鼠标移动/点击/拖拽/右键/滚轮、键盘输入、Ctrl/Alt/Shift 组合键。画面 60 帧推流；锁屏和 UAC 弹窗画面看不到（系统限制）。</p>
@@ -797,13 +877,159 @@ $('pwChange').onclick = async ()=>{
 
 // ---- remote desktop: WHEP playback + mouse/keyboard control ----
 let remote = null; // {session_id, pc, queue, timer, ...}
+let remotePrefs = {
+  quality: localStorage.getItem('war_cc_quality') || 'balanced',
+  fps: parseInt(localStorage.getItem('war_cc_fps') || '30', 10) || 30,
+  mouseMode: localStorage.getItem('war_cc_mouse') || 'remote',
+  fitMode: localStorage.getItem('war_cc_fit') || 'contain',
+};
+let remoteKeysLocked = false;
+const QUALITY_PRESETS = {
+  smooth:   {bitrate_kbps: 800,  fps: 20},
+  balanced: {bitrate_kbps: 1500, fps: 30},
+  hd:       {bitrate_kbps: 2500, fps: 30},
+  orig:     {bitrate_kbps: 2500, fps: 60},
+};
 function remoteStatus(msg){ $('remoteInfo').textContent = msg; }
+function remoteFocusVideo(){
+  setTimeout(()=>{ const v=$('remoteVideo'); if(v) v.focus(); }, 60);
+}
+function remoteUpdateLockBadge(){
+  const b = $('ccLockBadge'); if(!b) return;
+  if(remoteKeysLocked){ b.textContent = '已锁键'; b.classList.remove('off'); }
+  else { b.textContent = '未锁键'; b.classList.add('off'); }
+}
+async function remoteLockKeys(){
+  if(!navigator.keyboard || !navigator.keyboard.lock){
+    remoteKeysLocked = false; remoteUpdateLockBadge(); return;
+  }
+  try{
+    await navigator.keyboard.lock();
+    remoteKeysLocked = true;
+  }catch(_){
+    try{ await navigator.keyboard.lock(['Escape']); remoteKeysLocked = true; }
+    catch(__){ remoteKeysLocked = false; }
+  }
+  remoteUpdateLockBadge();
+}
+function remoteUnlockKeys(){
+  try{ if(navigator.keyboard && navigator.keyboard.unlock) navigator.keyboard.unlock(); }catch(_){}
+  remoteKeysLocked = false;
+  remoteUpdateLockBadge();
+}
+document.addEventListener('fullscreenchange', ()=>{
+  const w = $('remoteWrap');
+  if(document.fullscreenElement === w){ remoteLockKeys(); remoteFocusVideo(); }
+  else { remoteUnlockKeys(); }
+});
 function remoteFullscreen(){
   const w = $('remoteWrap');
   if(document.fullscreenElement) document.exitFullscreen();
-  else if(w.requestFullscreen) w.requestFullscreen();
+  else if(w.requestFullscreen) w.requestFullscreen().catch(()=>{});
   setTimeout(()=>{ const v=$('remoteVideo'); if(v) v.focus(); }, 300);
 }
+function remoteSyncCcUi(){
+  document.querySelectorAll('#remoteCc [data-q]').forEach(el=>
+    el.classList.toggle('active', el.dataset.q === remotePrefs.quality));
+  document.querySelectorAll('#remoteCc [data-fps]').forEach(el=>
+    el.classList.toggle('active', parseInt(el.dataset.fps,10) === remotePrefs.fps));
+  document.querySelectorAll('#remoteCc [data-mouse]').forEach(el=>
+    el.classList.toggle('active', el.dataset.mouse === remotePrefs.mouseMode));
+  document.querySelectorAll('#remoteCc [data-fit]').forEach(el=>
+    el.classList.toggle('active', el.dataset.fit === remotePrefs.fitMode));
+  const v = $('remoteVideo');
+  if(v){
+    v.style.objectFit = remotePrefs.fitMode;
+    v.style.cursor = remotePrefs.mouseMode === 'remote' ? 'none' : 'default';
+  }
+  const mn = $('ccMouseNote');
+  if(mn){
+    mn.textContent = remotePrefs.mouseMode === 'local'
+      ? '显示本地系统光标，零输入滞后感'
+      : (remotePrefs.mouseMode === 'smart'
+        ? '智能模式：本地光标即时响应，点击拖拽保持精确'
+        : '隐藏本地光标，使用被控端系统光标');
+  }
+  remoteUpdateLockBadge();
+}
+function remoteToggleCc(){
+  const cc = $('remoteCc'); if(!cc) return;
+  cc.classList.toggle('hidden');
+  remoteSyncCcUi();
+  if(cc.classList.contains('hidden')) remoteFocusVideo();
+}
+function remoteApplyConfig(bitrate_kbps, fps){
+  if(!remote) return;
+  if(remote.p2pActive && remote.p2pDc && remote.p2pDc.readyState === 'open'){
+    try{
+      remote.p2pDc.send(JSON.stringify({type:'config', bitrate_kbps, fps}));
+      toast('已切换：'+bitrate_kbps+' kbps / '+fps+' fps');
+      return;
+    }catch(_){}
+  }
+  toast('当前未走 P2P，参数将在直连后即时生效');
+}
+function remoteSetQuality(name){
+  const p = QUALITY_PRESETS[name]; if(!p) return;
+  remotePrefs.quality = name; remotePrefs.fps = p.fps;
+  localStorage.setItem('war_cc_quality', name);
+  localStorage.setItem('war_cc_fps', String(p.fps));
+  remoteSyncCcUi();
+  remoteApplyConfig(p.bitrate_kbps, p.fps);
+  remoteFocusVideo();
+}
+function remoteSetFps(fps){
+  remotePrefs.fps = fps;
+  localStorage.setItem('war_cc_fps', String(fps));
+  const p = QUALITY_PRESETS[remotePrefs.quality] || QUALITY_PRESETS.balanced;
+  remoteSyncCcUi();
+  remoteApplyConfig(p.bitrate_kbps, fps);
+  remoteFocusVideo();
+}
+function remoteSetMouseMode(mode){
+  remotePrefs.mouseMode = mode;
+  localStorage.setItem('war_cc_mouse', mode);
+  remoteSyncCcUi();
+  remoteFocusVideo();
+}
+function remoteSetFit(mode){
+  remotePrefs.fitMode = mode;
+  localStorage.setItem('war_cc_fit', mode);
+  remoteSyncCcUi();
+  remoteFocusVideo();
+}
+function remoteForceIdr(){
+  if(!remote || !remote.p2pActive || !remote.p2pDc || remote.p2pDc.readyState !== 'open'){
+    toast('当前未在 P2P 直连中'); return;
+  }
+  try{ remote.p2pDc.send(JSON.stringify({type:'force_idr'})); toast('已请求刷新关键帧'); }catch(_){}
+  remoteFocusVideo();
+}
+function remoteSendCombo(keys){
+  if(!remote){ toast('请先连接远程桌面'); return; }
+  for(const k of keys) remoteQueue({type:'key_down', key:k});
+  remoteFlush();
+  setTimeout(()=>{
+    if(!remote) return;
+    for(const k of keys.slice().reverse()) remoteQueue({type:'key_up', key:k});
+    remoteFlush();
+  }, 60);
+  remoteFocusVideo();
+}
+function remoteReleaseAllMods(){
+  if(!remote){ toast('请先连接远程桌面'); return; }
+  if(remote.heldKeys) remote.heldKeys.clear();
+  for(const k of ['Control','Shift','Alt','Meta']) remoteQueue({type:'key_up', key:k});
+  remoteFlush();
+  toast('已释放全部修饰键');
+  remoteFocusVideo();
+}
+function remoteToggleHudFromCc(){
+  const t = $('remoteHudToggle');
+  if(t){ t.checked = !t.checked; remoteHudVisible(); }
+  remoteFocusVideo();
+}
+setTimeout(remoteSyncCcUi, 0);
 function remoteHudVisible(){
   $('remoteHud').style.display =
     $('remoteHudToggle').checked ? '' : 'none';
@@ -1171,6 +1397,7 @@ function remoteReleaseHeldKeys(){
 async function remoteStop(notify=true){
   if(!remote) return;
   remoteReleaseHeldKeys();
+  remoteUnlockKeys();
   const sid = remote.session_id;
   clearInterval(remote.statusTimer);
   clearInterval(remote.stallTimer);
