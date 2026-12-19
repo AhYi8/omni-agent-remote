@@ -1118,6 +1118,7 @@ class AgentHost:
         self.tools_at = 0.0
         self.connected_at = time.time()
         self.last_seen = time.time()
+        self.stream_progress = None
 
     def call(self, method, params=None, timeout=180):
         with self.lock:
@@ -2010,6 +2011,18 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                     elif msg.get("type") == "ping":
                         agent.last_seen = time.time()
                         ws.send_json({"type": "pong"})
+                    elif msg.get("type") == "stream_progress":
+                        agent.last_seen = time.time()
+                        agent.stream_progress = {
+                            "phase": str(msg.get("phase") or "idle")[:32],
+                            "file": str(msg.get("file") or "")[:64],
+                            "bytes": int(msg.get("bytes") or 0),
+                            "total": int(msg.get("total") or 0),
+                            "pct": int(msg.get("pct") if msg.get("pct") is not None else -1),
+                            "speed_bps": int(msg.get("speed_bps") or 0),
+                            "version": str(msg.get("version") or "")[:32],
+                            "ts": time.time(),
+                        }
             except Exception as e:
                 log(f"agent ws closed ({ip}): {e}")
             finally:
@@ -2689,12 +2702,14 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                         "path": rec["path"],
                     }, timeout=300)
                 except Exception as e:
+                    agent.stream_progress = None
                     remote.delete(rec["id"])
                     audit.write({"event": "remote_start_fail", "ip": ip,
                                  "host": name, "error": str(e)[:200]})
                     self._send_json(502, {"error":
                         f"电脑启动推流失败（客户端可能还没更新）: {e}"})
                     return
+                agent.stream_progress = None
                 real_w = int((out or {}).get("real_w") or 0)
                 real_h = int((out or {}).get("real_h") or 0)
                 channel = str((out or {}).get("channel") or "direct")
@@ -2729,6 +2744,17 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                     "bitrate_kbps": kbps, "tier": tier,
                     "stream_w": stream_w, "stream_h": stream_h,
                 })
+            elif path == "/admin/api/remote/progress" and method == "POST":
+                if registry is None:
+                    self._send_json(200, {"phase": "idle"})
+                    return
+                name = str(body.get("host", "")).strip()
+                _, agent = registry.agent_for_name(name)
+                p = getattr(agent, "stream_progress", None) if agent else None
+                if not p or (time.time() - p.get("ts", 0)) > 15:
+                    self._send_json(200, {"phase": "idle"})
+                    return
+                self._send_json(200, p)
             elif path == "/admin/api/remote/status" and method == "POST":
                 rec = remote.get(body.get("session_id", ""))
                 if rec is None:

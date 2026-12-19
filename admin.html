@@ -1329,10 +1329,36 @@ async function remoteStart(){
   const host = $('remoteHost').value;
   if(!host){ toast('先选一台电脑'); return; }
   await remoteStop(true);
-  remoteStatus('正在让电脑开始推流…（第一次可能要下载推流组件，稍等）');
+  remoteStatus('正在让电脑开始推流…（如需更新组件会显示下载进度）');
+  const fmtBytes = b => (b/1048576).toFixed(1)+' MB';
+  const fmtSpeed = bps => bps>=1048576 ? (bps/1048576).toFixed(1)+' MB/s' : Math.round(bps/1024)+' KB/s';
+  let startDone = false;
+  const progTimer = setInterval(async ()=>{
+    if(startDone) return;
+    try{
+      const p = await api('/admin/api/remote/progress', {host});
+      if(startDone || !p || !p.phase || p.phase==='idle') return;
+      const ver = p.version ? ' v'+p.version : '';
+      const fn = p.file || '推流组件';
+      if(p.phase==='downloading'){
+        if(p.pct>=0 && p.total>0){
+          remoteStatus(`正在下载 ${fn}${ver}：${p.pct}%（${fmtBytes(p.bytes)} / ${fmtBytes(p.total)}，${fmtSpeed(p.speed_bps)}）`);
+        }else{
+          remoteStatus(`正在下载 ${fn}${ver}：${fmtBytes(p.bytes)}（${fmtSpeed(p.speed_bps)}）`);
+        }
+      }else if(p.phase==='verifying'){
+        remoteStatus(`正在校验 ${fn}${ver} SHA256…`);
+      }else if(p.phase==='starting'){
+        remoteStatus(`正在启动原生推流 ${fn}${ver}…`);
+      }else if(p.phase==='checking'){
+        remoteStatus(`正在检查 ${fn} 版本…`);
+      }
+    }catch(e){}
+  }, 600);
   let s;
   try{ s = await api('/admin/api/remote/start', {host}); }
   catch(e){ remoteStatus('启动失败：'+e.message); return; }
+  finally{ startDone = true; clearInterval(progTimer); }
   const chanTxt = (s.channel==='relay443'
     ? '443 中继（这台电脑网络只放行 443，已自动切换）' : '直连')+
     ' · '+remoteTierTxt(s)+

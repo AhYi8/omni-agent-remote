@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.6.15'
+$script:ClientVersion = '0.6.16'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -452,6 +452,7 @@ function Invoke-Dsh {
 function Handle-Request {
     param($Ws, $Msg)
     $id = $Msg.id
+    $script:ActiveWs = $Ws
     try {
         switch ("$($Msg.method)") {
             'ping' {
@@ -682,16 +683,92 @@ function Start-FfmpegPredownload {
     }
 }
 
+function Send-StreamProgress {
+    param(
+        [string]$Phase,
+        [string]$File = '',
+        [long]$Bytes = 0,
+        [long]$Total = 0,
+        [int]$Pct = -1,
+        [long]$SpeedBps = 0,
+        [string]$Version = ''
+    )
+    try {
+        if ($null -eq $script:ActiveWs) { return }
+        Send-Json $script:ActiveWs ([ordered]@{
+            type      = 'stream_progress'
+            phase     = $Phase
+            file      = $File
+            bytes     = $Bytes
+            total     = $Total
+            pct       = $Pct
+            speed_bps = $SpeedBps
+            version   = $Version
+        })
+    } catch {}
+}
+
+function Download-WithProgress {
+    param(
+        [string]$Url,
+        [string]$OutFile,
+        [string]$Label,
+        [string]$Version = '',
+        [int]$TimeoutSec = 120
+    )
+    $req = [System.Net.HttpWebRequest]::Create($Url)
+    $req.Timeout = $TimeoutSec * 1000
+    $req.ReadWriteTimeout = $TimeoutSec * 1000
+    $resp = $null
+    $inStream = $null
+    $outStream = $null
+    try {
+        $resp = $req.GetResponse()
+        $total = [long]$resp.ContentLength
+        if ($total -lt 0) { $total = 0 }
+        $inStream = $resp.GetResponseStream()
+        $outStream = [System.IO.File]::Create($OutFile)
+        $buf = New-Object byte[] 65536
+        $received = [long]0
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $lastReportMs = [long]-1000
+        $lastPct = -2
+        Send-StreamProgress -Phase 'downloading' -File $Label -Bytes 0 -Total $total -Pct $(if ($total -gt 0) { 0 } else { -1 }) -SpeedBps 0 -Version $Version
+        while (($n = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {
+            $outStream.Write($buf, 0, $n)
+            $received += $n
+            $elapsedMs = $sw.ElapsedMilliseconds
+            $pct = $(if ($total -gt 0) { [int][math]::Min(100, [math]::Floor(($received * 100.0) / $total)) } else { -1 })
+            if (($elapsedMs - $lastReportMs) -ge 400 -or ($pct -ge 0 -and ($pct - $lastPct) -ge 2)) {
+                $speed = $(if ($elapsedMs -gt 0) { [long][math]::Floor(($received * 1000.0) / $elapsedMs) } else { 0 })
+                Send-StreamProgress -Phase 'downloading' -File $Label -Bytes $received -Total $total -Pct $pct -SpeedBps $speed -Version $Version
+                $lastReportMs = $elapsedMs
+                $lastPct = $pct
+            }
+        }
+        $elapsedMs = [math]::Max(1, $sw.ElapsedMilliseconds)
+        $speed = [long][math]::Floor(($received * 1000.0) / $elapsedMs)
+        Send-StreamProgress -Phase 'downloading' -File $Label -Bytes $received -Total $(if ($total -gt 0) { $total } else { $received }) -Pct 100 -SpeedBps $speed -Version $Version
+    } finally {
+        if ($outStream) { try { $outStream.Close() } catch {} }
+        if ($inStream) { try { $inStream.Close() } catch {} }
+        if ($resp) { try { $resp.Close() } catch {} }
+    }
+}
+
 function Get-Ffmpeg {
     param([string]$DownloadsBase)
     $managed = Join-Path $script:BaseDir 'ffmpeg.exe'
     if (Test-Path $managed) { return $managed }
     # download from gateway with SHA check (same pattern as windows-mcp.exe)
     try {
+        Send-StreamProgress -Phase 'checking' -File 'ffmpeg.exe'
         $manifest = Invoke-RestMethod "$DownloadsBase/downloads/manifest.json" -TimeoutSec 20
         if ($manifest.ffmpeg_exe) {
             $tmp = "$managed.tmp"
-            Invoke-WebRequest "$DownloadsBase/downloads/ffmpeg.exe" -OutFile $tmp -UseBasicParsing -TimeoutSec 600
+            Download-WithProgress -Url "$DownloadsBase/downloads/ffmpeg.exe" -OutFile $tmp `
+                -Label 'ffmpeg.exe' -Version "$($manifest.ffmpeg_version)" -TimeoutSec 600
+            Send-StreamProgress -Phase 'verifying' -File 'ffmpeg.exe' -Version "$($manifest.ffmpeg_version)"
             if ($manifest.ffmpeg_sha256 -and
                 (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower() -ne $manifest.ffmpeg_sha256) {
                 Remove-Item $tmp -Force -ErrorAction SilentlyContinue
@@ -1016,8 +1093,9 @@ function Start-NativeStream {
                 } else { '' }
                 if (-not $localSha -or ($wantSha -and $localSha -ne $wantSha)) {
                     $tmp = "$exe.tmp"
-                    Invoke-WebRequest "$base/downloads/streamer.exe" -OutFile $tmp `
-                        -UseBasicParsing -TimeoutSec 120
+                    Download-WithProgress -Url "$base/downloads/streamer.exe" -OutFile $tmp `
+                        -Label 'streamer.exe' -Version "$($manifest.streamer_version)" -TimeoutSec 120
+                    Send-StreamProgress -Phase 'verifying' -File 'streamer.exe' -Version "$($manifest.streamer_version)"
                     $gotSha = (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower()
                     if ($wantSha -and $gotSha -ne $wantSha) {
                         Remove-Item $tmp -Force -ErrorAction SilentlyContinue
@@ -1037,6 +1115,7 @@ function Start-NativeStream {
         Write-Log 'streamer.exe missing; falling back to ffmpeg'
         return $null
     }
+    Send-StreamProgress -Phase 'starting' -File 'streamer.exe'
     $fixed = Get-FixedStreamSize 'h264_qsv' $RealW $RealH
     $startFps = $(if ($Channel -eq 'relay443') { 15 } else { 30 })
     $startKbps = $(if ($Channel -eq 'relay443') { 600 } else { 2500 })
