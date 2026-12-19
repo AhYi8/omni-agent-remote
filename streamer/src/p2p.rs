@@ -37,6 +37,7 @@ pub enum P2pControl {
         fps: Option<u32>,
         auto_qos: Option<bool>,
         max_width: Option<u32>,
+        power_save: Option<bool>,
     },
     Privacy {
         enabled: bool,
@@ -64,6 +65,7 @@ enum DcEnvelope {
         fps: Option<u32>,
         auto_qos: Option<bool>,
         max_width: Option<u32>,
+        power_save: Option<bool>,
     },
     Privacy {
         enabled: bool,
@@ -88,6 +90,7 @@ enum DcAction {
         fps: Option<u32>,
         auto_qos: Option<bool>,
         max_width: Option<u32>,
+        power_save: Option<bool>,
     },
     Privacy(bool),
     Clipboard(String),
@@ -108,11 +111,13 @@ fn parse_dc_message(data: &[u8]) -> DcAction {
                 fps,
                 auto_qos,
                 max_width,
+                power_save,
             } => DcAction::Config {
                 bitrate_kbps,
                 fps,
                 auto_qos,
                 max_width,
+                power_save,
             },
             DcEnvelope::Privacy { enabled } => DcAction::Privacy(enabled),
             DcEnvelope::Clipboard { text } => DcAction::Clipboard(text),
@@ -421,12 +426,14 @@ fn run_loop(
                             fps,
                             auto_qos,
                             max_width,
+                            power_save,
                         } => {
                             let _ = ctrl_tx.send(P2pControl::Config {
                                 bitrate_kbps,
                                 fps,
                                 auto_qos,
                                 max_width,
+                                power_save,
                             });
                         }
                         DcAction::Privacy(enabled) => {
@@ -798,7 +805,7 @@ mod tests {
         ));
         assert!(matches!(
             parse_dc_message(br#"{"type":"config","bitrate_kbps":1200,"fps":30}"#),
-            DcAction::Config { bitrate_kbps: Some(1200), fps: Some(30), auto_qos: None, max_width: None }
+            DcAction::Config { bitrate_kbps: Some(1200), fps: Some(30), auto_qos: None, max_width: None, power_save: None }
         ));
         assert!(matches!(
             parse_dc_message(br#"{"type":"privacy","enabled":true}"#),

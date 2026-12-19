@@ -279,6 +279,11 @@ background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);color:#e
             </div>
           </div>
           <div class="cc-sec">
+            <div class="cc-title"><span>智能节能（静态降帧）</span><span class="cc-badge on" id="ccPowerBadge">已开启</span></div>
+            <button type="button" class="cc-btn on" id="ccPowerBtn" style="width:100%" onclick="remoteTogglePowerSave()">静止 1.5s 自动降到 2 fps</button>
+            <div class="cc-note">鼠标/键盘操作或画面变化瞬间恢复 30/60 帧，大幅省带宽和电量。</div>
+          </div>
+          <div class="cc-sec">
             <div class="cc-title"><span>隐私屏（防窥）</span><span class="cc-badge off" id="ccPrivacyBadge">已关闭</span></div>
             <button type="button" class="cc-btn" id="ccPrivacyBtn" style="width:100%" onclick="remoteTogglePrivacy()">开启被控隐私屏</button>
             <div class="cc-note">开启后被控物理屏显示全黑，远控画面正常可见；断开连接或退出时自动恢复（需 Win10 2004+）。</div>
@@ -1063,6 +1068,21 @@ function remoteForceIdr(){
   try{ remote.p2pDc.send(JSON.stringify({type:'force_idr'})); toast('已请求刷新关键帧'); }catch(_){}
   remoteFocusVideo();
 }
+let remotePowerSave = true;
+function remoteSyncPowerUi(on){
+  remotePowerSave = !!on;
+  const badge = $('ccPowerBadge'), btn = $('ccPowerBtn');
+  if(badge){ badge.textContent = on ? '已开启' : '已关闭'; badge.className = 'cc-badge ' + (on ? 'on' : 'off'); }
+  if(btn){ btn.className = 'cc-btn' + (on ? ' on' : ''); btn.textContent = on ? '静止 1.5s 自动降到 2 fps' : '已关闭（始终保持目标帧率）'; }
+}
+function remoteTogglePowerSave(){
+  const next = !remotePowerSave;
+  remoteSyncPowerUi(next);
+  if(remote && remote.p2pDc && remote.p2pDc.readyState === 'open'){
+    remote.p2pDc.send(JSON.stringify({type:'config', power_save:next}));
+    toast(next ? '已开启智能节能降帧' : '已关闭智能节能降帧');
+  }
+}
 function remoteRenderMonitors(list, activeIdx){
   const sec = $('ccMonitorsSec');
   const grid = $('ccMonitorsGrid');
@@ -1200,11 +1220,16 @@ function remoteHudUpdate(){
   const lagCls = lag < 60 ? 'lag-ok' : (lag < 120 ? 'lag-warn' : 'lag-bad');
   const row = (k,v,cls)=>'<div class="hud-row"><span class="hud-k">'+k+
     '</span><span'+(cls?' class="'+cls+'"':'')+'>'+v+'</span></div>';
+  const fpsVal = (remote.actual_fps != null ? remote.actual_fps : (remote.fps||'?'));
+  const capEnc = (remote.capture_ms != null && remote.encode_ms != null)
+    ? row('采/编', remote.capture_ms+' / '+remote.encode_ms+' ms') : '';
+  const idleBadge = remote.idle ? ' · 节能' : '';
   hud.innerHTML =
-    '<div class="hud-chan"><span class="hud-dot"></span>'+chan+'</div>'+
-    row('帧率', (remote.fps||'?')+' fps')+
+    '<div class="hud-chan"><span class="hud-dot"></span>'+chan+idleBadge+'</div>'+
+    row('帧率', fpsVal+' fps')+
     row('码率', Math.round(remote.bitrate_kbps||0)+' Kbps')+
     row(lagLabel, lag+' ms', lagCls)+
+    capEnc+
     row('分辨率', (remote.stream_w||'?')+'×'+(remote.stream_h||'?'));
   hud.classList.remove('hidden');
   remoteHudVisible();
@@ -1538,6 +1563,16 @@ async function remoteTryP2p(){
         } else if(msg && msg.type === 'notice' && msg.message){
           toast(msg.message);
           remoteStatus(msg.message);
+        } else if(msg && msg.type === 'stats'){
+          cur.actual_fps = msg.actual_fps;
+          if(msg.enc_w) cur.stream_w = msg.enc_w;
+          if(msg.enc_h) cur.stream_h = msg.enc_h;
+          if(msg.bitrate_kbps) cur.bitrate_kbps = msg.bitrate_kbps;
+          cur.capture_ms = msg.capture_ms;
+          cur.encode_ms = msg.encode_ms;
+          cur.idle = !!msg.idle;
+          if(typeof msg.power_save === 'boolean') remoteSyncPowerUi(msg.power_save);
+          remoteHudUpdate();
         }
       }catch(_){}
     };

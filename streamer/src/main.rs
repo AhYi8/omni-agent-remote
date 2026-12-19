@@ -223,6 +223,25 @@ fn main() {
     }
 }
 
+/// Fast FNV-1a hash sampling ~256 evenly spaced 4-byte pixels to detect static
+/// desktop frames in <0.02ms without touching the whole framebuffer.
+pub fn sample_frame_hash(buf: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let len = buf.len();
+    if len == 0 {
+        return h;
+    }
+    let step = (len / 1024).max(4);
+    let mut i = 0usize;
+    while i + 3 < len {
+        let px = u32::from_ne_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]);
+        h ^= px as u64;
+        h = h.wrapping_mul(0x100000001b3);
+        i += step;
+    }
+    h
+}
+
 /// Order displays to try: primary first, then the rest by name.
 /// A virtual display (UU/GameViewer) may hold the primary slot;
 /// if its adapter has no encoder we retry the next display.
@@ -364,6 +383,15 @@ mod tests {
         ] {
             assert!(!is_transient_capture_wait(kind), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn frame_hash_detects_change() {
+        let mut a = vec![0u8; 4096];
+        let b = a.clone();
+        assert_eq!(super::sample_frame_hash(&a), super::sample_frame_hash(&b));
+        a[2048] = 42;
+        assert_ne!(super::sample_frame_hash(&a), super::sample_frame_hash(&b));
     }
 
     #[test]
@@ -601,6 +629,14 @@ mod windows {
             monitors.first().map(|m| m.y).unwrap_or(0),
         ));
         let mut secure_notice_sent = false;
+        let mut power_save = true;
+        let mut last_frame_hash: u64 = 0;
+        let mut last_frame_change = Instant::now();
+        let mut last_input_at = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let start_epoch = Instant::now();
+        let mut last_dc_stats = Instant::now();
+        let mut last_dc_frames: u64 = 0;
+        let mut idle_throttled = false;
         let mut qos = qos::Qos::new(
             args.bitrate_kbps,
             args.fps,
@@ -635,9 +671,14 @@ mod windows {
         let (input_tx, input_rx) = mpsc::channel::<Vec<InputEvent>>();
         let inp_ox = std::sync::Arc::clone(&origin_x);
         let inp_oy = std::sync::Arc::clone(&origin_y);
+        let inp_ts = std::sync::Arc::clone(&last_input_at);
         let input_handle = std::thread::spawn(move || {
             let mut enigo = enigo::Enigo::new();
             while let Ok(events) = input_rx.recv() {
+                inp_ts.store(
+                    start_epoch.elapsed().as_millis() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 let ox = inp_ox.load(std::sync::atomic::Ordering::Relaxed);
                 let oy = inp_oy.load(std::sync::atomic::Ordering::Relaxed);
                 super::input::apply_with_offset(&mut enigo, &events, ox, oy);
@@ -735,7 +776,15 @@ mod windows {
                         fps,
                         auto_qos,
                         max_width,
+                        power_save: ps_opt,
                     } => {
+                        if let Some(ps) = ps_opt {
+                            power_save = ps;
+                            if !ps {
+                                idle_throttled = false;
+                            }
+                            eprintln!("power_save={power_save}");
+                        }
                         let s = qos.set_manual(bitrate_kbps, fps, auto_qos);
                         if let Some(mw) = max_width {
                             cur_max_width = mw as usize;
@@ -850,11 +899,24 @@ mod windows {
                 let _ = encoder.set_quality(ratio);
             }
 
-            let frame_deadline = Duration::from_millis((1000 / qos.state.fps.max(1)) as u64);
+            let now_ms = start_epoch.elapsed().as_millis() as u64;
+            let inp_ms = last_input_at.load(std::sync::atomic::Ordering::Relaxed);
+            let input_recent = now_ms.saturating_sub(inp_ms) < 1500;
+            idle_throttled = power_save
+                && p2p.is_connected()
+                && !input_recent
+                && last_frame_change.elapsed() >= Duration::from_millis(1500);
+            let eff_fps = if idle_throttled { 2 } else { qos.state.fps.max(1) };
+            let frame_deadline = Duration::from_millis((1000 / eff_fps) as u64);
             let t0 = Instant::now();
             if let Some(wc) = wgc.as_mut() {
                 match wc.grab(frame_deadline) {
                     Ok(Some((bgra, sw, sh, stride))) => {
+                        let hval = super::sample_frame_hash(bgra);
+                        if hval != last_frame_hash {
+                            last_frame_hash = hval;
+                            last_frame_change = Instant::now();
+                        }
                         captured += 1;
                         capture_ms_total += t0.elapsed().as_millis() as u64;
                         rebuilds_without_frame = 0;
@@ -1130,6 +1192,26 @@ mod windows {
                         next_reconnect = Instant::now() + Duration::from_millis(300);
                     }
                 }
+            }
+            if p2p.is_connected() && last_dc_stats.elapsed() >= Duration::from_secs(2) {
+                let dt = last_dc_stats.elapsed().as_secs_f64();
+                last_dc_stats = Instant::now();
+                let dc_fps = (frames - last_dc_frames) as f64 / dt;
+                last_dc_frames = frames;
+                p2p.send_dc_json(serde_json::json!({
+                    "type": "stats",
+                    "actual_fps": (dc_fps * 10.0).round() / 10.0,
+                    "target_fps": qos.state.fps,
+                    "bitrate_kbps": qos.state.bitrate_kbps,
+                    "enc_w": w,
+                    "enc_h": h,
+                    "capture": capture_mode,
+                    "encoder": encoder_name,
+                    "capture_ms": if captured + would_block > 0 { capture_ms_total / (captured + would_block) } else { 0 },
+                    "encode_ms": if captured > 0 { encode_ms_total / captured } else { 0 },
+                    "idle": idle_throttled,
+                    "power_save": power_save,
+                }).to_string());
             }
             if last_status.elapsed() >= Duration::from_secs(5) {
                 let dt = last_status.elapsed().as_secs_f64();
