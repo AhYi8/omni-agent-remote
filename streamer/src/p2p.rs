@@ -23,7 +23,11 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig}
 
 use crate::InputEvent;
 
-const STUN_SERVERS: &[&str] = &["stun.cloudflare.com:3478", "stun.l.google.com:19302"];
+const STUN_SERVERS: &[&str] = &[
+    "stun.miwifi.com:3478",
+    "stun.cloudflare.com:3478",
+    "stun.l.google.com:19302",
+];
 const STUN_MAGIC: u32 = 0x2112_A442;
 
 #[derive(Debug, Clone)]
@@ -172,10 +176,14 @@ impl P2pHandle {
     }
 
     pub fn send_frame(&self, data: &[u8], pts_90k: u64) {
-        let _ = self.frame_tx.try_send(P2pFrame {
+        if self.frame_tx.try_send(P2pFrame {
             data: data.to_vec(),
             pts_90k,
-        });
+        }).is_err() && self.is_connected() {
+            // Queue overflow dropped a frame; ask encoder for a clean IDR so
+            // the viewer doesn't stay smeared on broken P-frame references.
+            self.keyframe_req.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -414,29 +422,49 @@ fn run_loop(
         }
 
         let _ = sess.socket.set_read_timeout(Some(wait));
-        buf.resize(2048, 0);
-        let input = match sess.socket.recv_from(&mut buf) {
-            Ok((n, source)) => match (&buf[..n]).try_into() {
-                Ok(contents) => Input::Receive(
-                    Instant::now(),
-                    Receive {
-                        proto: Protocol::Udp,
-                        source,
-                        destination: sess.local_addr,
-                        contents,
-                    },
-                ),
-                Err(_) => Input::Timeout(Instant::now()),
-            },
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                Input::Timeout(Instant::now())
+        let mut received_any = false;
+        let mut fatal = false;
+        for _ in 0..32 {
+            match sess.socket.recv_from(&mut buf) {
+                Ok((n, source)) => {
+                    received_any = true;
+                    if let Ok(contents) = (&buf[..n]).try_into() {
+                        let input = Input::Receive(
+                            Instant::now(),
+                            Receive {
+                                proto: Protocol::Udp,
+                                source,
+                                destination: sess.local_addr,
+                                contents,
+                            },
+                        );
+                        if let Err(e) = sess.rtc.handle_input(input) {
+                            eprintln!("p2p: handle_input error: {e}");
+                            fatal = true;
+                            break;
+                        }
+                    }
+                    // Drain any additional queued packets without blocking.
+                    let _ = sess.socket.set_nonblocking(true);
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+                Err(_) => break,
             }
-            Err(_) => Input::Timeout(Instant::now()),
-        };
-        if let Err(e) = sess.rtc.handle_input(input) {
-            eprintln!("p2p: handle_input error: {e}");
+        }
+        if received_any {
+            let _ = sess.socket.set_nonblocking(false);
+        }
+        if fatal {
             conn_flag.store(false, Ordering::Relaxed);
             session = None;
+            continue;
+        }
+        if !received_any {
+            if let Err(e) = sess.rtc.handle_input(Input::Timeout(Instant::now())) {
+                eprintln!("p2p: handle_input error: {e}");
+                conn_flag.store(false, Ordering::Relaxed);
+                session = None;
+            }
         }
     }
 }
@@ -447,24 +475,37 @@ fn create_session(offer_sdp: &str) -> anyhow::Result<(Session, String)> {
 
     let socket = UdpSocket::bind("0.0.0.0:0")?;
     let port = socket.local_addr()?.port();
-    let local_ip = select_local_ipv4().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
-    let local_addr = SocketAddr::new(local_ip, port);
+    let local_ips = enumerate_local_ipv4s();
+    let primary_ip = select_local_ipv4()
+        .or_else(|| local_ips.first().copied())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let local_addr = SocketAddr::new(primary_ip, port);
 
     let mut rtc = RtcConfig::new()
         .clear_codecs()
         .enable_h264(true)
         .build(Instant::now());
 
-    if let Ok(host) = Candidate::host(local_addr, "udp") {
-        rtc.add_local_candidate(host);
+    // Advertise primary + any additional LAN/VPN/Tailscale IPv4 host candidates.
+    let mut added_ips = Vec::new();
+    for ip in std::iter::once(primary_ip).chain(local_ips.into_iter()) {
+        if added_ips.contains(&ip) {
+            continue;
+        }
+        added_ips.push(ip);
+        let addr = SocketAddr::new(ip, port);
+        if let Ok(host) = Candidate::host(addr, "udp") {
+            rtc.add_local_candidate(host);
+        }
     }
+    eprintln!("p2p: host candidates={added_ips:?} port={port}");
     if let Some(srflx) = discover_stun_srflx(&socket) {
         eprintln!("p2p: stun srflx={srflx} base={local_addr}");
         if let Ok(cand) = Candidate::server_reflexive(srflx, local_addr, "udp") {
             rtc.add_local_candidate(cand);
         }
     } else {
-        eprintln!("p2p: stun discovery failed; using host candidate {local_addr}");
+        eprintln!("p2p: stun discovery failed; using host candidates only");
     }
 
     let answer = rtc
@@ -498,9 +539,67 @@ fn select_local_ipv4() -> Option<IpAddr> {
     }
 }
 
+fn is_usable_host_ipv4(ip: Ipv4Addr) -> bool {
+    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() && !ip.is_multicast()
+}
+
+#[cfg(target_os = "windows")]
+fn enumerate_local_ipv4s() -> Vec<IpAddr> {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MibIpAddrRow {
+        dw_addr: u32,
+        dw_index: u32,
+        dw_mask: u32,
+        dw_bcast_addr: u32,
+        dw_reasm_size: u32,
+        unused1: u16,
+        w_type: u16,
+    }
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetIpAddrTable(p_ip_addr_table: *mut u8, pdw_size: *mut u32, b_order: i32) -> u32;
+    }
+
+    let mut size: u32 = 0;
+    unsafe {
+        GetIpAddrTable(std::ptr::null_mut(), &mut size, 0);
+    }
+    if size == 0 || size > 64 * 1024 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; size as usize];
+    let rc = unsafe { GetIpAddrTable(buf.as_mut_ptr(), &mut size, 0) };
+    if rc != 0 || buf.len() < 4 {
+        return Vec::new();
+    }
+    let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let row_size = std::mem::size_of::<MibIpAddrRow>();
+    let mut out = Vec::new();
+    for i in 0..count {
+        let off = 4 + i * row_size;
+        if off + row_size > buf.len() {
+            break;
+        }
+        let row = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(off) as *const MibIpAddrRow) };
+        let ip = Ipv4Addr::from(row.dw_addr.to_ne_bytes());
+        if is_usable_host_ipv4(ip) {
+            let addr = IpAddr::V4(ip);
+            if !out.contains(&addr) {
+                out.push(addr);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "windows"))]
+fn enumerate_local_ipv4s() -> Vec<IpAddr> {
+    Vec::new()
+}
+
 fn discover_stun_srflx(socket: &UdpSocket) -> Option<SocketAddr> {
     let old_timeout = socket.read_timeout().ok().flatten();
-    let _ = socket.set_read_timeout(Some(Duration::from_millis(700)));
     let mut tid = [0u8; 12];
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -510,23 +609,43 @@ fn discover_stun_srflx(socket: &UdpSocket) -> Option<SocketAddr> {
         *b = ((nanos >> ((i % 8) * 8)) as u8).wrapping_add(i as u8 * 37);
     }
     let req = build_stun_binding_request(&tid);
-    let mut buf = [0u8; 512];
-    let mut found = None;
+
+    // Send binding requests to all STUN servers concurrently and take the
+    // first valid response (faster answer latency + better reachability).
+    let mut sent = 0usize;
     for server in STUN_SERVERS {
         let Ok(addrs) = server.to_socket_addrs() else {
             continue;
         };
-        let Some(addr) = addrs.into_iter().find(|a| a.is_ipv4()) else {
-            continue;
-        };
-        if socket.send_to(&req, addr).is_err() {
-            continue;
-        }
-        if let Ok((n, _)) = socket.recv_from(&mut buf) {
-            if let Some(mapped) = parse_stun_binding_response(&buf[..n], &tid) {
-                found = Some(mapped);
-                break;
+        if let Some(addr) = addrs.into_iter().find(|a| a.is_ipv4()) {
+            if socket.send_to(&req, addr).is_ok() {
+                sent += 1;
             }
+        }
+    }
+    if sent == 0 {
+        let _ = socket.set_read_timeout(old_timeout);
+        return None;
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(900);
+    let mut buf = [0u8; 512];
+    let mut found = None;
+    while Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let _ = socket.set_read_timeout(Some(rem.min(Duration::from_millis(250))));
+        match socket.recv_from(&mut buf) {
+            Ok((n, _)) => {
+                if let Some(mapped) = parse_stun_binding_response(&buf[..n], &tid) {
+                    found = Some(mapped);
+                    break;
+                }
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
+            Err(_) => break,
         }
     }
     let _ = socket.set_read_timeout(old_timeout);

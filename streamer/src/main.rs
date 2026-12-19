@@ -646,6 +646,7 @@ mod windows {
         let mut capture_ms_total: u64 = 0;
         let mut last_frames: u64 = 0;
         let mut repeat_counter: u32 = 0;
+        let mut last_idr_nudge = Instant::now() - Duration::from_secs(1);
 
         loop {
             // Drain control commands without blocking capture.
@@ -765,7 +766,9 @@ mod windows {
                 }));
             }
             // Honor PLI/FIR or viewer-requested keyframe nudge (QSV emits IDR on set_quality).
-            if p2p.take_keyframe_request() {
+            // Cooldown prevents PLI bursts from spamming keyframes and spiking bandwidth.
+            if p2p.take_keyframe_request() && last_idr_nudge.elapsed() >= Duration::from_millis(250) {
+                last_idr_nudge = Instant::now();
                 let ratio = qos.state.bitrate_kbps as f32 / base.max(1) as f32;
                 let _ = encoder.set_quality(ratio);
             }
@@ -1165,7 +1168,7 @@ mod windows {
                     width: w,
                     height: h,
                     quality,
-                    keyframe_interval: Some(30),
+                    keyframe_interval: Some(90),
                 });
                 let enc = Encoder::new(cfg, false)
                     .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
@@ -1197,7 +1200,7 @@ mod windows {
                         height: h,
                         quality,
                         feature,
-                        keyframe_interval: Some(30),
+                        keyframe_interval: Some(90),
                     });
                     match Encoder::new(cfg, false) {
                         Ok(enc) => return Ok((enc, name)),
@@ -1219,7 +1222,7 @@ mod windows {
                     width: w,
                     height: h,
                     quality,
-                    keyframe_interval: Some(30),
+                    keyframe_interval: Some(90),
                 });
                 match Encoder::new(cfg, false) {
                     Ok(enc) => return Ok((enc, name)),

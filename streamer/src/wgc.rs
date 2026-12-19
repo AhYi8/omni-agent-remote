@@ -187,7 +187,7 @@ mod imp {
         /// if no new frame arrived before `timeout`.
         pub fn grab(&mut self, timeout: Duration) -> anyhow::Result<Option<(&[u8], usize, usize, usize)>> {
             let deadline = Instant::now() + timeout;
-            let frame = loop {
+            let mut frame = loop {
                 match self.frame_pool.TryGetNextFrame() {
                     Ok(f) => break f,
                     Err(_) => {
@@ -198,6 +198,12 @@ mod imp {
                     }
                 }
             };
+            // Always prefer the newest frame if the pool buffered another one
+            // while encoding; drops stale frame latency (16-33ms).
+            while let Ok(newer) = self.frame_pool.TryGetNextFrame() {
+                drop(frame);
+                frame = newer;
+            }
 
             unsafe {
                 let surface = frame
@@ -260,10 +266,14 @@ mod imp {
                 let pitch = mapped.RowPitch as usize;
                 self.bgra.resize(row_bytes * h, 0);
                 let src_ptr = mapped.pData as *const u8;
-                for y in 0..h {
-                    let s = src_ptr.add(y * pitch);
-                    let d = self.bgra.as_mut_ptr().add(y * row_bytes);
-                    std::ptr::copy_nonoverlapping(s, d, row_bytes);
+                if pitch == row_bytes {
+                    std::ptr::copy_nonoverlapping(src_ptr, self.bgra.as_mut_ptr(), row_bytes * h);
+                } else {
+                    for y in 0..h {
+                        let s = src_ptr.add(y * pitch);
+                        let d = self.bgra.as_mut_ptr().add(y * row_bytes);
+                        std::ptr::copy_nonoverlapping(s, d, row_bytes);
+                    }
                 }
                 self.context.Unmap(&dst_res, 0);
 
