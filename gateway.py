@@ -2830,6 +2830,32 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                 self._send_json(200, {"ok": True,
                                       "tier": out.get("tier"),
                                       "transport": out.get("transport")})
+            elif path == "/admin/api/remote/webrtc_offer" and method == "POST":
+                rec = remote.get(body.get("session_id", ""))
+                if rec is None:
+                    self._send_json(404, {"error": "会话不存在或已过期"})
+                    return
+                sdp = str(body.get("sdp", ""))
+                if not sdp or len(sdp) > 65536:
+                    self._send_json(400, {"error": "bad sdp"})
+                    return
+                if registry is None:
+                    self._send_json(503, {"error": "agent hosts not enabled"})
+                    return
+                _, agent = registry.agent_for_name(rec["host"])
+                if agent is None:
+                    self._send_json(409, {"error": "设备离线"})
+                    return
+                try:
+                    out = agent.call("webrtc_offer", {"sdp": sdp},
+                                     timeout=15) or {}
+                except Exception as e:
+                    self._send_json(502, {"error": f"webrtc offer failed: {e}"})
+                    return
+                if not out.get("ok") or not out.get("sdp"):
+                    self._send_json(502, {"error": str(out.get("error") or "no answer")})
+                    return
+                self._send_json(200, {"ok": True, "sdp": out["sdp"]})
             elif path == "/admin/api/remote/input" and method == "POST":
                 rec = remote.get(body.get("session_id", ""))
                 if rec is None:

@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.6.9'
+$script:ClientVersion = '0.6.10'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -489,6 +489,9 @@ function Handle-Request {
             }
             'stream_feedback' {
                 $result = Invoke-StreamFeedback $Msg.params
+            }
+            'webrtc_offer' {
+                $result = Invoke-WebRtcOffer $Msg.params
             }
             'get_config' {
                 $c = $script:Config
@@ -1046,7 +1049,8 @@ function Start-NativeStream {
         Encoder = ''; Transport = ''; Channel = $Channel
         RealW = $RealW; RealH = $RealH
         StreamW = $fixed[0]; StreamH = $fixed[1]
-        Fps = $startFps; Kbps = $startKbps })
+        Fps = $startFps; Kbps = $startKbps
+        WebRtcAnswer = ''; WebRtcError = '' })
     foreach ($stream in @('StandardOutput', 'StandardError')) {
         $job = {
             param($Reader, $S, $LogPath)
@@ -1069,6 +1073,10 @@ function Start-NativeStream {
                         $S.Error = "$($j.message)"
                     } elseif ($j.event -in 'qos', 'status') {
                         $S.Fps = [int]$j.fps; $S.Kbps = [int]$j.bitrate_kbps
+                    } elseif ($j.event -eq 'webrtc_answer') {
+                        $S.WebRtcAnswer = "$($j.sdp)"
+                    } elseif ($j.event -eq 'webrtc_error') {
+                        $S.WebRtcError = "$($j.error)"
                     }
                 } catch {}
             }
@@ -1393,6 +1401,38 @@ function Invoke-StreamFeedback {
         $act, $Params.lag_ms, $s.Tier, $s.Transport)
     return [ordered]@{ ok = $true; streaming = $true; tier = $s.Tier
                        transport = $s.Transport }
+}
+
+function Invoke-WebRtcOffer {
+    param($Params)
+    $n = $script:NativeStream
+    if (-not $n -or $n.Proc.HasExited) {
+        return [ordered]@{ ok = $false; error = 'native streamer not running' }
+    }
+    $sdp = "$($Params.sdp)"
+    if (-not $sdp) {
+        return [ordered]@{ ok = $false; error = 'empty sdp' }
+    }
+    $n.WebRtcAnswer = ''
+    $n.WebRtcError = ''
+    $json = @{ cmd = 'webrtc_offer'; sdp = $sdp } | ConvertTo-Json -Compress
+    if (-not (Send-StreamerCmd $json)) {
+        return [ordered]@{ ok = $false; error = 'stdin write failed' }
+    }
+    $deadline = (Get-Date).AddSeconds(9)
+    while ((Get-Date) -lt $deadline) {
+        if ($n.WebRtcAnswer) {
+            return [ordered]@{ ok = $true; sdp = $n.WebRtcAnswer }
+        }
+        if ($n.WebRtcError) {
+            return [ordered]@{ ok = $false; error = $n.WebRtcError }
+        }
+        if ($n.Proc.HasExited) {
+            return [ordered]@{ ok = $false; error = 'streamer exited' }
+        }
+        Start-Sleep -Milliseconds 50
+    }
+    return [ordered]@{ ok = $false; error = 'webrtc answer timeout' }
 }
 
 function Invoke-StopStream {
