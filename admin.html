@@ -294,6 +294,12 @@ background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);color:#e
             <div class="cc-grid" style="margin-top:6px">
               <button type="button" class="cc-btn" onclick="remoteSendClipboard()">发送到远端</button>
               <button type="button" class="cc-btn" onclick="remotePasteLocalClipboard()">读取本机并发送</button>
+              <button type="button" class="cc-btn" onclick="$('ccClipImgFile').click()">发送图片</button>
+              <button type="button" class="cc-btn" onclick="remoteCopySyncedImg()">复制同步图</button>
+            </div>
+            <input id="ccClipImgFile" type="file" accept="image/*" style="display:none" onchange="remoteSendClipboardImage(this.files[0]);this.value=''">
+            <div id="ccClipImgWrap" style="display:none;margin-top:6px;text-align:center">
+              <img id="ccClipImgPreview" style="max-width:100%;max-height:110px;border-radius:6px;border:1px solid rgba(255,255,255,.15)" alt="剪贴板图片">
             </div>
           </div>
           <div class="cc-sec" id="ccMonitorsSec" style="display:none">
@@ -1083,6 +1089,84 @@ function remoteTogglePowerSave(){
     toast(next ? '已开启智能节能降帧' : '已关闭智能节能降帧');
   }
 }
+let remoteSyncedImgUrl = '';
+function remoteShowSyncedImg(b64){
+  const img = $('ccClipImgPreview'), wrap = $('ccClipImgWrap');
+  if(!img || !wrap || !b64) return;
+  remoteSyncedImgUrl = 'data:image/bmp;base64,' + b64;
+  img.src = remoteSyncedImgUrl;
+  wrap.style.display = '';
+  toast('已同步远端剪贴板图片');
+}
+async function remoteCopySyncedImg(){
+  if(!remoteSyncedImgUrl){ toast('还没有同步到远端图片'); return; }
+  try{
+    const img = $('ccClipImgPreview');
+    const c = document.createElement('canvas');
+    c.width = img.naturalWidth; c.height = img.naturalHeight;
+    c.getContext('2d').drawImage(img, 0, 0);
+    const blob = await new Promise(res => c.toBlob(res, 'image/png'));
+    if(blob && navigator.clipboard && navigator.clipboard.write && window.ClipboardItem){
+      await navigator.clipboard.write([new ClipboardItem({'image/png': blob})]);
+      toast('已复制图片到本机剪贴板');
+      return;
+    }
+  }catch(e){}
+  const a = document.createElement('a');
+  a.download = 'clipboard.bmp'; a.href = remoteSyncedImgUrl; a.click();
+  toast('浏览器不支持直接写入图片，已改为下载');
+}
+function remoteSendClipboardImage(file){
+  if(!file) return;
+  if(!(remote && remote.p2pDc && remote.p2pDc.readyState === 'open')){
+    toast('需要 P2P 直连后才能同步图片'); return;
+  }
+  const reader = new FileReader();
+  reader.onload = ()=>{
+    const img = new Image();
+    img.onload = ()=>{
+      const maxW = 1920;
+      let w = img.width, h = img.height;
+      if(w > maxW){ h = Math.round(h * maxW / w); w = maxW; }
+      const c = document.createElement('canvas');
+      c.width = w; c.height = h;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(img, 0, 0, w, h);
+      const idata = ctx.getImageData(0, 0, w, h).data;
+      const dib = new Uint8Array(40 + w * h * 4);
+      const dv = new DataView(dib.buffer);
+      dv.setUint32(0, 40, true);
+      dv.setInt32(4, w, true);
+      dv.setInt32(8, h, true);
+      dv.setUint16(12, 1, true);
+      dv.setUint16(14, 32, true);
+      dv.setUint32(20, w * h * 4, true);
+      for(let y = 0; y < h; y++){
+        const srcRow = (h - 1 - y) * w * 4;
+        const dstRow = 40 + y * w * 4;
+        for(let x = 0; x < w; x++){
+          const s = srcRow + x * 4, d = dstRow + x * 4;
+          dib[d] = idata[s+2]; dib[d+1] = idata[s+1]; dib[d+2] = idata[s]; dib[d+3] = idata[s+3];
+        }
+      }
+      let bin = '';
+      for(let i = 0; i < dib.length; i += 8192){
+        bin += String.fromCharCode.apply(null, dib.subarray(i, i + 8192));
+      }
+      const b64 = btoa(bin);
+      const id = Date.now() & 0xfffffff;
+      const dc = remote.p2pDc;
+      dc.send(JSON.stringify({type:'clip_img_start', id, total:b64.length}));
+      for(let i = 0; i < b64.length; i += 24576){
+        dc.send(JSON.stringify({type:'clip_img_chunk', id, data:b64.slice(i, i + 24576)}));
+      }
+      dc.send(JSON.stringify({type:'clip_img_end', id}));
+      toast('已发送图片到远端剪贴板（'+w+'×'+h+'）');
+    };
+    img.src = reader.result;
+  };
+  reader.readAsDataURL(file);
+}
 function remoteRenderMonitors(list, activeIdx){
   const sec = $('ccMonitorsSec');
   const grid = $('ccMonitorsGrid');
@@ -1558,6 +1642,14 @@ async function remoteTryP2p(){
             navigator.clipboard.writeText(msg.text).catch(()=>{});
           }
           toast('已同步远端剪贴板（'+msg.text.length+' 字）');
+        } else if(msg && msg.type === 'clip_img_start'){
+          cur._clipImg = {id:msg.id, chunks:[]};
+        } else if(msg && msg.type === 'clip_img_chunk' && cur._clipImg && cur._clipImg.id === msg.id){
+          cur._clipImg.chunks.push(msg.data || '');
+        } else if(msg && msg.type === 'clip_img_end' && cur._clipImg && cur._clipImg.id === msg.id){
+          const b64 = cur._clipImg.chunks.join('');
+          cur._clipImg = null;
+          remoteShowSyncedImg(b64);
         } else if(msg && msg.type === 'monitors' && Array.isArray(msg.list)){
           remoteRenderMonitors(msg.list, msg.active || 0);
         } else if(msg && msg.type === 'notice' && msg.message){

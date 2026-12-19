@@ -73,6 +73,17 @@ enum DcEnvelope {
     Clipboard {
         text: String,
     },
+    ClipImgStart {
+        id: u32,
+        total: usize,
+    },
+    ClipImgChunk {
+        id: u32,
+        data: String,
+    },
+    ClipImgEnd {
+        id: u32,
+    },
     Monitor {
         index: usize,
     },
@@ -94,6 +105,9 @@ enum DcAction {
     },
     Privacy(bool),
     Clipboard(String),
+    ClipImgStart { id: u32, total: usize },
+    ClipImgChunk { id: u32, data: String },
+    ClipImgEnd { id: u32 },
     Monitor(usize),
     Action(String),
     Unknown,
@@ -121,6 +135,9 @@ fn parse_dc_message(data: &[u8]) -> DcAction {
             },
             DcEnvelope::Privacy { enabled } => DcAction::Privacy(enabled),
             DcEnvelope::Clipboard { text } => DcAction::Clipboard(text),
+            DcEnvelope::ClipImgStart { id, total } => DcAction::ClipImgStart { id, total },
+            DcEnvelope::ClipImgChunk { id, data } => DcAction::ClipImgChunk { id, data },
+            DcEnvelope::ClipImgEnd { id } => DcAction::ClipImgEnd { id },
             DcEnvelope::Monitor { index } => DcAction::Monitor(index),
             DcEnvelope::Action { name } => DcAction::Action(name),
         };
@@ -254,6 +271,10 @@ fn run_loop(
     let mut last_clip_poll = Instant::now();
     let mut last_clip_seq: u32 = crate::clipboard::sequence_number();
     let mut last_clip_text: String = String::new();
+    let mut last_clip_img_hash: u64 = 0;
+    let mut out_img_id: u32 = 1;
+    let mut in_img_id: u32 = 0;
+    let mut in_img_b64 = String::new();
 
     loop {
         // Handle pending offers.
@@ -327,7 +348,7 @@ fn run_loop(
                         }
                     }
                 }
-                // Sync host Unicode text clipboard changes to browser (~400ms poll, 1 syscall when idle).
+                // Sync host Unicode text or image clipboard changes to browser (~400ms poll, 1 syscall when idle).
                 if last_clip_poll.elapsed() >= Duration::from_millis(400) {
                     last_clip_poll = Instant::now();
                     let seq = crate::clipboard::sequence_number();
@@ -339,6 +360,26 @@ fn run_loop(
                                 if let Some(mut ch) = sess.rtc.channel(id) {
                                     let msg = serde_json::json!({"type":"clipboard","text":text}).to_string();
                                     let _ = ch.write(false, msg.as_bytes());
+                                }
+                            }
+                        } else if let Some(bmp) = crate::clipboard::get_image_bmp() {
+                            let hval = crate::sample_frame_hash(&bmp);
+                            if hval != last_clip_img_hash {
+                                last_clip_img_hash = hval;
+                                use base64::Engine;
+                                let b64 = base64::engine::general_purpose::STANDARD.encode(&bmp);
+                                let img_id = out_img_id;
+                                out_img_id = out_img_id.wrapping_add(1).max(1);
+                                if let Some(mut ch) = sess.rtc.channel(id) {
+                                    let start = serde_json::json!({"type":"clip_img_start","id":img_id,"total":b64.len()}).to_string();
+                                    let _ = ch.write(false, start.as_bytes());
+                                    for chunk in b64.as_bytes().chunks(24 * 1024) {
+                                        let s = std::str::from_utf8(chunk).unwrap_or("");
+                                        let msg = serde_json::json!({"type":"clip_img_chunk","id":img_id,"data":s}).to_string();
+                                        let _ = ch.write(false, msg.as_bytes());
+                                    }
+                                    let end = serde_json::json!({"type":"clip_img_end","id":img_id}).to_string();
+                                    let _ = ch.write(false, end.as_bytes());
                                 }
                             }
                         }
@@ -443,6 +484,31 @@ fn run_loop(
                             if crate::clipboard::set_text(&text) {
                                 last_clip_seq = crate::clipboard::sequence_number();
                                 last_clip_text = text;
+                            }
+                        }
+                        DcAction::ClipImgStart { id, total } => {
+                            if total <= 12 * 1024 * 1024 {
+                                in_img_id = id;
+                                in_img_b64.clear();
+                                in_img_b64.reserve(total.min(4 * 1024 * 1024));
+                            }
+                        }
+                        DcAction::ClipImgChunk { id, data } => {
+                            if id == in_img_id && in_img_b64.len() + data.len() <= 12 * 1024 * 1024 {
+                                in_img_b64.push_str(&data);
+                            }
+                        }
+                        DcAction::ClipImgEnd { id } => {
+                            if id == in_img_id && !in_img_b64.is_empty() {
+                                use base64::Engine;
+                                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&in_img_b64) {
+                                    if crate::clipboard::set_image_dib(&bytes) {
+                                        last_clip_seq = crate::clipboard::sequence_number();
+                                        last_clip_img_hash = crate::sample_frame_hash(&bytes);
+                                    }
+                                }
+                                in_img_b64.clear();
+                                in_img_id = 0;
                             }
                         }
                         DcAction::Monitor(index) => {

@@ -5,9 +5,11 @@
 mod imp {
     use std::ffi::c_void;
 
+    const CF_DIB: u32 = 8;
     const CF_UNICODETEXT: u32 = 13;
     const GMEM_MOVEABLE: u32 = 0x0002;
     const MAX_TEXT_BYTES: usize = 64 * 1024;
+    const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
     #[link(name = "user32")]
     extern "system" {
@@ -100,10 +102,111 @@ mod imp {
             true
         }
     }
+
+    pub fn get_image_bmp() -> Option<Vec<u8>> {
+        unsafe {
+            if OpenClipboard(0) == 0 {
+                return None;
+            }
+            let h = GetClipboardData(CF_DIB);
+            if h == 0 {
+                let _ = CloseClipboard();
+                return None;
+            }
+            let size_bytes = GlobalSize(h);
+            let result = if size_bytes < 40 || size_bytes > MAX_IMAGE_BYTES {
+                None
+            } else {
+                let ptr = GlobalLock(h) as *const u8;
+                let r = if ptr.is_null() {
+                    None
+                } else {
+                    let dib = std::slice::from_raw_parts(ptr, size_bytes);
+                    super::dib_to_bmp(dib)
+                };
+                let _ = GlobalUnlock(h);
+                r
+            };
+            let _ = CloseClipboard();
+            result
+        }
+    }
+
+    pub fn set_image_dib(data: &[u8]) -> bool {
+        let dib = if data.len() > 14 && &data[0..2] == b"BM" {
+            &data[14..]
+        } else {
+            data
+        };
+        if dib.len() < 40 || dib.len() > MAX_IMAGE_BYTES {
+            return false;
+        }
+        unsafe {
+            if OpenClipboard(0) == 0 {
+                return false;
+            }
+            let _ = EmptyClipboard();
+            let h = GlobalAlloc(GMEM_MOVEABLE, dib.len());
+            if h == 0 {
+                let _ = CloseClipboard();
+                return false;
+            }
+            let ptr = GlobalLock(h) as *mut u8;
+            if ptr.is_null() {
+                let _ = GlobalFree(h);
+                let _ = CloseClipboard();
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, dib.len());
+            let _ = GlobalUnlock(h);
+            let res = SetClipboardData(CF_DIB, h);
+            let _ = CloseClipboard();
+            if res == 0 {
+                let _ = GlobalFree(h);
+                return false;
+            }
+            true
+        }
+    }
+}
+
+/// Convert a Windows CF_DIB buffer into a complete BMP file by prepending
+/// the 14-byte BITMAPFILEHEADER with accurate pixel data offset.
+pub fn dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let bi_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]) as usize;
+    if bi_size < 40 || bi_size > dib.len() {
+        return None;
+    }
+    let bit_count = u16::from_le_bytes([dib[14], dib[15]]) as usize;
+    let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
+    let clr_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]) as usize;
+    let palette_entries = if clr_used > 0 {
+        clr_used
+    } else if bit_count <= 8 && bit_count > 0 {
+        1usize << bit_count
+    } else {
+        0
+    };
+    let mask_bytes = if bi_size == 40 && compression == 3 { 12 } else { 0 };
+    let off_bits = 14 + bi_size + palette_entries * 4 + mask_bytes;
+    let file_size = 14 + dib.len();
+    if off_bits > file_size {
+        return None;
+    }
+    let mut out = Vec::with_capacity(file_size);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(file_size as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(off_bits as u32).to_le_bytes());
+    out.extend_from_slice(dib);
+    Some(out)
 }
 
 #[cfg(target_os = "windows")]
-pub use imp::{get_text, sequence_number, set_text};
+pub use imp::{get_image_bmp, get_text, sequence_number, set_image_dib, set_text};
 
 #[cfg(not(target_os = "windows"))]
 #[allow(dead_code)]
@@ -121,4 +224,33 @@ pub fn get_text() -> Option<String> {
 #[allow(dead_code)]
 pub fn set_text(_text: &str) -> bool {
     false
+}
+
+#[cfg(not(target_os = "windows"))]
+#[allow(dead_code)]
+pub fn get_image_bmp() -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+#[allow(dead_code)]
+pub fn set_image_dib(_data: &[u8]) -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dib_to_bmp_header_offsets() {
+        let mut dib = vec![0u8; 40 + 4 * 4]; // 2x2 32-bit
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        let bmp = dib_to_bmp(&dib).unwrap();
+        assert_eq!(&bmp[0..2], b"BM");
+        assert_eq!(u32::from_le_bytes([bmp[2], bmp[3], bmp[4], bmp[5]]), (14 + dib.len()) as u32);
+        assert_eq!(u32::from_le_bytes([bmp[10], bmp[11], bmp[12], bmp[13]]), 54);
+        assert_eq!(bmp.len(), 14 + dib.len());
+    }
 }
