@@ -31,6 +31,7 @@ pub enum P2pControl {
     Config {
         bitrate_kbps: Option<u32>,
         fps: Option<u32>,
+        auto_qos: Option<bool>,
     },
 }
 
@@ -47,6 +48,7 @@ enum DcEnvelope {
     Config {
         bitrate_kbps: Option<u32>,
         fps: Option<u32>,
+        auto_qos: Option<bool>,
     },
 }
 
@@ -57,6 +59,7 @@ enum DcAction {
     Config {
         bitrate_kbps: Option<u32>,
         fps: Option<u32>,
+        auto_qos: Option<bool>,
     },
     Unknown,
 }
@@ -68,7 +71,15 @@ fn parse_dc_message(data: &[u8]) -> DcAction {
             DcEnvelope::Input { events } => DcAction::Input(events),
             DcEnvelope::Ping { t } => DcAction::Ping(t),
             DcEnvelope::ForceIdr => DcAction::ForceIdr,
-            DcEnvelope::Config { bitrate_kbps, fps } => DcAction::Config { bitrate_kbps, fps },
+            DcEnvelope::Config {
+                bitrate_kbps,
+                fps,
+                auto_qos,
+            } => DcAction::Config {
+                bitrate_kbps,
+                fps,
+                auto_qos,
+            },
         };
     }
     // Legacy format: bare JSON array of InputEvent.
@@ -174,6 +185,8 @@ fn run_loop(
 ) {
     let mut session: Option<Session> = None;
     let mut buf = vec![0u8; 2048];
+    let mut last_cursor_poll = Instant::now();
+    let mut last_cursor_shape: &'static str = "";
 
     loop {
         // Handle pending offers.
@@ -181,6 +194,7 @@ fn run_loop(
             Ok(P2pCmd::Offer { sdp, reply }) => {
                 // Replace any previous peer cleanly.
                 session = None;
+                last_cursor_shape = "";
                 conn_flag.store(false, Ordering::Relaxed);
                 match create_session(&sdp) {
                     Ok((sess, answer)) => {
@@ -220,6 +234,20 @@ fn run_loop(
                     let now = Instant::now();
                     if let Some(w) = sess.rtc.writer(mid) {
                         let _ = w.write(pt, now, MediaTime::from_90khz(f.pts_90k), f.data);
+                    }
+                }
+            }
+            // Push remote OS cursor shape over DataChannel only when it changes.
+            if let Some(id) = sess.dc_id {
+                if last_cursor_poll.elapsed() >= Duration::from_millis(40) {
+                    last_cursor_poll = Instant::now();
+                    let shape = crate::cursor::current_cursor_shape();
+                    if shape != last_cursor_shape {
+                        last_cursor_shape = shape;
+                        if let Some(mut ch) = sess.rtc.channel(id) {
+                            let msg = serde_json::json!({"type":"cursor","shape":shape}).to_string();
+                            let _ = ch.write(false, msg.as_bytes());
+                        }
                     }
                 }
             }
@@ -298,8 +326,16 @@ fn run_loop(
                         DcAction::ForceIdr => {
                             kf_flag.store(true, Ordering::Relaxed);
                         }
-                        DcAction::Config { bitrate_kbps, fps } => {
-                            let _ = ctrl_tx.send(P2pControl::Config { bitrate_kbps, fps });
+                        DcAction::Config {
+                            bitrate_kbps,
+                            fps,
+                            auto_qos,
+                        } => {
+                            let _ = ctrl_tx.send(P2pControl::Config {
+                                bitrate_kbps,
+                                fps,
+                                auto_qos,
+                            });
                         }
                         DcAction::Unknown => {}
                     },
@@ -544,7 +580,7 @@ mod tests {
         ));
         assert!(matches!(
             parse_dc_message(br#"{"type":"config","bitrate_kbps":1200,"fps":30}"#),
-            DcAction::Config { bitrate_kbps: Some(1200), fps: Some(30) }
+            DcAction::Config { bitrate_kbps: Some(1200), fps: Some(30), auto_qos: None }
         ));
     }
 }

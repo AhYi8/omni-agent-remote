@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.6.11'
+$script:ClientVersion = '0.6.12'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -1032,13 +1032,13 @@ function Start-NativeStream {
     }
     $fixed = Get-FixedStreamSize 'h264_qsv' $RealW $RealH
     $startFps = $(if ($Channel -eq 'relay443') { 15 } else { 30 })
-    $startKbps = $(if ($Channel -eq 'relay443') { 600 } else { 1000 })
+    $startKbps = $(if ($Channel -eq 'relay443') { 600 } else { 2500 })
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = $exe
     $tcpArg = if ($Channel -eq 'relay443') { ' --tcp' } else { '' }
     $psi.Arguments = ('--rtsp-url "{0}" --width {1} --height {2} ' +
-        '--fps {3} --bitrate-kbps {4} --max-bitrate-kbps 1800 ' +
-        '--max-fps 30{5}') -f $RtspUrl, $fixed[0], $fixed[1], $startFps, $startKbps, $tcpArg
+        '--fps {3} --bitrate-kbps {4} --max-bitrate-kbps 12000 ' +
+        '--max-fps 60{5}') -f $RtspUrl, $fixed[0], $fixed[1], $startFps, $startKbps, $tcpArg
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardInput = $true
@@ -1076,6 +1076,9 @@ function Start-NativeStream {
                         $S.Error = "$($j.message)"
                     } elseif ($j.event -in 'qos', 'status') {
                         $S.Fps = [int]$j.fps; $S.Kbps = [int]$j.bitrate_kbps
+                        if ([int]$j.enc_w -gt 0 -and [int]$j.enc_h -gt 0) {
+                            $S.StreamW = [int]$j.enc_w; $S.StreamH = [int]$j.enc_h
+                        }
                     } elseif ($j.event -eq 'webrtc_answer') {
                         $S.WebRtcAnswer = "$($j.sdp)"
                     } elseif ($j.event -eq 'webrtc_error') {
@@ -1447,9 +1450,14 @@ function Invoke-StreamSet {
     $cmd = @{ cmd = 'set' }
     if ($null -ne $Params.bitrate_kbps) {
         $cmd['bitrate_kbps'] = [int]$Params.bitrate_kbps
+        $n.Kbps = [int]$Params.bitrate_kbps
     }
     if ($null -ne $Params.fps) {
         $cmd['fps'] = [int]$Params.fps
+        $n.Fps = [int]$Params.fps
+    }
+    if ($null -ne $Params.auto_qos) {
+        $cmd['auto_qos'] = [bool]$Params.auto_qos
     }
     $json = $cmd | ConvertTo-Json -Compress
     if (-not (Send-StreamerCmd $json)) {

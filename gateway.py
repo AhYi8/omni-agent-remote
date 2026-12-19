@@ -2881,6 +2881,8 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                     except (TypeError, ValueError):
                         self._send_json(400, {"error": "bad fps"})
                         return
+                if body.get("auto_qos") is not None:
+                    params["auto_qos"] = bool(body["auto_qos"])
                 try:
                     out = agent.call("stream_set", params, timeout=10) or {}
                 except Exception as e:

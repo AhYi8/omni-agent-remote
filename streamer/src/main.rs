@@ -16,6 +16,7 @@
 //!   {"cmd":"input","events":[{...}]}       enigo key/mouse injection
 //!   {"cmd":"stop"}
 
+mod cursor;
 mod qos;
 mod rtsp;
 #[cfg(target_os = "windows")]
@@ -35,6 +36,7 @@ enum Command {
     Set {
         bitrate_kbps: Option<u32>,
         fps: Option<u32>,
+        auto_qos: Option<bool>,
     },
     Input {
         events: Vec<InputEvent>,
@@ -78,7 +80,7 @@ fn parse_args() -> anyhow::Result<Args> {
         max_width: 1920,
         fps: 15,
         bitrate_kbps: 800,
-        max_bitrate_kbps: 2500,
+        max_bitrate_kbps: 12000,
         max_fps: 60,
         prefer_udp: true,
     };
@@ -644,8 +646,12 @@ mod windows {
                             apply_qos(&mut encoder, base, s);
                         }
                     }
-                    Ok(Command::Set { bitrate_kbps, fps }) => {
-                        let s = qos.set(bitrate_kbps, fps);
+                    Ok(Command::Set {
+                        bitrate_kbps,
+                        fps,
+                        auto_qos,
+                    }) => {
+                        let s = qos.set_manual(bitrate_kbps, fps, auto_qos);
                         apply_qos(&mut encoder, base, s);
                     }
                     Ok(Command::Input { events }) => {
@@ -670,8 +676,12 @@ mod windows {
             // Drain fast P2P DataChannel control updates.
             while let Ok(ctrl) = p2p_ctrl_rx.try_recv() {
                 match ctrl {
-                    super::p2p::P2pControl::Config { bitrate_kbps, fps } => {
-                        let s = qos.set(bitrate_kbps, fps);
+                    super::p2p::P2pControl::Config {
+                        bitrate_kbps,
+                        fps,
+                        auto_qos,
+                    } => {
+                        let s = qos.set_manual(bitrate_kbps, fps, auto_qos);
                         apply_qos(&mut encoder, base, s);
                     }
                 }
