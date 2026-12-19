@@ -16,7 +16,9 @@
 //!   {"cmd":"input","events":[{...}]}       enigo key/mouse injection
 //!   {"cmd":"stop"}
 
+mod clipboard;
 mod cursor;
+mod privacy;
 mod qos;
 mod rtsp;
 mod scale;
@@ -47,6 +49,9 @@ enum Command {
     },
     WebrtcOffer {
         sdp: String,
+    },
+    Privacy {
+        enabled: bool,
     },
     Stop,
 }
@@ -585,6 +590,8 @@ mod windows {
         let mut wgc: Option<super::wgc::WgcCapturer> = None;
         let mut capture_mode: &'static str = "dxgi";
         let mut cur_max_width: usize = args.max_width as usize;
+        let mut privacy = super::privacy::PrivacyScreen::new();
+        let mut privacy_p2p_active = false;
         let mut qos = qos::Qos::new(
             args.bitrate_kbps,
             args.fps,
@@ -694,6 +701,14 @@ mod windows {
                             "error": format!("{e:#}"),
                         })),
                     },
+                    Ok(Command::Privacy { enabled }) => {
+                        privacy_p2p_active = false;
+                        privacy.set_enabled(enabled);
+                        status(serde_json::json!({
+                            "event": "privacy",
+                            "enabled": privacy.is_enabled(),
+                        }));
+                    }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => { eprintln!("control channel closed"); return Ok(()); }
                 }
@@ -730,7 +745,24 @@ mod windows {
                         }
                         apply_qos(&mut encoder, base, w, h, s);
                     }
+                    super::p2p::P2pControl::Privacy { enabled } => {
+                        privacy_p2p_active = enabled;
+                        privacy.set_enabled(enabled);
+                        status(serde_json::json!({
+                            "event": "privacy",
+                            "enabled": privacy.is_enabled(),
+                        }));
+                    }
                 }
+            }
+            // Safety: auto-disable privacy screen if the P2P viewer disconnects.
+            if privacy_p2p_active && !p2p.is_connected() {
+                privacy_p2p_active = false;
+                privacy.disable();
+                status(serde_json::json!({
+                    "event": "privacy",
+                    "enabled": false,
+                }));
             }
             // Honor PLI/FIR or viewer-requested keyframe nudge (QSV emits IDR on set_quality).
             if p2p.take_keyframe_request() {
@@ -1028,6 +1060,7 @@ mod windows {
                         publisher.as_ref().map(|p| p.transport_name()).unwrap_or("reconnecting")
                     },
                     "p2p": p2p.is_connected(),
+                    "privacy": privacy.is_enabled(),
                     "capture": capture_mode,
                     "enc_w": w, "enc_h": h,
                     "avg_capture_ms": if captured + would_block > 0 {

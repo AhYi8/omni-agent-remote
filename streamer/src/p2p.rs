@@ -34,6 +34,9 @@ pub enum P2pControl {
         auto_qos: Option<bool>,
         max_width: Option<u32>,
     },
+    Privacy {
+        enabled: bool,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -52,6 +55,12 @@ enum DcEnvelope {
         auto_qos: Option<bool>,
         max_width: Option<u32>,
     },
+    Privacy {
+        enabled: bool,
+    },
+    Clipboard {
+        text: String,
+    },
 }
 
 enum DcAction {
@@ -64,6 +73,8 @@ enum DcAction {
         auto_qos: Option<bool>,
         max_width: Option<u32>,
     },
+    Privacy(bool),
+    Clipboard(String),
     Unknown,
 }
 
@@ -85,6 +96,8 @@ fn parse_dc_message(data: &[u8]) -> DcAction {
                 auto_qos,
                 max_width,
             },
+            DcEnvelope::Privacy { enabled } => DcAction::Privacy(enabled),
+            DcEnvelope::Clipboard { text } => DcAction::Clipboard(text),
         };
     }
     // Legacy format: bare JSON array of InputEvent.
@@ -192,6 +205,9 @@ fn run_loop(
     let mut buf = vec![0u8; 2048];
     let mut last_cursor_poll = Instant::now();
     let mut last_cursor_shape: &'static str = "";
+    let mut last_clip_poll = Instant::now();
+    let mut last_clip_seq: u32 = crate::clipboard::sequence_number();
+    let mut last_clip_text: String = String::new();
 
     loop {
         // Handle pending offers.
@@ -252,6 +268,23 @@ fn run_loop(
                         if let Some(mut ch) = sess.rtc.channel(id) {
                             let msg = serde_json::json!({"type":"cursor","shape":shape}).to_string();
                             let _ = ch.write(false, msg.as_bytes());
+                        }
+                    }
+                }
+                // Sync host Unicode text clipboard changes to browser (~400ms poll, 1 syscall when idle).
+                if last_clip_poll.elapsed() >= Duration::from_millis(400) {
+                    last_clip_poll = Instant::now();
+                    let seq = crate::clipboard::sequence_number();
+                    if seq != last_clip_seq {
+                        last_clip_seq = seq;
+                        if let Some(text) = crate::clipboard::get_text() {
+                            if text != last_clip_text {
+                                last_clip_text = text.clone();
+                                if let Some(mut ch) = sess.rtc.channel(id) {
+                                    let msg = serde_json::json!({"type":"clipboard","text":text}).to_string();
+                                    let _ = ch.write(false, msg.as_bytes());
+                                }
+                            }
                         }
                     }
                 }
@@ -343,6 +376,15 @@ fn run_loop(
                                 auto_qos,
                                 max_width,
                             });
+                        }
+                        DcAction::Privacy(enabled) => {
+                            let _ = ctrl_tx.send(P2pControl::Privacy { enabled });
+                        }
+                        DcAction::Clipboard(text) => {
+                            if crate::clipboard::set_text(&text) {
+                                last_clip_seq = crate::clipboard::sequence_number();
+                                last_clip_text = text;
+                            }
                         }
                         DcAction::Unknown => {}
                     },
@@ -588,6 +630,14 @@ mod tests {
         assert!(matches!(
             parse_dc_message(br#"{"type":"config","bitrate_kbps":1200,"fps":30}"#),
             DcAction::Config { bitrate_kbps: Some(1200), fps: Some(30), auto_qos: None, max_width: None }
+        ));
+        assert!(matches!(
+            parse_dc_message(br#"{"type":"privacy","enabled":true}"#),
+            DcAction::Privacy(true)
+        ));
+        assert!(matches!(
+            parse_dc_message(br#"{"type":"clipboard","text":"hello"}"#),
+            DcAction::Clipboard(s) if s == "hello"
         ));
     }
 }

@@ -279,6 +279,19 @@ background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);color:#e
             </div>
           </div>
           <div class="cc-sec">
+            <div class="cc-title"><span>隐私屏（防窥）</span><span class="cc-badge off" id="ccPrivacyBadge">已关闭</span></div>
+            <button type="button" class="cc-btn" id="ccPrivacyBtn" style="width:100%" onclick="remoteTogglePrivacy()">开启被控隐私屏</button>
+            <div class="cc-note">开启后被控物理屏显示全黑，远控画面正常可见；断开连接或退出时自动恢复（需 Win10 2004+）。</div>
+          </div>
+          <div class="cc-sec">
+            <div class="cc-title"><span>剪贴板双向同步</span></div>
+            <textarea id="ccClipText" rows="2" placeholder="远端复制会自动同步到这里，也可在此发送文本到远端" style="width:100%;box-sizing:border-box;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.14);border-radius:8px;color:#eef2fa;font-size:11px;padding:6px;resize:vertical"></textarea>
+            <div class="cc-grid" style="margin-top:6px">
+              <button type="button" class="cc-btn" onclick="remoteSendClipboard()">发送到远端</button>
+              <button type="button" class="cc-btn" onclick="remotePasteLocalClipboard()">读取本机并发送</button>
+            </div>
+          </div>
+          <div class="cc-sec">
             <div class="cc-title"><span>实用操作</span></div>
             <div class="cc-grid">
               <button type="button" class="cc-btn" onclick="remoteReleaseAllMods()">释放修饰键</button>
@@ -1066,6 +1079,54 @@ function remoteToggleHudFromCc(){
   if(t){ t.checked = !t.checked; remoteHudVisible(); }
   remoteFocusVideo();
 }
+function remoteSyncPrivacyUi(){
+  const on = !!(remote && remote.privacyOn);
+  const b = $('ccPrivacyBadge'), btn = $('ccPrivacyBtn');
+  if(b){ b.textContent = on ? '已开启' : '已关闭'; b.classList.toggle('off', !on); }
+  if(btn){
+    btn.textContent = on ? '关闭被控隐私屏' : '开启被控隐私屏';
+    btn.classList.toggle('active', on);
+  }
+}
+function remoteTogglePrivacy(){
+  if(!remote || !remote.p2pActive || !remote.p2pDc || remote.p2pDc.readyState !== 'open'){
+    toast('请先建立 P2P 直连后再开启隐私屏'); return;
+  }
+  const next = !remote.privacyOn;
+  try{
+    remote.p2pDc.send(JSON.stringify({type:'privacy', enabled: next}));
+    remote.privacyOn = next;
+    remoteSyncPrivacyUi();
+    toast(next ? '已开启被控隐私屏（断线自动恢复）' : '已关闭被控隐私屏');
+  }catch(_){
+    toast('隐私屏指令发送失败');
+  }
+  remoteFocusVideo();
+}
+function remoteSendClipboard(overrideText){
+  if(!remote || !remote.p2pActive || !remote.p2pDc || remote.p2pDc.readyState !== 'open'){
+    toast('请先建立 P2P 直连'); return;
+  }
+  const ta = $('ccClipText');
+  const text = overrideText !== undefined ? String(overrideText) : (ta ? ta.value : '');
+  if(!text){ toast('没有可发送的文本'); return; }
+  try{
+    remote.p2pDc.send(JSON.stringify({type:'clipboard', text}));
+    toast('已发送到远端剪贴板（'+text.length+' 字）');
+  }catch(_){
+    toast('剪贴板发送失败');
+  }
+  remoteFocusVideo();
+}
+async function remotePasteLocalClipboard(){
+  try{
+    const text = await navigator.clipboard.readText();
+    const ta = $('ccClipText'); if(ta) ta.value = text;
+    remoteSendClipboard(text);
+  }catch(_){
+    toast('浏览器阻止读取剪贴板，请在输入框中手动 Ctrl+V');
+  }
+}
 setTimeout(remoteSyncCcUi, 0);
 function remoteHudVisible(){
   $('remoteHud').style.display =
@@ -1381,6 +1442,13 @@ async function remoteTryP2p(){
             const v = $('remoteVideo');
             if(v) v.style.cursor = msg.shape;
           }
+        } else if(msg && msg.type === 'clipboard' && typeof msg.text === 'string'){
+          const ta = $('ccClipText');
+          if(ta) ta.value = msg.text;
+          if(navigator.clipboard && navigator.clipboard.writeText){
+            navigator.clipboard.writeText(msg.text).catch(()=>{});
+          }
+          toast('已同步远端剪贴板（'+msg.text.length+' 字）');
         }
       }catch(_){}
     };
@@ -1441,6 +1509,8 @@ async function remoteStop(notify=true){
   if(!remote) return;
   remoteReleaseHeldKeys();
   remoteUnlockKeys();
+  remote.privacyOn = false;
+  remoteSyncPrivacyUi();
   const sid = remote.session_id;
   clearInterval(remote.statusTimer);
   clearInterval(remote.stallTimer);
