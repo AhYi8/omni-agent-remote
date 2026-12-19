@@ -90,6 +90,25 @@ enum DcEnvelope {
     Action {
         name: String,
     },
+    FileList {
+        dir: String,
+    },
+    FileUpStart {
+        id: u32,
+        name: String,
+        size: u64,
+    },
+    FileUpChunk {
+        id: u32,
+        data: String,
+    },
+    FileUpEnd {
+        id: u32,
+    },
+    FileDownReq {
+        dir: String,
+        name: String,
+    },
 }
 
 enum DcAction {
@@ -110,6 +129,11 @@ enum DcAction {
     ClipImgEnd { id: u32 },
     Monitor(usize),
     Action(String),
+    FileList(String),
+    FileUpStart { id: u32, name: String, size: u64 },
+    FileUpChunk { id: u32, data: String },
+    FileUpEnd { id: u32 },
+    FileDownReq { dir: String, name: String },
     Unknown,
 }
 
@@ -140,6 +164,11 @@ fn parse_dc_message(data: &[u8]) -> DcAction {
             DcEnvelope::ClipImgEnd { id } => DcAction::ClipImgEnd { id },
             DcEnvelope::Monitor { index } => DcAction::Monitor(index),
             DcEnvelope::Action { name } => DcAction::Action(name),
+            DcEnvelope::FileList { dir } => DcAction::FileList(dir),
+            DcEnvelope::FileUpStart { id, name, size } => DcAction::FileUpStart { id, name, size },
+            DcEnvelope::FileUpChunk { id, data } => DcAction::FileUpChunk { id, data },
+            DcEnvelope::FileUpEnd { id } => DcAction::FileUpEnd { id },
+            DcEnvelope::FileDownReq { dir, name } => DcAction::FileDownReq { dir, name },
         };
     }
     // Legacy format: bare JSON array of InputEvent.
@@ -275,6 +304,8 @@ fn run_loop(
     let mut out_img_id: u32 = 1;
     let mut in_img_id: u32 = 0;
     let mut in_img_b64 = String::new();
+    let mut active_upload: Option<crate::file_transfer::ActiveUpload> = None;
+    let mut out_file_id: u32 = 1;
 
     loop {
         // Handle pending offers.
@@ -516,6 +547,121 @@ fn run_loop(
                         }
                         DcAction::Action(name) => {
                             let _ = ctrl_tx.send(P2pControl::Action { name });
+                        }
+                        DcAction::FileList(dir) => {
+                            let files = crate::file_transfer::list_dir_entries(&dir);
+                            if let Some(id) = sess.dc_id.or(Some(cd.id)) {
+                                if let Some(mut ch) = sess.rtc.channel(id) {
+                                    let msg = serde_json::json!({
+                                        "type": "file_list_res",
+                                        "dir": dir,
+                                        "files": files,
+                                    }).to_string();
+                                    let _ = ch.write(false, msg.as_bytes());
+                                }
+                            }
+                        }
+                        DcAction::FileUpStart { id, name, size } => {
+                            active_upload = None;
+                            match crate::file_transfer::ActiveUpload::start(id, &name, size) {
+                                Ok(up) => {
+                                    active_upload = Some(up);
+                                }
+                                Err(e) => {
+                                    if let Some(dcid) = sess.dc_id.or(Some(cd.id)) {
+                                        if let Some(mut ch) = sess.rtc.channel(dcid) {
+                                            let msg = serde_json::json!({"type":"file_up_err","id":id,"error":e}).to_string();
+                                            let _ = ch.write(false, msg.as_bytes());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        DcAction::FileUpChunk { id, data } => {
+                            let mut failed: Option<String> = None;
+                            if let Some(up) = active_upload.as_mut() {
+                                if up.id == id {
+                                    if let Err(e) = up.write_b64(&data) {
+                                        failed = Some(e);
+                                    }
+                                }
+                            }
+                            if let Some(e) = failed {
+                                active_upload = None;
+                                if let Some(dcid) = sess.dc_id.or(Some(cd.id)) {
+                                    if let Some(mut ch) = sess.rtc.channel(dcid) {
+                                        let msg = serde_json::json!({"type":"file_up_err","id":id,"error":e}).to_string();
+                                        let _ = ch.write(false, msg.as_bytes());
+                                    }
+                                }
+                            }
+                        }
+                        DcAction::FileUpEnd { id } => {
+                            if let Some(up) = active_upload.take() {
+                                if up.id == id {
+                                    let msg = match up.finish() {
+                                        Ok((name, path, size)) => serde_json::json!({
+                                            "type": "file_up_done",
+                                            "id": id,
+                                            "name": name,
+                                            "path": path,
+                                            "size": size,
+                                        }).to_string(),
+                                        Err(e) => serde_json::json!({
+                                            "type": "file_up_err",
+                                            "id": id,
+                                            "error": e,
+                                        }).to_string(),
+                                    };
+                                    if let Some(dcid) = sess.dc_id.or(Some(cd.id)) {
+                                        if let Some(mut ch) = sess.rtc.channel(dcid) {
+                                            let _ = ch.write(false, msg.as_bytes());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        DcAction::FileDownReq { dir, name } => {
+                            if let Some(dcid) = sess.dc_id.or(Some(cd.id)) {
+                                match crate::file_transfer::read_file_chunks(&dir, &name) {
+                                    Ok((fname, size, chunks)) => {
+                                        let fid = out_file_id;
+                                        out_file_id = out_file_id.wrapping_add(1).max(1);
+                                        if let Some(mut ch) = sess.rtc.channel(dcid) {
+                                            let st = serde_json::json!({
+                                                "type": "file_down_start",
+                                                "id": fid,
+                                                "name": fname,
+                                                "size": size,
+                                            }).to_string();
+                                            let _ = ch.write(false, st.as_bytes());
+                                            for c in chunks {
+                                                let cm = serde_json::json!({
+                                                    "type": "file_down_chunk",
+                                                    "id": fid,
+                                                    "data": c,
+                                                }).to_string();
+                                                let _ = ch.write(false, cm.as_bytes());
+                                            }
+                                            let en = serde_json::json!({
+                                                "type": "file_down_end",
+                                                "id": fid,
+                                            }).to_string();
+                                            let _ = ch.write(false, en.as_bytes());
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if let Some(mut ch) = sess.rtc.channel(dcid) {
+                                            let msg = serde_json::json!({
+                                                "type": "notice",
+                                                "code": "file_down_err",
+                                                "message": format!("文件下载失败: {e}"),
+                                            }).to_string();
+                                            let _ = ch.write(false, msg.as_bytes());
+                                        }
+                                    }
+                                }
+                            }
                         }
                         DcAction::Unknown => {}
                     },

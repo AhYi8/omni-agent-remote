@@ -302,6 +302,17 @@ background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);color:#e
               <img id="ccClipImgPreview" style="max-width:100%;max-height:110px;border-radius:6px;border:1px solid rgba(255,255,255,.15)" alt="剪贴板图片">
             </div>
           </div>
+          <div class="cc-sec">
+            <div class="cc-title"><span>文件传输（支持拖拽到画面）</span></div>
+            <div class="cc-grid3">
+              <button type="button" class="cc-btn" onclick="$('ccFileUpload').click()">上传文件</button>
+              <button type="button" class="cc-btn" onclick="remoteListFiles('downloads')">下载目录</button>
+              <button type="button" class="cc-btn" onclick="remoteListFiles('desktop')">桌面文件</button>
+            </div>
+            <input id="ccFileUpload" type="file" style="display:none" onchange="remoteUploadFile(this.files[0]);this.value=''">
+            <div class="cc-note" id="ccFileStatus">上传自动保存到被控端 Downloads 目录（单文件上限 100 MB）。</div>
+            <div id="ccFileList" style="display:none;max-height:140px;overflow:auto;margin-top:6px;display:flex;flex-direction:column;gap:4px"></div>
+          </div>
           <div class="cc-sec" id="ccMonitorsSec" style="display:none">
             <div class="cc-title"><span>显示器切换</span></div>
             <div class="cc-grid" id="ccMonitorsGrid"></div>
@@ -1074,6 +1085,90 @@ function remoteForceIdr(){
   try{ remote.p2pDc.send(JSON.stringify({type:'force_idr'})); toast('已请求刷新关键帧'); }catch(_){}
   remoteFocusVideo();
 }
+function remoteListFiles(dir){
+  if(!(remote && remote.p2pDc && remote.p2pDc.readyState === 'open')){
+    toast('需要 P2P 直连后才能浏览文件'); return;
+  }
+  remote.p2pDc.send(JSON.stringify({type:'file_list', dir}));
+}
+function remoteRenderFileList(dir, files){
+  const el = $('ccFileList');
+  if(!el) return;
+  el.innerHTML = '';
+  el.style.display = 'flex';
+  if(!files.length){
+    el.innerHTML = '<div class="cc-note">目录为空</div>';
+    return;
+  }
+  files.forEach(f=>{
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'cc-btn';
+    b.style.cssText = 'text-align:left;display:flex;justify-content:space-between;gap:6px;padding:4px 6px';
+    const kb = f.size >= 1048576 ? (f.size/1048576).toFixed(1)+'M' : Math.max(1,Math.round(f.size/1024))+'K';
+    b.innerHTML = '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+f.name+'</span><span style="opacity:.7;flex:0 0 auto">'+kb+'</span>';
+    b.onclick = ()=>{
+      if(remote && remote.p2pDc && remote.p2pDc.readyState === 'open'){
+        remote.p2pDc.send(JSON.stringify({type:'file_down_req', dir, name:f.name}));
+      }
+    };
+    el.appendChild(b);
+  });
+}
+function remoteSaveDownloadedFile(name, chunks){
+  const byteArrays = chunks.map(b64=>{
+    const bin = atob(b64);
+    const arr = new Uint8Array(bin.length);
+    for(let i=0;i<bin.length;i++) arr[i]=bin.charCodeAt(i);
+    return arr;
+  });
+  const blob = new Blob(byteArrays);
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = name; a.click();
+  setTimeout(()=>URL.revokeObjectURL(url), 5000);
+  const st = $('ccFileStatus');
+  if(st) st.textContent = '已下载：' + name;
+  toast('已下载文件：' + name);
+}
+async function remoteUploadFile(file){
+  if(!file) return;
+  if(!(remote && remote.p2pDc && remote.p2pDc.readyState === 'open')){
+    toast('需要 P2P 直连后才能上传文件'); return;
+  }
+  if(file.size > 100 * 1024 * 1024){ toast('单文件上限 100 MB'); return; }
+  const dc = remote.p2pDc;
+  const id = Date.now() & 0xfffffff;
+  const st = $('ccFileStatus');
+  if(st) st.textContent = '准备上传：' + file.name + '…';
+  dc.send(JSON.stringify({type:'file_up_start', id, name:file.name, size:file.size}));
+  const buf = new Uint8Array(await file.arrayBuffer());
+  const chunkSz = 16384;
+  for(let off = 0; off < buf.length; off += chunkSz){
+    const slice = buf.subarray(off, off + chunkSz);
+    let bin = '';
+    for(let i=0;i<slice.length;i+=4096){
+      bin += String.fromCharCode.apply(null, slice.subarray(i, i+4096));
+    }
+    dc.send(JSON.stringify({type:'file_up_chunk', id, data:btoa(bin)}));
+    if(st){
+      const pct = Math.min(100, Math.round(((off + slice.length) * 100) / Math.max(1, buf.length)));
+      st.textContent = '正在上传 ' + file.name + '：' + pct + '%';
+    }
+    if((off / chunkSz) % 8 === 7) await new Promise(r=>setTimeout(r, 8));
+  }
+  dc.send(JSON.stringify({type:'file_up_end', id}));
+}
+(function(){
+  const wrap = $('remoteWrap');
+  if(!wrap) return;
+  wrap.addEventListener('dragover', e=>{ e.preventDefault(); });
+  wrap.addEventListener('drop', e=>{
+    e.preventDefault();
+    const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if(f) remoteUploadFile(f);
+  });
+})();
 let remotePowerSave = true;
 function remoteSyncPowerUi(on){
   remotePowerSave = !!on;
@@ -1650,6 +1745,25 @@ async function remoteTryP2p(){
           const b64 = cur._clipImg.chunks.join('');
           cur._clipImg = null;
           remoteShowSyncedImg(b64);
+        } else if(msg && msg.type === 'file_up_done'){
+          const st = $('ccFileStatus');
+          if(st) st.textContent = '已上传：' + msg.name + '（' + (msg.size/1024).toFixed(1) + ' KB）';
+          toast('文件已保存到远端：' + msg.name);
+        } else if(msg && msg.type === 'file_up_err'){
+          const st = $('ccFileStatus');
+          if(st) st.textContent = '上传失败：' + msg.error;
+          toast('上传失败：' + msg.error);
+        } else if(msg && msg.type === 'file_list_res'){
+          remoteRenderFileList(msg.dir, msg.files || []);
+        } else if(msg && msg.type === 'file_down_start'){
+          cur._downFile = {id:msg.id, name:msg.name, size:msg.size, chunks:[]};
+          const st = $('ccFileStatus');
+          if(st) st.textContent = '正在下载：' + msg.name + '…';
+        } else if(msg && msg.type === 'file_down_chunk' && cur._downFile && cur._downFile.id === msg.id){
+          cur._downFile.chunks.push(msg.data || '');
+        } else if(msg && msg.type === 'file_down_end' && cur._downFile && cur._downFile.id === msg.id){
+          const df = cur._downFile; cur._downFile = null;
+          remoteSaveDownloadedFile(df.name, df.chunks);
         } else if(msg && msg.type === 'monitors' && Array.isArray(msg.list)){
           remoteRenderMonitors(msg.list, msg.active || 0);
         } else if(msg && msg.type === 'notice' && msg.message){

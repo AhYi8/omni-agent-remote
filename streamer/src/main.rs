@@ -18,6 +18,7 @@
 
 mod clipboard;
 mod cursor;
+mod file_transfer;
 mod privacy;
 mod qos;
 mod rtsp;
