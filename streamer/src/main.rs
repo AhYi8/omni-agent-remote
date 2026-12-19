@@ -704,10 +704,10 @@ mod windows {
                         let need_scale = !encoder.input_texture() && (w < real_w || h < real_h);
                         let enc_input = if need_scale {
                             let ok = match encoder.yuvfmt().pixfmt {
-                                scrap::PixFmt::NV12 => {
+                                scrap::Pixfmt::NV12 => {
                                     super::scale_nv12(&yuv, real_w, real_h, w, h, &mut scaled_yuv)
                                 }
-                                scrap::PixFmt::I420 => {
+                                scrap::Pixfmt::I420 => {
                                     super::scale_i420(&yuv, real_w, real_h, w, h, &mut scaled_yuv)
                                 }
                                 _ => false,
