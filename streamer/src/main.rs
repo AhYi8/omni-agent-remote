@@ -479,13 +479,30 @@ mod windows {
         let start = Instant::now();
         let mut yuv: Vec<u8> = Vec::new();
         let mut mid: Vec<u8> = Vec::new();
+        struct InputGuard {
+            tx: Option<mpsc::Sender<Vec<InputEvent>>>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for InputGuard {
+            fn drop(&mut self) {
+                drop(self.tx.take());
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
         let (input_tx, input_rx) = mpsc::channel::<Vec<InputEvent>>();
-        std::thread::spawn(move || {
+        let input_handle = std::thread::spawn(move || {
             let mut enigo = enigo::Enigo::new();
             while let Ok(events) = input_rx.recv() {
                 super::input::apply(&mut enigo, &events);
             }
+            super::input::release_modifiers(&mut enigo);
         });
+        let input_guard = InputGuard {
+            tx: Some(input_tx),
+            handle: Some(input_handle),
+        };
         let mut last_status = Instant::now();
         let mut frames: u64 = 0;
         let mut captured: u64 = 0;
@@ -511,7 +528,9 @@ mod windows {
                         apply_qos(&mut encoder, base, s);
                     }
                     Ok(Command::Input { events }) => {
-                        let _ = input_tx.send(events);
+                        if let Some(tx) = &input_guard.tx {
+                            let _ = tx.send(events);
+                        }
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => { eprintln!("control channel closed"); return Ok(()); }
@@ -798,6 +817,12 @@ mod windows {
 mod input {
     use super::InputEvent;
     use enigo::{Key, KeyboardControllable, MouseButton, MouseControllable};
+
+    pub fn release_modifiers(enigo: &mut enigo::Enigo) {
+        for key in [Key::Control, Key::Shift, Key::Alt, Key::Meta] {
+            enigo.key_up(key);
+        }
+    }
 
     pub fn apply(enigo: &mut enigo::Enigo, events: &[InputEvent]) {
         for ev in events {
