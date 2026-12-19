@@ -33,7 +33,7 @@ def unit_tests():
     # Windows client: ffmpeg pre-downloads in background on connect,
     # not on first remote-desktop click (static check; no pwsh here)
     agent = (ROOT / "agent.ps1").read_text(encoding="utf-8")
-    assert "$script:ClientVersion = '0.6.12'" in agent
+    assert "$script:ClientVersion = '0.6.13'" in agent
     # PS5.1 without BOM parses as GBK: agent.ps1 must stay pure ASCII
     # (non-ASCII once crashed every updated client on startup)
     raw = (ROOT / "agent.ps1").read_bytes()
