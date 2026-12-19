@@ -239,6 +239,11 @@ background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);color:#e
               <button type="button" class="cc-btn" data-fps="30" onclick="remoteSetFps(30)">30 fps</button>
               <button type="button" class="cc-btn" data-fps="60" onclick="remoteSetFps(60)">60 fps</button>
             </div>
+            <div class="cc-grid3" style="margin-top:6px">
+              <button type="button" class="cc-btn" data-res="1280" onclick="remoteSetMaxWidth(1280)">720p</button>
+              <button type="button" class="cc-btn" data-res="1920" onclick="remoteSetMaxWidth(1920)">1080p</button>
+              <button type="button" class="cc-btn" data-res="0" onclick="remoteSetMaxWidth(0)">原画</button>
+            </div>
           </div>
           <div class="cc-sec">
             <div class="cc-title"><span>鼠标模式</span></div>
@@ -881,6 +886,7 @@ let remote = null; // {session_id, pc, queue, timer, ...}
 let remotePrefs = {
   quality: localStorage.getItem('war_cc_quality') || 'balanced',
   fps: parseInt(localStorage.getItem('war_cc_fps') || '30', 10) || 30,
+  maxWidth: parseInt(localStorage.getItem('war_cc_maxw') || '1920', 10),
   mouseMode: localStorage.getItem('war_cc_mouse') || 'remote',
   fitMode: localStorage.getItem('war_cc_fit') || 'contain',
 };
@@ -934,6 +940,8 @@ function remoteSyncCcUi(){
     el.classList.toggle('active', el.dataset.q === remotePrefs.quality));
   document.querySelectorAll('#remoteCc [data-fps]').forEach(el=>
     el.classList.toggle('active', parseInt(el.dataset.fps,10) === remotePrefs.fps));
+  document.querySelectorAll('#remoteCc [data-res]').forEach(el=>
+    el.classList.toggle('active', parseInt(el.dataset.res,10) === remotePrefs.maxWidth));
   document.querySelectorAll('#remoteCc [data-mouse]').forEach(el=>
     el.classList.toggle('active', el.dataset.mouse === remotePrefs.mouseMode));
   document.querySelectorAll('#remoteCc [data-fit]').forEach(el=>
@@ -961,30 +969,41 @@ function remoteToggleCc(){
   remoteSyncCcUi();
   if(cc.classList.contains('hidden')) remoteFocusVideo();
 }
-async function remoteApplyConfig(bitrate_kbps, fps, auto_qos=false){
+async function remoteApplyConfig(bitrate_kbps, fps, auto_qos=false, max_width=undefined){
   if(!remote){ toast('请先连接远程桌面'); return; }
-  remote.bitrate_kbps = bitrate_kbps;
-  remote.fps = fps;
+  if(bitrate_kbps != null) remote.bitrate_kbps = bitrate_kbps;
+  if(fps != null) remote.fps = fps;
   remoteHudUpdate();
+  const payload = {type:'config', auto_qos};
+  if(bitrate_kbps != null) payload.bitrate_kbps = bitrate_kbps;
+  if(fps != null) payload.fps = fps;
+  if(max_width !== undefined) payload.max_width = max_width;
   if(remote.p2pActive && remote.p2pDc && remote.p2pDc.readyState === 'open'){
     try{
-      remote.p2pDc.send(JSON.stringify({type:'config', bitrate_kbps, fps, auto_qos}));
-      toast('已切换：'+bitrate_kbps+' kbps / '+fps+' fps（P2P 直连即时生效）');
+      remote.p2pDc.send(JSON.stringify(payload));
+      const label = max_width === 0 ? '原画' : (max_width ? max_width+'px' : (bitrate_kbps+' kbps / '+fps+' fps'));
+      toast('已切换：'+label+'（P2P 直连即时生效）');
       return;
     }catch(_){}
   }
   try{
-    const res = await api('/admin/api/remote/set', {
-      session_id: remote.session_id,
-      bitrate_kbps,
-      fps,
-      auto_qos,
-    });
-    if(res && res.ok) toast('已切换：'+bitrate_kbps+' kbps / '+fps+' fps');
+    const httpBody = {session_id: remote.session_id, auto_qos};
+    if(bitrate_kbps != null) httpBody.bitrate_kbps = bitrate_kbps;
+    if(fps != null) httpBody.fps = fps;
+    if(max_width !== undefined) httpBody.max_width = max_width;
+    const res = await api('/admin/api/remote/set', httpBody);
+    if(res && res.ok) toast('已切换画质参数');
     else toast('切换失败：'+(res && res.error ? res.error : '设备未就绪'));
   }catch(e){
     toast('切换失败：'+(e.message||e));
   }
+}
+function remoteSetMaxWidth(mw){
+  remotePrefs.maxWidth = mw;
+  localStorage.setItem('war_cc_maxw', String(mw));
+  remoteSyncCcUi();
+  remoteApplyConfig(null, null, false, mw);
+  remoteFocusVideo();
 }
 function remoteSetQuality(name){
   const p = QUALITY_PRESETS[name]; if(!p) return;

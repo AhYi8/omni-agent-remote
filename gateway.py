@@ -2883,6 +2883,13 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                         return
                 if body.get("auto_qos") is not None:
                     params["auto_qos"] = bool(body["auto_qos"])
+                if body.get("max_width") is not None:
+                    try:
+                        mw = int(body["max_width"])
+                        params["max_width"] = 0 if mw <= 0 else max(640, min(mw, 3840))
+                    except (TypeError, ValueError):
+                        self._send_json(400, {"error": "bad max_width"})
+                        return
                 try:
                     out = agent.call("stream_set", params, timeout=10) or {}
                 except Exception as e:

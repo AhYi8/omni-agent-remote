@@ -19,8 +19,11 @@
 mod cursor;
 mod qos;
 mod rtsp;
+mod scale;
 #[cfg(target_os = "windows")]
 mod p2p;
+#[cfg(target_os = "windows")]
+mod wgc;
 
 use serde::Deserialize;
 use std::io::BufRead;
@@ -37,6 +40,7 @@ enum Command {
         bitrate_kbps: Option<u32>,
         fps: Option<u32>,
         auto_qos: Option<bool>,
+        max_width: Option<u32>,
     },
     Input {
         events: Vec<InputEvent>,
@@ -496,14 +500,11 @@ mod windows {
             let display_name = display.name();
             let real_w = display.width();
             let real_h = display.height();
-            // Match encoder dimensions to the captured frame for VRAM
-            // zero-copy (requires src rect <= dst rect). In GDI/HwRam
-            // mode, downscale to max_width (e.g. 1920) to slash bytes/frame.
-            let (enc_w, enc_h) = if use_gdi {
-                super::compute_enc_dims(real_w, real_h, args.max_width as usize)
-            } else {
-                ((real_w & !1).max(2), (real_h & !1).max(2))
-            };
+            // Match encoder dimensions to the captured frame for scrap DXGI/GDI
+            // (VRam zero-copy requires src <= dst; scrap frame.to does not resize).
+            // WGC path uses scale::bgra_to_{nv12,i420}_scaled for live downscaling.
+            let enc_w = (real_w & !1).max(2);
+            let enc_h = (real_h & !1).max(2);
             let base = base_bitrate(enc_w as u32, enc_h as u32).max(1);
             let quality = args.bitrate_kbps as f32 / base as f32;
             let mut capturer = match Capturer::new(display) {
@@ -581,6 +582,9 @@ mod windows {
         let mut consecutive_capture_err: u32 = 0;
         let mut rebuilds_without_frame: u32 = 0;
         let mut use_gdi = false;
+        let mut wgc: Option<super::wgc::WgcCapturer> = None;
+        let mut capture_mode: &'static str = "dxgi";
+        let mut cur_max_width: usize = args.max_width as usize;
         let mut qos = qos::Qos::new(
             args.bitrate_kbps,
             args.fps,
@@ -643,16 +647,37 @@ mod windows {
                     Ok(Command::Stop) => { eprintln!("stop command received"); return Ok(()); }
                     Ok(Command::Lag { ms }) => {
                         if let Some(s) = qos.on_lag(ms) {
-                            apply_qos(&mut encoder, base, s);
+                            apply_qos(&mut encoder, base, w, h, s);
                         }
                     }
                     Ok(Command::Set {
                         bitrate_kbps,
                         fps,
                         auto_qos,
+                        max_width,
                     }) => {
                         let s = qos.set_manual(bitrate_kbps, fps, auto_qos);
-                        apply_qos(&mut encoder, base, s);
+                        if let Some(mw) = max_width {
+                            cur_max_width = mw as usize;
+                            if wgc.is_some() {
+                                let (nw, nh) = super::compute_enc_dims(real_w, real_h, cur_max_width);
+                                if nw != w || nh != h {
+                                    let nb = base_bitrate(nw as u32, nh as u32).max(1);
+                                    let ratio = s.bitrate_kbps as f32 / nb as f32;
+                                    if let Ok((new_enc, new_name)) = make_hwram_encoder(nw, nh, ratio) {
+                                        encoder = new_enc;
+                                        encoder_name = new_name;
+                                        w = nw;
+                                        h = nh;
+                                        base = nb;
+                                        scaled_yuv.clear();
+                                        repeat_counter = 0;
+                                        eprintln!("wgc encoder resized to {w}x{h} ({encoder_name})");
+                                    }
+                                }
+                            }
+                        }
+                        apply_qos(&mut encoder, base, w, h, s);
                     }
                     Ok(Command::Input { events }) => {
                         if let Some(tx) = &input_guard.tx {
@@ -680,9 +705,30 @@ mod windows {
                         bitrate_kbps,
                         fps,
                         auto_qos,
+                        max_width,
                     } => {
                         let s = qos.set_manual(bitrate_kbps, fps, auto_qos);
-                        apply_qos(&mut encoder, base, s);
+                        if let Some(mw) = max_width {
+                            cur_max_width = mw as usize;
+                            if wgc.is_some() {
+                                let (nw, nh) = super::compute_enc_dims(real_w, real_h, cur_max_width);
+                                if nw != w || nh != h {
+                                    let nb = base_bitrate(nw as u32, nh as u32).max(1);
+                                    let ratio = s.bitrate_kbps as f32 / nb as f32;
+                                    if let Ok((new_enc, new_name)) = make_hwram_encoder(nw, nh, ratio) {
+                                        encoder = new_enc;
+                                        encoder_name = new_name;
+                                        w = nw;
+                                        h = nh;
+                                        base = nb;
+                                        scaled_yuv.clear();
+                                        repeat_counter = 0;
+                                        eprintln!("wgc encoder resized to {w}x{h} ({encoder_name})");
+                                    }
+                                }
+                            }
+                        }
+                        apply_qos(&mut encoder, base, w, h, s);
                     }
                 }
             }
@@ -694,6 +740,86 @@ mod windows {
 
             let frame_deadline = Duration::from_millis((1000 / qos.state.fps.max(1)) as u64);
             let t0 = Instant::now();
+            if let Some(wc) = wgc.as_mut() {
+                match wc.grab(frame_deadline) {
+                    Ok(Some((bgra, sw, sh, stride))) => {
+                        captured += 1;
+                        capture_ms_total += t0.elapsed().as_millis() as u64;
+                        rebuilds_without_frame = 0;
+                        repeat_counter = 0;
+                        let ms = start.elapsed().as_millis() as i64;
+                        let yf = encoder.yuvfmt();
+                        let ys = yf.stride.first().copied().unwrap_or(w);
+                        let us = yf.stride.get(1).copied().unwrap_or(w);
+                        let vs = yf.stride.get(2).copied().unwrap_or(w / 2);
+                        let ok = match yf.pixfmt {
+                            scrap::Pixfmt::NV12 => super::scale::bgra_to_nv12_scaled(
+                                bgra, stride, sw, sh, &mut scaled_yuv, w, h, ys, us, yf.u,
+                            ),
+                            scrap::Pixfmt::I420 => super::scale::bgra_to_i420_scaled(
+                                bgra, stride, sw, sh, &mut scaled_yuv, w, h, ys, us, vs, yf.u, yf.v,
+                            ),
+                            _ => false,
+                        };
+                        if !ok {
+                            encode_err += 1;
+                            continue;
+                        }
+                        let enc_t0 = Instant::now();
+                        let enc_res = encoder.encode_to_message(scrap::EncodeInput::YUV(&scaled_yuv), ms);
+                        encode_ms_total += enc_t0.elapsed().as_millis() as u64;
+                        match enc_res {
+                            Ok(vf) => {
+                                for f in vf.h264s().frames.iter() {
+                                    send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &mut next_reconnect, &mut send_err);
+                                    frames += 1;
+                                }
+                            }
+                            Err(e) => {
+                                encode_err += 1;
+                                log::debug!("wgc encode: {e}");
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        would_block += 1;
+                        capture_ms_total += t0.elapsed().as_millis() as u64;
+                        ensure_connected(&mut publisher, args, &p2p, &mut next_reconnect);
+                        if !encoder.latency_free() && repeat_counter < 2 && !scaled_yuv.is_empty() {
+                            repeat_counter += 1;
+                            let ms = start.elapsed().as_millis() as i64;
+                            if let Ok(vf) = encoder.encode_to_message(scrap::EncodeInput::YUV(&scaled_yuv), ms) {
+                                for f in vf.h264s().frames.iter() {
+                                    send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &mut next_reconnect, &mut send_err);
+                                    frames += 1;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("WGC capture failed ({e:#}); falling back to GDI + HwRamEncoder");
+                        wgc = None;
+                        use_gdi = true;
+                        capture_mode = "gdi";
+                        if let Ok((c, enc, name, _dn, rw, rh, nw, nh, nb)) = build_capture(args, None, true) {
+                            capturer = c;
+                            encoder = enc;
+                            encoder_name = name;
+                            real_w = rw;
+                            real_h = rh;
+                            w = nw;
+                            h = nh;
+                            base = nb;
+                            yuv.clear();
+                            scaled_yuv.clear();
+                            mid.clear();
+                            repeat_counter = 0;
+                        } else {
+                            return Err(anyhow::anyhow!("WGC failed ({e:#}) and GDI fallback failed"));
+                        }
+                    }
+                }
+            } else {
             match capturer.frame(frame_deadline) {
                 Ok(frame) => {
                     consecutive_capture_err = 0;
@@ -797,9 +923,50 @@ mod windows {
                                 "capturer failed after {rebuilds_without_frame} rebuilds ({e}); exiting for ffmpeg fallback"
                             ));
                         }
-                        if rebuilds_without_frame >= 2 && !use_gdi {
-                            use_gdi = true;
-                            eprintln!("DXGI capture unstable; falling back to GDI + HwRamEncoder");
+                        if rebuilds_without_frame >= 2 && wgc.is_none() && !use_gdi {
+                            eprintln!("DXGI capture unstable; trying WGC + HwRamEncoder");
+                            match super::wgc::WgcCapturer::new_primary() {
+                                Ok(wc) => {
+                                    let rw = wc.width;
+                                    let rh = wc.height;
+                                    let (nw, nh) = super::compute_enc_dims(rw, rh, cur_max_width);
+                                    let nb = base_bitrate(nw as u32, nh as u32).max(1);
+                                    let ratio = qos.state.bitrate_kbps as f32 / nb as f32;
+                                    match make_hwram_encoder(nw, nh, ratio) {
+                                        Ok((enc, name)) => {
+                                            wgc = Some(wc);
+                                            encoder = enc;
+                                            encoder_name = name;
+                                            real_w = rw;
+                                            real_h = rh;
+                                            w = nw;
+                                            h = nh;
+                                            base = nb;
+                                            capture_mode = "wgc";
+                                            yuv.clear();
+                                            scaled_yuv.clear();
+                                            mid.clear();
+                                            repeat_counter = 0;
+                                            consecutive_capture_err = 0;
+                                            eprintln!(
+                                                "switched to WGC encoder={encoder_name} {real_w}x{real_h} -> {w}x{h}"
+                                            );
+                                            std::thread::sleep(Duration::from_millis(20));
+                                            continue;
+                                        }
+                                        Err(ee) => {
+                                            eprintln!("WGC encoder init failed ({ee:#}); falling back to GDI");
+                                            use_gdi = true;
+                                            capture_mode = "gdi";
+                                        }
+                                    }
+                                }
+                                Err(we) => {
+                                    eprintln!("WGC unavailable ({we:#}); falling back to GDI + HwRamEncoder");
+                                    use_gdi = true;
+                                    capture_mode = "gdi";
+                                }
+                            }
                         }
                         eprintln!(
                             "rebuilding capturer (attempt {rebuilds_without_frame}/5, gdi={use_gdi}) after capture errors"
@@ -833,6 +1000,7 @@ mod windows {
                     std::thread::sleep(Duration::from_millis(100));
                 }
             }
+            }
             if last_keepalive.elapsed() >= Duration::from_secs(20) {
                 last_keepalive = Instant::now();
                 if let Some(pub_) = publisher.as_mut() {
@@ -860,6 +1028,7 @@ mod windows {
                         publisher.as_ref().map(|p| p.transport_name()).unwrap_or("reconnecting")
                     },
                     "p2p": p2p.is_connected(),
+                    "capture": capture_mode,
                     "enc_w": w, "enc_h": h,
                     "avg_capture_ms": if captured + would_block > 0 {
                         capture_ms_total / (captured + would_block)
@@ -940,7 +1109,7 @@ mod windows {
         }
     }
 
-    fn apply_qos(encoder: &mut Encoder, base: u32, s: qos::QosState) {
+    fn apply_qos(encoder: &mut Encoder, base: u32, w: usize, h: usize, s: qos::QosState) {
         // Hot bitrate change -- the whole point: no restart.
         let ratio = s.bitrate_kbps as f32 / base.max(1) as f32;
         if let Err(e) = encoder.set_quality(ratio) {
@@ -948,7 +1117,29 @@ mod windows {
         }
         status(serde_json::json!({
             "event": "qos", "fps": s.fps, "bitrate_kbps": s.bitrate_kbps,
+            "enc_w": w, "enc_h": h,
         }));
+    }
+
+    fn make_hwram_encoder(w: usize, h: usize, quality: f32) -> anyhow::Result<(Encoder, String)> {
+        use scrap::CodecFormat;
+        match HwRamEncoder::try_get(CodecFormat::H264) {
+            Some(hw) => {
+                let name = format!("hwram:{}", hw.name);
+                let cfg = EncoderCfg::HWRAM(scrap::hwcodec::HwRamEncoderConfig {
+                    name: hw.name,
+                    mc_name: hw.mc_name,
+                    width: w,
+                    height: h,
+                    quality,
+                    keyframe_interval: Some(30),
+                });
+                let enc = Encoder::new(cfg, false)
+                    .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+                Ok((enc, name))
+            }
+            None => anyhow::bail!("hwram: no hardware H.264 encoder found"),
+        }
     }
 
     fn make_encoder(

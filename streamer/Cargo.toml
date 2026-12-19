@@ -1,6 +1,6 @@
 [package]
 name = "win-agent-streamer"
-version = "0.1.24"
+version = "0.1.25"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "Native remote-desktop streamer for win-agent-remote (scrap/hwcodec from RustDesk)"
@@ -25,6 +25,21 @@ base64 = "0.22"
 scrap = { git = "https://github.com/rustdesk/rustdesk", rev = "0ecb288fd10273fc3e5d789ad8cfe6af181aec13", features = ["hwcodec", "vram"] }
 enigo = { git = "https://github.com/rustdesk/rustdesk", rev = "0ecb288fd10273fc3e5d789ad8cfe6af181aec13" }
 str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
+windows = { version = "0.51", features = [
+    "Foundation",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+] }
 
 [profile.release]
 opt-level = 3

@@ -32,6 +32,7 @@ pub enum P2pControl {
         bitrate_kbps: Option<u32>,
         fps: Option<u32>,
         auto_qos: Option<bool>,
+        max_width: Option<u32>,
     },
 }
 
@@ -49,6 +50,7 @@ enum DcEnvelope {
         bitrate_kbps: Option<u32>,
         fps: Option<u32>,
         auto_qos: Option<bool>,
+        max_width: Option<u32>,
     },
 }
 
@@ -60,6 +62,7 @@ enum DcAction {
         bitrate_kbps: Option<u32>,
         fps: Option<u32>,
         auto_qos: Option<bool>,
+        max_width: Option<u32>,
     },
     Unknown,
 }
@@ -75,10 +78,12 @@ fn parse_dc_message(data: &[u8]) -> DcAction {
                 bitrate_kbps,
                 fps,
                 auto_qos,
+                max_width,
             } => DcAction::Config {
                 bitrate_kbps,
                 fps,
                 auto_qos,
+                max_width,
             },
         };
     }
@@ -330,11 +335,13 @@ fn run_loop(
                             bitrate_kbps,
                             fps,
                             auto_qos,
+                            max_width,
                         } => {
                             let _ = ctrl_tx.send(P2pControl::Config {
                                 bitrate_kbps,
                                 fps,
                                 auto_qos,
+                                max_width,
                             });
                         }
                         DcAction::Unknown => {}
@@ -580,7 +587,7 @@ mod tests {
         ));
         assert!(matches!(
             parse_dc_message(br#"{"type":"config","bitrate_kbps":1200,"fps":30}"#),
-            DcAction::Config { bitrate_kbps: Some(1200), fps: Some(30), auto_qos: None }
+            DcAction::Config { bitrate_kbps: Some(1200), fps: Some(30), auto_qos: None, max_width: None }
         ));
     }
 }
