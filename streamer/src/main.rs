@@ -18,6 +18,8 @@
 
 mod qos;
 mod rtsp;
+#[cfg(target_os = "windows")]
+mod p2p;
 
 use serde::Deserialize;
 use std::io::BufRead;
@@ -36,6 +38,9 @@ enum Command {
     },
     Input {
         events: Vec<InputEvent>,
+    },
+    WebrtcOffer {
+        sdp: String,
     },
     Stop,
 }
@@ -499,6 +504,7 @@ mod windows {
             }
             super::input::release_modifiers(&mut enigo);
         });
+        let p2p = super::p2p::P2pHandle::spawn(input_tx.clone());
         let input_guard = InputGuard {
             tx: Some(input_tx),
             handle: Some(input_handle),
@@ -532,6 +538,16 @@ mod windows {
                             let _ = tx.send(events);
                         }
                     }
+                    Ok(Command::WebrtcOffer { sdp }) => match p2p.accept_offer(sdp) {
+                        Ok(answer) => status(serde_json::json!({
+                            "event": "webrtc_answer",
+                            "sdp": answer,
+                        })),
+                        Err(e) => status(serde_json::json!({
+                            "event": "webrtc_error",
+                            "error": format!("{e:#}"),
+                        })),
+                    },
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => { eprintln!("control channel closed"); return Ok(()); }
                 }
@@ -562,7 +578,7 @@ mod windows {
                         match enc_res {
                             Ok(vf) => {
                                 for f in vf.h264s().frames.iter() {
-                                    send_resilient(&mut publisher, args, &f.data, f.pts, &mut next_reconnect, &mut send_err);
+                                    send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &mut next_reconnect, &mut send_err);
                                     frames += 1;
                                 }
                             }
@@ -589,7 +605,7 @@ mod windows {
                         };
                         if let Ok(vf) = encoder.encode_to_message(input, ms) {
                             for f in vf.h264s().frames.iter() {
-                                send_resilient(&mut publisher, args, &f.data, f.pts, &mut next_reconnect, &mut send_err);
+                                send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &mut next_reconnect, &mut send_err);
                                 frames += 1;
                             }
                         }
@@ -720,12 +736,14 @@ mod windows {
     /// and reconnect retries with backoff until it succeeds.
     fn send_resilient(
         publisher: &mut Option<rtsp::Publisher>,
+        p2p: &super::p2p::P2pHandle,
         args: &Args,
         data: &[u8],
         pts: i64,
         next_reconnect: &mut Instant,
         send_err: &mut u64,
     ) {
+        p2p.send_frame(data, (pts.max(0) as u64) * 90);
         ensure_connected(publisher, args, next_reconnect);
         if let Some(pub_) = publisher.as_mut() {
             if let Err(e) = pub_.send_frame(data, pts) {
