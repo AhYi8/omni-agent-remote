@@ -7,7 +7,7 @@
 | 区域 | 负责人 |
 |---|---|
 | `streamer/`（Rust 原生推流）、远程桌面前端（`remote.js`/`remote.css`，第 1 步拆出） | Antigravity |
-| `gateway.py` + `gateway_common.py`/`gateway_tools.py`/`gateway_oauth.py`/`gateway_remote.py`（第 2 步拆出）、`agent-src/` 分片 + `build_agent.py`（`agent.ps1` 为构建产物，第 3 步）/`agent.py` 客户端、安装/卸载脚本、后台控制台（`admin.html` 非远控部分）、Docker/部署/发版、文档 | Muse |
+| `gateway.py`（176 行入口）+ `gateway_*.py` 模块（common/tools/oauth/remote/auth/hosts/http/http_oauth/http_admin/http_mcp，第 2、5 步拆出）、`agent-src/` 分片 + `build_agent.py`（`agent.ps1` 为构建产物，第 3 步）/`agent.py` 客户端、安装/卸载脚本、后台控制台（`admin.html` 非远控部分）、Docker/部署/发版、文档 | Muse |
 | 共同契约：WS 协议、DataChannel 消息、manifest 字段、MCP 工具清单（见 `docs/PROTOCOL.md`） | 双方确认后改 |
 
 - **互审**：谁做完，另一方审查一遍再合入/上线。Antigravity 的提交由 Muse 独立核验
