@@ -43,9 +43,12 @@ sha256 按生产文件字节计算（CRLF），改行尾等于改版本，禁止
 - 网关本地工具：`list_devices`、`gateway_status`、`ssh_exec`、`Drag`、
   `upload_file`、`download_file`、`dsh`、`list_dir`、`read_file`、`write_file`、
   `search_files`、`system_info`、`list_processes`、`list_windows`、
-  `focus_window`、`open_url`、`http_get`。
+  `focus_window`、`open_url`、`http_get`、`file_ops`（move/copy/delete/mkdir）。
+  `ssh_exec` 支持 `cwd` 参数。
 - 桌面工具（转发 Windows-MCP / macOS-MCP）：`Snapshot`、`Screenshot`、`Scrape`、
-  `Click`、`Move`、`Type`、`Shortcut`、`Scroll`、`App`、`PowerShell` 等上游工具名原样透传。
+  `Click`、`Move`、`Type`、`Shortcut`、`Scroll`、`App`、`PowerShell` 等上游工具名原样透传；
+  网关在 tools/list 时瘦身其描述与 schema 噪音（功能不变）。后台 Token 配置提供
+  「精简集」一键预设（本地工具+常用桌面工具），写入既有 allowed_tools，不新增字段。
 - 工具分组（token 权限）：`desktop` / `command` / `files` / `dsh` / `system`；
   只读 token 仅限 `READONLY_TOOLS` 集合。Linux 设备只放行 `ssh_exec` 与文件/系统工具，
   桌面工具在网关拦截。新增工具必须同时登记分组与只读集合。

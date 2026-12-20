@@ -55,7 +55,7 @@ border:1px solid var(--border);padding:11px 20px;border-radius:11px;opacity:0;tr
 .toast.show{opacity:1}
 h2{font-size:16px;margin:0 0 14px}
 </style>
-<link rel="stylesheet" href="/static/remote.css?v=0.7.0">
+<link rel="stylesheet" href="/static/remote.css?v=0.7.1">
 </head>
 <body>
 <div id="login" class="card hidden">
@@ -400,6 +400,7 @@ h2{font-size:16px;margin:0 0 14px}
     <div style="height:14px"></div>
     <div class="row"><b>工具权限</b>
       <button class="ghost" onclick="cfgToolsPreset('all')">全部</button>
+      <button class="ghost" onclick="cfgToolsPreset('core')">精简集</button>
       <button class="ghost" onclick="cfgToolsPreset('readonly')">只读集</button>
       <button class="ghost" onclick="cfgToolsPreset('none')">全不选</button>
       <span class="muted">全选 = 不限制</span>
@@ -502,7 +503,7 @@ const ALL_TOOLS = ['Snapshot','Screenshot','Click','Drag','Type','Scroll','Move'
   'App','Process','Notification','ControlStatus','DisplayInventory',
   'ssh_exec','gateway_status','upload_file','download_file','list_devices','dsh',
   'list_dir','read_file','write_file','search_files','system_info',
-  'list_processes','list_windows','focus_window','open_url','http_get'];
+  'list_processes','list_windows','focus_window','open_url','http_get','file_ops'];
 const READONLY_SET = ['ControlStatus','DisplayInventory','Snapshot',
   'Screenshot','Scrape','Wait','WaitFor','gateway_status','list_devices',
   'list_dir','read_file','search_files','system_info','list_processes',
@@ -523,12 +524,19 @@ const TOOL_LABELS = {
   search_files:'搜索文件', system_info:'查看系统信息',
   list_processes:'查看进程列表', list_windows:'查看窗口列表',
   focus_window:'切换到指定窗口', open_url:'用浏览器打开网址',
-  http_get:'从电脑访问网址（测内网）',
+  http_get:'从电脑访问网址（测内网）', file_ops:'移动/复制/删除文件',
 };
 let cfgTokenName = '';
+const CORE_SET = ['Snapshot','Screenshot','Click','Type','Scroll','Move',
+  'Shortcut','Drag','ssh_exec','gateway_status','upload_file','download_file',
+  'list_devices','dsh','list_dir','read_file','write_file','search_files',
+  'system_info','list_processes','list_windows','focus_window','open_url',
+  'http_get','file_ops'];
 function cfgToolsPreset(kind){
   document.querySelectorAll('#cfgTools input[type=checkbox]').forEach(cb=>{
-    cb.checked = kind==='all' || (kind==='readonly' && READONLY_SET.includes(cb.value));
+    cb.checked = kind==='all'
+      || (kind==='readonly' && READONLY_SET.includes(cb.value))
+      || (kind==='core' && CORE_SET.includes(cb.value));
   });
 }
 function openTokConfig(name){
@@ -900,6 +908,6 @@ $('pwChange').onclick = async ()=>{
   catch(e){ showLogin(); }
 })();
 </script>
-<script src="/static/remote.js?v=0.7.0"></script>
+<script src="/static/remote.js?v=0.7.1"></script>
 </body>
 </html>

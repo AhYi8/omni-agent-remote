@@ -14,7 +14,7 @@ from urllib.parse import quote
 from gateway_auth import summarize_args
 from gateway_common import SUPPORTED_PROTOCOLS, VERSION, log
 from gateway_tools import (
-    DEVICE_ID_PROP, LOCAL_TOOLS, MAX_OUTPUT, NEW_TOOL_NAMES, READONLY_TOOLS, check_sensitive_path, clean_new_tool_args, group_allowed, new_tool_command, tool_group)
+    DEVICE_ID_PROP, LOCAL_TOOLS, MAX_OUTPUT, NEW_TOOL_NAMES, READONLY_TOOLS, check_sensitive_path, clean_new_tool_args, group_allowed, new_tool_command, slim_desktop_tool, tool_group)
 
 
 class McpRoutes:
@@ -99,7 +99,7 @@ class McpRoutes:
             raw_tools = []
         tools = []
         for t in raw_tools:
-            t = json.loads(json.dumps(t))  # copy before mutating schema
+            t = slim_desktop_tool(json.loads(json.dumps(t)))
             schema = t.setdefault("inputSchema",
                                   {"type": "object", "properties": {}})
             schema.setdefault("properties", {})["device_id"] = DEVICE_ID_PROP
@@ -330,6 +330,24 @@ class McpRoutes:
                         part["text"] = part["text"][:MAX_OUTPUT] +\
                             "\n...[truncated]"
             elif name == "ssh_exec":
+                cwd = str(args.pop("cwd", "") or "").strip()
+                if cwd:
+                    if any(ord(c) < 32 for c in cwd):
+                        raise ValueError("cwd contains control characters")
+                    shell = str(args.get("shell") or "powershell").lower()
+                    cmd = str(args.get("command") or "")
+                    if shell == "cmd":
+                        args["command"] = (
+                            'cd /d "' + cwd.replace('"', "") + '" && '
+                            + cmd)
+                    elif shell in ("bash", "zsh"):
+                        args["command"] = (
+                            "cd '" + cwd.replace("'", "'\\''")
+                            + "' && " + cmd)
+                    else:
+                        args["command"] = (
+                            "Set-Location -LiteralPath '"
+                            + cwd.replace("'", "''") + "'; " + cmd)
                 result = self._agent(host_name).call(
                     "exec", args, timeout=330)
             elif name == "gateway_status":

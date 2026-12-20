@@ -81,7 +81,7 @@ def main():
 
         code, _, body = req("GET", "/admin/api/status", cookie=cookie)
         st = json.loads(body)
-        assert code == 200 and st["tools_count"] == 35, st
+        assert code == 200 and st["tools_count"] == 36, st
         assert st["tokens"][0]["name"] == "full1"
 
         # CSRF required for mutations
