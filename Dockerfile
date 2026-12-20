@@ -2,7 +2,7 @@ FROM python:3.12-slim
 RUN pip install --no-cache-dir pillow \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY gateway.py admin.html agent.ps1 install.ps1 uninstall.ps1 agent.py install.sh uninstall.sh mediamtx.yml /app/
+COPY gateway.py admin.html remote.js remote.css agent.ps1 install.ps1 uninstall.ps1 agent.py install.sh uninstall.sh mediamtx.yml /app/
 COPY vendor /app/vendor
 ARG WMCP_EXE_URL=https://github.com/AhYi8/omni-agent-remote/releases/download/wmcp-exe-0.9.1/windows-mcp.exe
 ARG WMCP_EXE_SHA256=2b9bd531eec92f04cd63b76350636b188cd959d40b5d3804fa33e1b5a7a3129b

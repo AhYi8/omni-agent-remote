@@ -46,6 +46,10 @@ def unit_tests():
     # admin: tier/resolution change or a frozen picture auto-reconnects
     # WHEP playback without dropping the control session
     admin = (ROOT / "admin.html").read_text(encoding="utf-8")
+    # remote-desktop frontend split into remote.js/remote.css (step 1);
+    # admin.html loads them via the gateway /static whitelist route
+    assert "/static/remote.js" in admin and "/static/remote.css" in admin
+    remote_js = (ROOT / "remote.js").read_text(encoding="utf-8")
     for frag in ("remoteConnectWhep", "remoteReconnectSoon",
                  "remoteWatchStall", "requestVideoFrameCallback",
                  "remote.failSince", "jitterBufferTarget = 0",
@@ -53,7 +57,7 @@ def unit_tests():
                  "remoteFeedback", "jitterBufferDelay",
                  "/admin/api/remote/feedback",
                  "画面卡住了", "正在重新连接画面"):
-        assert frag in admin, frag
+        assert frag in remote_js, frag
     assert "function Start-FfmpegPredownload" in agent
     assert agent.count("Start-FfmpegPredownload ((") == 2  # enrolled+hello_ok
     assert "[runspacefactory]::CreateRunspace()" in agent
