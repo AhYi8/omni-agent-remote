@@ -28,6 +28,8 @@
 
 ## 界面
 
+![远程桌面（P2P 直连）](docs/screenshots/remote-p2p.jpg)
+
 | 概览 | 电脑管理 |
 | --- | --- |
 | ![概览](docs/screenshots/overview.jpg) | ![电脑管理](docs/screenshots/devices.jpg) |
