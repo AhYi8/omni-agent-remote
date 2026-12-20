@@ -49,6 +49,7 @@
 - **统一入口**：一个 MCP 地址控制多台电脑，`device_id` 指定目标，`list_devices` 列出全部设备
 - **新电脑一键接入**：后台生成安装命令，管理员运行即自动装好客户端 + Windows-MCP，后台隐藏、登录自启
 - **细粒度权限**：token 可绑设备、设过期、IP 白名单、工具组开关（桌面/命令/文件/DSH/系统）+ 逐工具勾选
+- **OAuth 2.1 接入**：Gemini 自定义连接器、ChatGPT 这类只认 OAuth 登录、没地方填 token 的平台也能连——在平台里填 MCP 地址，跳转到网关授权页输管理员密码同意即可，会自动生成一把专用 token（权限/绑设备可选，后台可撤销）
 - **DSH 桥接**：电脑上装了 dsh-webapi 时自动探测，Agent 多一个 `dsh` 工具指挥本机 DSH Agent（status/workspaces/sessions/read/prompt），API Key 只存本机
 - **文件传输与截屏直链**：upload/download 文件，截屏自动压缩并附直链
 - **自动更新**：客户端与 Windows-MCP 连入时自动检查更新
@@ -140,7 +141,10 @@ docker logs omni-agent-remote   # 首次启动会打印管理员密码和初始 
   token 会一并泄露，请务必守好服务器与后台密码，怀疑泄露立即撤销重建。
 - token 可绑定单台设备；电脑可随时停用/吊销；网关有一键总开关。
 - 全部调用写审计日志；鉴权失败有限速。
-- OAuth-only 的 MCP 平台暂不支持（只支持 Bearer token）。
+- OAuth 接入（Gemini/ChatGPT 等）：网关自带 OAuth 2.1 授权服务（动态注册 +
+  授权码 + PKCE），授权页必须输管理员密码或已有 token 才会放行，任何人
+  登记客户端都拿不到权限；发出的令牌绑定一把专用 token，后台撤销它
+  即可断开对应平台。
 
 ## 致谢
 

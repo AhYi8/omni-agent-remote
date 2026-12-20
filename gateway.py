@@ -22,7 +22,7 @@ import struct
 import subprocess
 import sys
 import threading
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 import time
 import uuid
 import urllib.error
@@ -31,7 +31,7 @@ from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 SUPPORTED_PROTOCOLS = {"2025-06-18", "2025-03-26", "2024-11-05"}
 READONLY_TOOLS = {
     "ControlStatus", "DisplayInventory", "Snapshot", "Screenshot",
@@ -827,6 +827,8 @@ class Config:
                                      f"{state_dir}/settings.json")
         self.remote_sessions_file = raw.get(
             "remote_sessions_file", f"{state_dir}/remote_sessions.json")
+        self.oauth_file = raw.get(
+            "oauth_file", f"{state_dir}/oauth.json")
         base = Path(__file__).parent
         self.client_ps1 = raw.get("client_ps1", str(base / "agent.ps1"))
         self.install_ps1 = raw.get("install_ps1", str(base / "install.ps1"))
@@ -878,11 +880,294 @@ def summarize_args(tool, args):
     return out
 
 
+OAUTH_ACCESS_TTL = 24 * 3600
+OAUTH_REFRESH_TTL = 180 * 86400
+OAUTH_CODE_TTL = 300
+OAUTH_SCOPES = ("mcp", "offline_access")
+
+
+def _sha256_hex(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+class OAuthStore:
+    """OAuth 2.1 authorization server state for MCP clients that cannot
+    send a static bearer token (Gemini custom connectors, ChatGPT, ...).
+
+    Supports dynamic client registration (RFC 7591), authorization code
+    + PKCE (S256 only), refresh-token rotation and revocation. Every
+    issued access token is bound to a regular gateway token record, so
+    scope / device binding / tool groups / revocation in the admin
+    console keep applying. Secrets, codes and tokens are stored hashed.
+    """
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.failures = defaultdict(deque)   # authorize/token attempts
+        self.registrations = defaultdict(deque)
+        self.lock = threading.Lock()
+
+    # -- persistence ---------------------------------------------------
+    def _load(self):
+        try:
+            data = json.loads(Path(self.cfg.oauth_file).read_text())
+        except Exception:
+            data = {}
+        for key in ("clients", "codes", "access", "refresh", "nonces"):
+            if not isinstance(data.get(key), list):
+                data[key] = []
+        now = time.time()
+        for key in ("codes", "access", "refresh", "nonces"):
+            data[key] = [r for r in data[key]
+                         if r.get("expires_at", 0) > now]
+        return data
+
+    def _save(self, data):
+        atomic_write_json(self.cfg.oauth_file, data)
+
+    # -- throttling ------------------------------------------------------
+    def throttled(self, ip, bucket="failures", limit=20, window=600):
+        now = time.time()
+        with self.lock:
+            dq = getattr(self, bucket)[ip]
+            while dq and dq[0] < now - window:
+                dq.popleft()
+            return len(dq) >= limit
+
+    def note_failure(self, ip, bucket="failures"):
+        with self.lock:
+            getattr(self, bucket)[ip].append(time.time())
+
+    # -- clients ---------------------------------------------------------
+    def register_client(self, meta):
+        """Validate RFC 7591 metadata; return (client, secret_or_None)
+        or raise ValueError with an OAuth error code."""
+        uris = meta.get("redirect_uris")
+        if not isinstance(uris, list) or not uris or len(uris) > 10:
+            raise ValueError("invalid_redirect_uri")
+        for uri in uris:
+            if not isinstance(uri, str) or len(uri) > 2048:
+                raise ValueError("invalid_redirect_uri")
+            p = urlparse(uri)
+            local = p.hostname in ("localhost", "127.0.0.1", "::1")
+            if p.fragment or p.username or p.password or not p.hostname:
+                raise ValueError("invalid_redirect_uri")
+            if p.scheme != "https" and not (p.scheme == "http" and local):
+                raise ValueError("invalid_redirect_uri")
+        grants = meta.get("grant_types") or ["authorization_code"]
+        if not isinstance(grants, list) or not set(grants) <= {
+                "authorization_code", "refresh_token"}:
+            raise ValueError("invalid_client_metadata")
+        if "authorization_code" not in grants:
+            grants = ["authorization_code"] + list(grants)
+        responses = meta.get("response_types") or ["code"]
+        if not isinstance(responses, list) or not set(responses) <= {"code"}:
+            raise ValueError("invalid_client_metadata")
+        auth_method = meta.get("token_endpoint_auth_method") or \
+            "client_secret_basic"
+        if auth_method not in ("client_secret_basic", "client_secret_post",
+                               "none"):
+            raise ValueError("invalid_client_metadata")
+        name = str(meta.get("client_name") or "MCP client").strip()[:80] \
+            or "MCP client"
+        client_id = "oac_" + secrets.token_urlsafe(18)
+        secret = None
+        rec = {
+            "client_id": client_id,
+            "client_name": name,
+            "redirect_uris": uris,
+            "grant_types": grants,
+            "response_types": responses,
+            "token_endpoint_auth_method": auth_method,
+            "created_at": int(time.time()),
+            "last_used": 0,
+        }
+        if auth_method != "none":
+            secret = secrets.token_urlsafe(32)
+            rec["secret_sha256"] = _sha256_hex(secret)
+        with STATE_LOCK:
+            data = self._load()
+            # Cap open registration: drop oldest never-used clients.
+            while len(data["clients"]) >= 200:
+                stale = [c for c in data["clients"] if not c.get("last_used")]
+                if not stale:
+                    break
+                data["clients"].remove(
+                    min(stale, key=lambda c: c.get("created_at", 0)))
+            data["clients"].append(rec)
+            self._save(data)
+        return rec, secret
+
+    def get_client(self, client_id):
+        if not client_id:
+            return None
+        for rec in self._load()["clients"]:
+            if hmac.compare_digest(rec["client_id"], str(client_id)):
+                return rec
+        return None
+
+    def verify_client(self, client_id, secret):
+        """Return client record if credentials check out, else None.
+        Public clients (auth method none) need no secret; PKCE still
+        protects the code exchange."""
+        rec = self.get_client(client_id)
+        if rec is None:
+            return None
+        if rec.get("token_endpoint_auth_method") == "none":
+            return rec
+        if secret and hmac.compare_digest(
+                _sha256_hex(secret), rec.get("secret_sha256", "")):
+            return rec
+        return None
+
+    # -- consent-form nonces ---------------------------------------------
+    def new_nonce(self, client_id, redirect_uri, challenge):
+        nonce = secrets.token_urlsafe(24)
+        with STATE_LOCK:
+            data = self._load()
+            data["nonces"].append({
+                "sha256": _sha256_hex(nonce), "client_id": client_id,
+                "redirect_uri": redirect_uri, "challenge": challenge,
+                "expires_at": time.time() + 600})
+            self._save(data)
+        return nonce
+
+    def consume_nonce(self, nonce, client_id, redirect_uri, challenge):
+        if not nonce:
+            return False
+        digest = _sha256_hex(nonce)
+        with STATE_LOCK:
+            data = self._load()
+            for rec in list(data["nonces"]):
+                if hmac.compare_digest(digest, rec.get("sha256", "")):
+                    data["nonces"].remove(rec)
+                    self._save(data)
+                    return (rec.get("client_id") == client_id
+                            and rec.get("redirect_uri") == redirect_uri
+                            and rec.get("challenge") == challenge)
+        return False
+
+    # -- authorization codes ----------------------------------------------
+    def create_code(self, client_id, redirect_uri, challenge,
+                    token_name, scope):
+        code = secrets.token_urlsafe(32)
+        with STATE_LOCK:
+            data = self._load()
+            data["codes"].append({
+                "sha256": _sha256_hex(code), "client_id": client_id,
+                "redirect_uri": redirect_uri, "challenge": challenge,
+                "token_name": token_name, "scope": scope,
+                "expires_at": time.time() + OAUTH_CODE_TTL})
+            self._save(data)
+        return code
+
+    def redeem_code(self, code, client_id, redirect_uri, verifier):
+        """Single-use code + PKCE check. Returns code record or None."""
+        if not code or not verifier:
+            return None
+        digest = _sha256_hex(code)
+        with STATE_LOCK:
+            data = self._load()
+            rec = None
+            for cand in list(data["codes"]):
+                if hmac.compare_digest(digest, cand.get("sha256", "")):
+                    rec = cand
+                    data["codes"].remove(cand)
+                    break
+            self._save(data)
+        if rec is None or rec.get("client_id") != client_id:
+            return None
+        if redirect_uri and rec.get("redirect_uri") != redirect_uri:
+            return None
+        calc = base64.urlsafe_b64encode(
+            hashlib.sha256(verifier.encode()).digest()
+        ).rstrip(b"=").decode()
+        if not hmac.compare_digest(calc, rec.get("challenge", "")):
+            return None
+        return rec
+
+    # -- access / refresh tokens -------------------------------------------
+    def issue_tokens(self, client_id, token_name, scope, family=None):
+        access = "oat_" + secrets.token_urlsafe(32)
+        refresh = "ort_" + secrets.token_urlsafe(32)
+        now = time.time()
+        family = family or secrets.token_urlsafe(12)
+        with STATE_LOCK:
+            data = self._load()
+            data["access"].append({
+                "sha256": _sha256_hex(access), "client_id": client_id,
+                "token_name": token_name, "scope": scope,
+                "family": family, "expires_at": now + OAUTH_ACCESS_TTL})
+            data["refresh"].append({
+                "sha256": _sha256_hex(refresh), "client_id": client_id,
+                "token_name": token_name, "scope": scope,
+                "family": family, "expires_at": now + OAUTH_REFRESH_TTL})
+            for client in data["clients"]:
+                if client["client_id"] == client_id:
+                    client["last_used"] = int(now)
+            self._save(data)
+        return access, refresh
+
+    def rotate_refresh(self, refresh, client_id):
+        """Rotate a refresh token. Reusing an already-rotated token
+        revokes the whole family (theft signal)."""
+        if not refresh:
+            return None
+        digest = _sha256_hex(refresh)
+        with STATE_LOCK:
+            data = self._load()
+            rec = None
+            for cand in data["refresh"]:
+                if hmac.compare_digest(digest, cand.get("sha256", "")):
+                    rec = cand
+                    break
+            if rec is None or rec.get("client_id") != client_id:
+                return None
+            if rec.get("rotated"):
+                fam = rec.get("family")
+                data["refresh"] = [r for r in data["refresh"]
+                                   if r.get("family") != fam]
+                data["access"] = [r for r in data["access"]
+                                  if r.get("family") != fam]
+                self._save(data)
+                return None
+            rec["rotated"] = True
+            # Keep the rotated record briefly for reuse detection.
+            rec["expires_at"] = min(rec["expires_at"],
+                                    time.time() + 7 * 86400)
+            self._save(data)
+        return rec
+
+    def lookup_access(self, token):
+        if not token:
+            return None
+        digest = _sha256_hex(token)
+        for rec in self._load()["access"]:
+            if hmac.compare_digest(digest, rec.get("sha256", "")):
+                return rec
+        return None
+
+    def revoke(self, token):
+        if not token:
+            return
+        digest = _sha256_hex(token)
+        with STATE_LOCK:
+            data = self._load()
+            data["access"] = [r for r in data["access"]
+                              if not hmac.compare_digest(
+                                  digest, r.get("sha256", ""))]
+            data["refresh"] = [r for r in data["refresh"]
+                               if not hmac.compare_digest(
+                                   digest, r.get("sha256", ""))]
+            self._save(data)
+
+
 class AuthGuard:
     """Bearer-token auth with per-IP failure throttling."""
 
     def __init__(self, cfg):
         self.cfg = cfg
+        self.oauth = OAuthStore(cfg)
         self.failures = defaultdict(deque)
         self.lock = threading.Lock()
         self._touched = {}
@@ -915,23 +1200,44 @@ class AuthGuard:
         token = ""
         if header and header.lower().startswith("bearer "):
             token = header[7:].strip()
-        digest = hashlib.sha256(token.encode()).hexdigest() if token else ""
-        for rec in self.cfg.tokens():
-            if token and hmac.compare_digest(digest, rec.get("sha256", "")):
-                if rec.get("expires_at") and rec["expires_at"] < now:
-                    break
-                allow = rec.get("ip_allowlist") or []
+        if not token:
+            # No credential presented: MCP clients probe this way to
+            # discover OAuth metadata; don't count it as a failure.
+            return None
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        records = self.cfg.tokens()
+        matched = None
+        for rec in records:
+            if hmac.compare_digest(digest, rec.get("sha256", "")):
+                matched = rec
+                break
+        if matched is None:
+            # OAuth access token: resolve to its bound gateway token so
+            # scope/device/tool restrictions and revocation still apply.
+            grant = self.oauth.lookup_access(token)
+            if grant:
+                for rec in records:
+                    if rec["name"] == grant.get("token_name"):
+                        matched = dict(rec)
+                        matched["via_oauth"] = grant.get("client_id", "")
+                        break
+        if matched is not None:
+            if matched.get("expires_at") and matched["expires_at"] < now:
+                matched = None
+            else:
+                allow = matched.get("ip_allowlist") or []
                 if allow:
                     import ipaddress
                     try:
                         addr = ipaddress.ip_address(ip)
-                        if not any(addr in ipaddress.ip_network(c, strict=False)
-                                   for c in allow):
-                            break
+                        if not any(addr in ipaddress.ip_network(
+                                c, strict=False) for c in allow):
+                            matched = None
                     except ValueError:
-                        break
-                self._touch(rec["name"], now)
-                return rec
+                        matched = None
+            if matched is not None:
+                self._touch(matched["name"], now)
+                return matched
         with self.lock:
             self.failures[ip].append(now)
         return None
@@ -1615,6 +1921,69 @@ class RemoteSessions:
             return dict(rec)
 
 
+def _oauth_page(title, body_html):
+    """Minimal consent/error page, plain language, no external assets."""
+    import html as html_mod
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{html_mod.escape(title)} · Omni-Agent-Remote</title>
+<style>
+body{{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",
+sans-serif;background:#101418;color:#e8edf2;margin:0;padding:24px;
+display:flex;justify-content:center}}
+main{{max-width:460px;width:100%;background:#171d24;border:1px solid #2a333f;
+border-radius:14px;padding:24px}}
+h1{{font-size:20px;margin:0 0 14px}} p{{line-height:1.6;color:#c4cdd7}}
+label{{display:block;margin:14px 0 6px;font-size:14px;color:#9fb0c1}}
+select,input{{width:100%;box-sizing:border-box;padding:10px;border-radius:8px;
+border:1px solid #2a333f;background:#101418;color:#e8edf2;font-size:15px}}
+.hint{{font-size:13px;color:#8b9bab}} .err{{color:#ff9c9c}}
+.row{{display:flex;gap:10px;margin-top:20px}}
+button{{flex:1;padding:11px;border-radius:8px;border:1px solid #2a333f;
+background:#1f2731;color:#e8edf2;font-size:15px;cursor:pointer}}
+button.primary{{background:#2563eb;border-color:#2563eb;color:#fff}}
+</style></head><body><main>
+<h1>{html_mod.escape(title)}</h1>
+{body_html}
+</main></body></html>"""
+
+
+def _ensure_oauth_token(cfg, client, scope, host):
+    """Create (or reuse) the dedicated gateway token an OAuth client is
+    bound to, named after the client (e.g. "gemini"). Reconnecting the
+    same client reuses its token and applies the newly chosen
+    scope/device, instead of piling up tokens."""
+    base = re.sub(r"[^a-z0-9]+", "-",
+                  client["client_name"].lower()).strip("-") or "oauth"
+    base = base[:32]
+    with STATE_LOCK:
+        records = cfg.tokens()
+        for rec in records:
+            if rec.get("oauth_client") == client["client_id"]:
+                rec["scope"] = scope
+                if host:
+                    rec["host"] = host
+                else:
+                    rec.pop("host", None)
+                atomic_write_json(cfg.tokens_file, records)
+                return rec["name"]
+        name, n = base, 2
+        while any(r["name"] == name for r in records):
+            name = f"{base}-{n}"
+            n += 1
+        token = "lgw_" + secrets.token_urlsafe(32)
+        rec = {"name": name, "scope": scope,
+               "sha256": _sha256_hex(token), "token": token,
+               "oauth_client": client["client_id"],
+               "created": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+        if host:
+            rec["host"] = host
+        records.append(rec)
+        atomic_write_json(cfg.tokens_file, records)
+        return name
+
+
 def make_handler(cfg, audit, guard, admin, registry=None):
     remote = RemoteSessions(cfg)
     active_tunnels = {}
@@ -1651,11 +2020,418 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                     return real.strip()
             return self.client_address[0]
 
+        # -- OAuth 2.1 (for Gemini / ChatGPT style connectors) ----------
+        def _base_url(self):
+            host = self._safe_host()
+            if host:
+                proto = self.headers.get("X-Forwarded-Proto", "")
+                if proto not in ("http", "https"):
+                    proto = "http" if host.startswith(
+                        ("127.0.0.1", "localhost")) else "https"
+                return f"{proto}://{host}"
+            if cfg.public_url:
+                return cfg.public_url.rstrip("/").removesuffix("/mcp")
+            return ""
+
+        def _www_authenticate(self):
+            base = self._base_url()
+            if base:
+                return (f'Bearer resource_metadata="{base}'
+                        f'/.well-known/oauth-protected-resource/mcp", '
+                        f'scope="mcp"')
+            return 'Bearer realm="omni-agent-remote"'
+
+        def _send_html(self, code, body):
+            data = body.encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; "
+                "frame-ancestors 'none'; base-uri 'none'")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _redirect(self, url):
+            self.send_response(302)
+            self.send_header("Location", url)
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+
+        def _oauth_error(self, code, error, description=""):
+            self._send_json(code, {"error": error,
+                                   "error_description": description},
+                            {"Cache-Control": "no-store",
+                             "Pragma": "no-cache"})
+
+        def _oauth_metadata(self):
+            base = self._base_url()
+            self._send_json(200, {
+                "issuer": base,
+                "authorization_endpoint": f"{base}/oauth/authorize",
+                "token_endpoint": f"{base}/oauth/token",
+                "registration_endpoint": f"{base}/oauth/register",
+                "revocation_endpoint": f"{base}/oauth/revoke",
+                "response_types_supported": ["code"],
+                "grant_types_supported": ["authorization_code",
+                                          "refresh_token"],
+                "code_challenge_methods_supported": ["S256"],
+                "token_endpoint_auth_methods_supported": [
+                    "client_secret_basic", "client_secret_post", "none"],
+                "revocation_endpoint_auth_methods_supported": [
+                    "client_secret_basic", "client_secret_post", "none"],
+                "scopes_supported": list(OAUTH_SCOPES),
+            }, {"Access-Control-Allow-Origin": "*"})
+
+        def _oauth_protected_resource(self):
+            base = self._base_url()
+            self._send_json(200, {
+                "resource": f"{base}/mcp",
+                "authorization_servers": [base],
+                "bearer_methods_supported": ["header"],
+                "scopes_supported": list(OAUTH_SCOPES),
+            }, {"Access-Control-Allow-Origin": "*"})
+
+        def _read_form_body(self):
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return {}
+            if length <= 0 or length > MAX_BODY:
+                return {}
+            raw = self.rfile.read(length)
+            ctype = (self.headers.get("Content-Type") or "").lower()
+            if "application/json" in ctype:
+                try:
+                    body = json.loads(raw)
+                    return body if isinstance(body, dict) else {}
+                except Exception:
+                    return {}
+            return {k: v[0] for k, v in
+                    parse_qs(raw.decode("utf-8", "replace")).items()}
+
+        def _client_credentials(self, form):
+            """Client id/secret from Basic auth or form body."""
+            auth = self.headers.get("Authorization") or ""
+            if auth.lower().startswith("basic "):
+                try:
+                    decoded = base64.b64decode(
+                        auth[6:].strip()).decode()
+                    cid, _, secret = decoded.partition(":")
+                    return unquote(cid), unquote(secret)
+                except Exception:
+                    return "", ""
+            return (str(form.get("client_id") or ""),
+                    str(form.get("client_secret") or ""))
+
+        def _oauth_register(self):
+            ip = self._client_ip()
+            if guard.oauth.throttled(ip, "registrations", 30, 3600):
+                self._oauth_error(429, "too_many_requests",
+                                  "registration rate limit")
+                return
+            guard.oauth.note_failure(ip, "registrations")
+            meta = self._read_json_body()
+            try:
+                rec, secret = guard.oauth.register_client(meta)
+            except ValueError as e:
+                self._oauth_error(400, str(e), "invalid client metadata")
+                return
+            audit.write({"event": "oauth_client_registered", "ip": ip,
+                         "client": rec["client_name"]})
+            out = {
+                "client_id": rec["client_id"],
+                "client_id_issued_at": rec["created_at"],
+                "client_name": rec["client_name"],
+                "redirect_uris": rec["redirect_uris"],
+                "grant_types": rec["grant_types"],
+                "response_types": rec["response_types"],
+                "token_endpoint_auth_method":
+                    rec["token_endpoint_auth_method"],
+            }
+            if secret:
+                out["client_secret"] = secret
+                out["client_secret_expires_at"] = 0
+            self._send_json(201, out, {"Cache-Control": "no-store"})
+
+        def _authorize_params(self, src):
+            return {k: str(src.get(k) or "") for k in (
+                "response_type", "client_id", "redirect_uri", "scope",
+                "state", "code_challenge", "code_challenge_method",
+                "resource")}
+
+        def _authorize_redirect_error(self, params, error, description):
+            qs = {"error": error, "error_description": description}
+            if params.get("state"):
+                qs["state"] = params["state"]
+            sep = "&" if "?" in params["redirect_uri"] else "?"
+            self._redirect(params["redirect_uri"] + sep + urlencode(qs))
+
+        def _validate_authorize(self, params):
+            """Return (client, error_page_or_None). Redirectable errors
+            are sent by the caller when client+redirect are valid."""
+            client = guard.oauth.get_client(params["client_id"])
+            if client is None:
+                return None, "unknown_client"
+            if params["redirect_uri"] not in client["redirect_uris"]:
+                return None, "bad_redirect"
+            return client, None
+
+        def _oauth_authorize_get(self):
+            qs = parse_qs(urlparse(self.path).query)
+            params = self._authorize_params(
+                {k: v[0] for k, v in qs.items()})
+            client, problem = self._validate_authorize(params)
+            if problem:
+                self._send_html(400, _oauth_page(
+                    "连接请求无效",
+                    "<p>这个授权链接有问题（客户端未登记或回跳地址"
+                    "不匹配）。请回到应用里重新发起连接。</p>"))
+                return
+            if params["response_type"] != "code":
+                self._authorize_redirect_error(
+                    params, "unsupported_response_type",
+                    "only code is supported")
+                return
+            if (not params["code_challenge"]
+                    or params["code_challenge_method"] != "S256"):
+                self._authorize_redirect_error(
+                    params, "invalid_request", "PKCE S256 is required")
+                return
+            scopes = params["scope"].split() or ["mcp"]
+            if not set(scopes) <= set(OAUTH_SCOPES):
+                self._authorize_redirect_error(
+                    params, "invalid_scope", "unknown scope")
+                return
+            self._render_consent(params, client)
+
+        def _render_consent(self, params, client, error=""):
+            import html as html_mod
+            nonce = guard.oauth.new_nonce(
+                params["client_id"], params["redirect_uri"],
+                params["code_challenge"])
+            hidden = "".join(
+                f'<input type="hidden" name="{k}" '
+                f'value="{html_mod.escape(v, quote=True)}">'
+                for k, v in params.items())
+            devices = []
+            if registry:
+                try:
+                    devices = [h["name"] for h in registry.status_list()]
+                except Exception:
+                    devices = []
+            options = ['<option value="">全部设备（连接后自己选）</option>']
+            for name in devices:
+                esc = html_mod.escape(name, quote=True)
+                options.append(f'<option value="{esc}">{esc}</option>')
+            err = (f'<p class="err">{html_mod.escape(error)}</p>'
+                   if error else "")
+            client_name = html_mod.escape(client["client_name"])
+            redirect_host = html_mod.escape(
+                urlparse(params["redirect_uri"]).hostname or "")
+            self._send_html(200, _oauth_page(
+                "允许连接你的电脑？",
+                f"""{err}
+<p><b>{client_name}</b> 想通过 Omni-Agent-Remote 控制你的电脑
+（授权后回跳到 {redirect_host}）。</p>
+<form method="post" action="/oauth/authorize">
+{hidden}
+<input type="hidden" name="nonce" value="{nonce}">
+<label>权限（用管理员密码时生效）
+<select name="scope_choice">
+<option value="full">完整控制（看屏幕、点鼠标、打字、执行命令）</option>
+<option value="readonly">只读（只能看屏幕和状态）</option>
+</select></label>
+<label>绑定设备（用管理员密码时生效）
+<select name="host_choice">{''.join(options)}</select></label>
+<label>管理员密码，或已有的 token
+<input type="password" name="credential" autocomplete="current-password"
+ required autofocus></label>
+<p class="hint">用管理员密码会新建一把专用钥匙（后台 Token 管理里可撤销、
+改权限）；粘贴已有 token 则沿用它的权限。注意：设了 IP 白名单的 token
+会因为应用服务器 IP 不在名单内而连不上。</p>
+<div class="row">
+<button type="submit" name="action" value="approve" class="primary">
+同意连接</button>
+<button type="submit" name="action" value="deny">拒绝</button>
+</div>
+</form>"""))
+
+        def _oauth_authorize_post(self):
+            ip = self._client_ip()
+            form = self._read_form_body()
+            params = self._authorize_params(form)
+            client, problem = self._validate_authorize(params)
+            if problem:
+                self._send_html(400, _oauth_page(
+                    "连接请求无效",
+                    "<p>这个授权请求有问题，请回到应用里重新发起连接。</p>"))
+                return
+            if form.get("action") == "deny":
+                self._authorize_redirect_error(
+                    params, "access_denied", "user denied")
+                return
+            if guard.oauth.throttled(ip, "failures", 10, 600):
+                self._send_html(429, _oauth_page(
+                    "尝试太多次",
+                    "<p>密码错误次数太多，请过几分钟再试。</p>"))
+                return
+            if not guard.oauth.consume_nonce(
+                    str(form.get("nonce") or ""), params["client_id"],
+                    params["redirect_uri"], params["code_challenge"]):
+                self._render_consent(params, client,
+                                     "页面已过期，请重新确认。")
+                return
+            credential = str(form.get("credential") or "")
+            token_name = ""
+            if credential and admin.enabled() and \
+                    admin.check_password(credential):
+                scope_choice = form.get("scope_choice")
+                if scope_choice not in ("full", "readonly"):
+                    scope_choice = "full"
+                host_choice = str(form.get("host_choice") or "").strip()
+                token_name = _ensure_oauth_token(
+                    cfg, client, scope_choice, host_choice)
+                audit.write({"event": "oauth_authorized", "ip": ip,
+                             "client": client["client_name"],
+                             "token": token_name, "via": "admin"})
+            else:
+                digest = _sha256_hex(credential) if credential else ""
+                for rec in cfg.tokens():
+                    if credential and hmac.compare_digest(
+                            digest, rec.get("sha256", "")):
+                        if not (rec.get("expires_at")
+                                and rec["expires_at"] < time.time()):
+                            token_name = rec["name"]
+                        break
+                if token_name:
+                    audit.write({"event": "oauth_authorized", "ip": ip,
+                                 "client": client["client_name"],
+                                 "token": token_name, "via": "token"})
+            if not token_name:
+                guard.oauth.note_failure(ip, "failures")
+                audit.write({"event": "oauth_authorize_fail", "ip": ip,
+                             "client": client["client_name"]})
+                self._render_consent(
+                    params, client, "密码或 token 不对，请再试一次。")
+                return
+            scopes = [s for s in params["scope"].split()
+                      if s in OAUTH_SCOPES] or ["mcp"]
+            code = guard.oauth.create_code(
+                params["client_id"], params["redirect_uri"],
+                params["code_challenge"], token_name, " ".join(scopes))
+            qs = {"code": code}
+            if params["state"]:
+                qs["state"] = params["state"]
+            sep = "&" if "?" in params["redirect_uri"] else "?"
+            self._redirect(params["redirect_uri"] + sep + urlencode(qs))
+
+        def _oauth_token(self):
+            ip = self._client_ip()
+            form = self._read_form_body()
+            client_id, secret = self._client_credentials(form)
+            client = guard.oauth.verify_client(client_id, secret)
+            if client is None:
+                guard.oauth.note_failure(ip, "failures")
+                self._send_json(401, {"error": "invalid_client",
+                                      "error_description":
+                                      "client authentication failed"},
+                                {"WWW-Authenticate": 'Basic realm="oauth"',
+                                 "Cache-Control": "no-store"})
+                return
+            grant_type = str(form.get("grant_type") or "")
+            if grant_type == "authorization_code":
+                rec = guard.oauth.redeem_code(
+                    str(form.get("code") or ""), client_id,
+                    str(form.get("redirect_uri") or ""),
+                    str(form.get("code_verifier") or ""))
+                if rec is None:
+                    guard.oauth.note_failure(ip, "failures")
+                    self._oauth_error(400, "invalid_grant",
+                                      "code invalid, expired or PKCE "
+                                      "check failed")
+                    return
+                token_name, scope, family = (rec["token_name"],
+                                             rec["scope"], None)
+            elif grant_type == "refresh_token":
+                rec = guard.oauth.rotate_refresh(
+                    str(form.get("refresh_token") or ""), client_id)
+                if rec is None:
+                    guard.oauth.note_failure(ip, "failures")
+                    self._oauth_error(400, "invalid_grant",
+                                      "refresh token invalid or revoked")
+                    return
+                token_name, scope, family = (rec["token_name"],
+                                             rec["scope"],
+                                             rec.get("family"))
+            else:
+                self._oauth_error(400, "unsupported_grant_type",
+                                  "use authorization_code or refresh_token")
+                return
+            # Bound gateway token must still exist (revocation check).
+            if not any(r["name"] == token_name for r in cfg.tokens()):
+                self._oauth_error(400, "invalid_grant",
+                                  "bound token was revoked")
+                return
+            access, refresh = guard.oauth.issue_tokens(
+                client_id, token_name, scope, family)
+            audit.write({"event": "oauth_token_issued", "ip": ip,
+                         "client": client["client_name"],
+                         "token": token_name, "grant": grant_type})
+            self._send_json(200, {
+                "access_token": access,
+                "token_type": "Bearer",
+                "expires_in": OAUTH_ACCESS_TTL,
+                "refresh_token": refresh,
+                "scope": scope,
+            }, {"Cache-Control": "no-store", "Pragma": "no-cache"})
+
+        def _oauth_revoke(self):
+            form = self._read_form_body()
+            client_id, secret = self._client_credentials(form)
+            if guard.oauth.verify_client(client_id, secret) is None:
+                self._oauth_error(401, "invalid_client",
+                                  "client authentication failed")
+                return
+            guard.oauth.revoke(str(form.get("token") or ""))
+            self._send_json(200, {}, {"Cache-Control": "no-store"})
+
         # -- routes ------------------------------------------------------
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
             if path in ("/healthz", "/health"):
                 self._send_json(200, {"ok": True})
+            elif path in ("/.well-known/oauth-authorization-server",
+                          "/.well-known/openid-configuration"):
+                self._oauth_metadata()
+            elif path in ("/.well-known/oauth-protected-resource",
+                          "/.well-known/oauth-protected-resource/mcp"):
+                self._oauth_protected_resource()
+            elif path == "/oauth/authorize":
+                self._oauth_authorize_get()
+            elif path == "/mcp":
+                # No server-initiated SSE stream; but answer unauthenticated
+                # probes with 401 + resource_metadata so OAuth clients can
+                # discover the authorization server.
+                try:
+                    token = guard.check(self._client_ip(),
+                                        self.headers.get("Authorization"))
+                except PermissionError:
+                    token = None
+                if token is None:
+                    self._send_json(
+                        401, {"error": "missing or invalid bearer token"},
+                        {"WWW-Authenticate": self._www_authenticate()})
+                else:
+                    self._send_json(
+                        405, {"error": "stateless server; POST JSON-RPC"},
+                        {"Allow": "POST"})
             elif path == "/agent":
                 self._agent_ws()
             elif path == "/remote-tunnel":
@@ -2157,8 +2933,38 @@ def make_handler(cfg, audit, guard, admin, registry=None):
             self._send_json(405, {"error": "stateless server; no session to delete"},
                             {"Allow": "POST"})
 
+        def do_OPTIONS(self):
+            path = self.path.split("?")[0].rstrip("/")
+            if path in ("/mcp", "/oauth/token", "/oauth/register",
+                        "/oauth/revoke"):
+                self.send_response(204)
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods",
+                                 "POST, GET, OPTIONS")
+                self.send_header(
+                    "Access-Control-Allow-Headers",
+                    "Authorization, Content-Type, Mcp-Session-Id, "
+                    "MCP-Protocol-Version")
+                self.send_header("Access-Control-Max-Age", "86400")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self._send_json(405, {"error": "method not allowed"})
+
         def do_POST(self):
             path = self.path.split("?")[0].rstrip("/")
+            if path == "/oauth/register":
+                self._oauth_register()
+                return
+            if path == "/oauth/authorize":
+                self._oauth_authorize_post()
+                return
+            if path == "/oauth/token":
+                self._oauth_token()
+                return
+            if path == "/oauth/revoke":
+                self._oauth_revoke()
+                return
             if path == "/api/host/unregister":
                 body = self._read_json_body()
                 record = (registry.authenticate(body.get("host_id", ""),
@@ -2217,7 +3023,8 @@ def make_handler(cfg, audit, guard, admin, registry=None):
             if token is None:
                 audit.write({"event": "auth_fail", "ip": ip})
                 self._send_json(401, {"error": "missing or invalid bearer token"},
-                                {"WWW-Authenticate": 'Bearer realm="mcp-gateway"'})
+                                {"WWW-Authenticate":
+                                 self._www_authenticate()})
                 return
             try:
                 length = int(self.headers.get("Content-Length") or 0)
