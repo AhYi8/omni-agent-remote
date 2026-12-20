@@ -7,7 +7,7 @@
 | 区域 | 负责人 |
 |---|---|
 | `streamer/`（Rust 原生推流）、远程桌面前端（`remote.js`/`remote.css`，第 1 步拆出） | Antigravity |
-| `gateway.py`、`agent.ps1`/`agent.py` 客户端、安装/卸载脚本、后台控制台（`admin.html` 非远控部分）、Docker/部署/发版、文档 | Muse |
+| `gateway.py` + `gateway_common.py`/`gateway_tools.py`/`gateway_oauth.py`/`gateway_remote.py`（第 2 步拆出）、`agent-src/` 分片（`agent.ps1` 为构建产物，第 3 步）/`agent.py` 客户端、安装/卸载脚本、后台控制台（`admin.html` 非远控部分）、Docker/部署/发版、文档 | Muse |
 | 共同契约：WS 协议、DataChannel 消息、manifest 字段、MCP 工具清单（见 `docs/PROTOCOL.md`） | 双方确认后改 |
 
 - **互审**：谁做完，另一方审查一遍再合入/上线。Antigravity 的提交由 Muse 独立核验
@@ -28,6 +28,33 @@
   `docker-compose.yml`（host 网络、容器名 `mcp-gateway`）与 `mediamtx.yml`
   （`webrtcAdditionalHosts` 公网地址）是生产专属，部署时只同步代码文件，
   不用仓库版覆盖这两个文件。生产文件为 CRLF，同步时保持 CRLF 以免 manifest sha 无谓变化。
+
+## 多 Agent 扩展预想（将来 DSH 等加入时照此办理）
+
+当前是双人（Muse × Antigravity），规矩按「N 个 Agent」设计，新增 Agent
+只需在下表登记一行，不改流程：
+
+| Agent | 分支前缀 | 负责区域 | 审查搭档 |
+|---|---|---|---|
+| Muse | `claude/*` | 网关/客户端/部署发版（见上表） | Antigravity |
+| Antigravity | `antigravity/*` | `streamer/`、远控前端 | Muse |
+| （预留）DSH | `dsh/*` | 待定，登记时划定 | 任一已登记 Agent |
+| （预留）新 Agent | `<名字>/*` | 待定，登记时划定 | 任一已登记 Agent |
+
+- **区域所有权**：每个文件/目录同一时间只有一个负责人；新 Agent 加入时先划
+  区域再开工，区域重叠的先拆文件（模块化就是为这个）。改别人区域先打招呼，
+  大改先在分支里做、由区域负责人审查。
+- **互审配对**：每个提交至少被一个非作者 Agent 审查后才能合入 `main`；
+  审查只读报告、作者自己修。审查结论记在合并提交或汇报里。
+- **契约冻结**：跨区域接口（WS 协议、DataChannel 消息、manifest 字段、
+  MCP 工具清单、agent-src 分片顺序）只写在 `docs/PROTOCOL.md` 与本文件，
+  改契约须所有受影响区域的负责人确认，并在同一提交里更新文档。
+- **发版经理唯一**：无论多少 Agent，`Dockerfile` pin、版本号、生产部署
+  始终只有一人（当前 Muse）；其他人交 `(tag, url, sha256, 摘要)`。
+- **并行隔离**：同一台机器上并行开发各用独立 `git worktree` + 各自的
+  任务目录，不共享工作目录、不共用未提交改动。
+- **构建产物不手改**：`agent.ps1` 由 `agent-src/` 分片经 `build_agent.py`
+  生成；谁改分片谁重跑构建并一起提交，`tests/test_agent_build.py` 拦漂移。
 
 ## 构建与发布流程（禁止自动触发 GitHub Workflow）
 
@@ -70,7 +97,7 @@
 
 ## 项目硬性约束
 
-- **`agent.ps1` 必须保持 100% 纯 ASCII**（PS5.1 无 BOM 按 GBK 解析，非 ASCII 会导致客户端启动崩溃）；每次修改须递增 `$script:ClientVersion`，并同步更新 `tests/test_remote.py` 断言。
+- **`agent.ps1` 必须保持 100% 纯 ASCII**（PS5.1 无 BOM 按 GBK 解析，非 ASCII 会导致客户端启动崩溃）；它是 `agent-src/` 分片的构建产物（`python3 build_agent.py`），不要直接改。改客户端行为须递增 `agent-src/01-header.ps1` 的 `$script:ClientVersion` 并同步更新 `tests/test_remote.py` 断言；纯搬移/注释不升版本。
 - `gateway.py` 本地改动后执行 `python -m py_compile gateway.py` 校验语法。
 - `agent.ps1` 启动原生推流时会自动校验 `manifest.json` 的 `streamer_sha256` 并热更新 `streamer.exe`。
 - 不要将密钥、密码或临时文件提交进仓库。
