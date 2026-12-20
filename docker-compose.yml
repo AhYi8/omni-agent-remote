@@ -1,7 +1,7 @@
 services:
-  win-agent-remote:
-    image: ghcr.io/ahyi8/win-agent-remote:latest
-    container_name: win-agent-remote
+  omni-agent-remote:
+    image: ghcr.io/ahyi8/omni-agent-remote:latest
+    container_name: omni-agent-remote
     restart: unless-stopped
     ports:
       - "127.0.0.1:8766:8766"
@@ -25,14 +25,14 @@ services:
   # gateway wss /remote-tunnel, no config); WebRTC media UDP/TCP 8189.
   mediamtx:
     image: bluenviron/mediamtx:latest
-    container_name: win-agent-remote-mediamtx
+    container_name: omni-agent-remote-mediamtx
     restart: unless-stopped
     environment:
       # Auth callback must reach the gateway container by service
       # name: inside this container 127.0.0.1 is MediaMTX itself,
       # not the gateway (mediamtx.yml keeps the loopback default
       # for host-network deployments).
-      MTX_AUTHHTTPADDRESS: "http://win-agent-remote:8766/internal/mediamtx/auth"
+      MTX_AUTHHTTPADDRESS: "http://omni-agent-remote:8766/internal/mediamtx/auth"
       # Browsers need a reachable ICE candidate: set this to your
       # public domain or IP, e.g. MTX_WEBRTCADDITIONALHOSTS: "mcp.example.com"
       # MTX_WEBRTCADDITIONALHOSTS: "your-domain.example.com"

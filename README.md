@@ -1,10 +1,10 @@
 <div align="center">
 
-<img src="docs/logo.png" width="140" alt="Win Agent Remote logo">
+<img src="docs/logo.png" width="140" alt="Omni Agent Remote logo">
 
-# Win Agent Remote
+# Omni Agent Remote
 
-**让任何 AI Agent 远程控制你的 Windows 电脑 · MCP 版**
+**面向 AI Agent 的跨平台设备操控中心（Windows / Linux / macOS）· MCP 网关 / P2P 远控 / SSH 终端**
 
 给 Agent 一个 URL + token，它就能看屏幕、点鼠标、打字、执行命令、传文件——
 哪怕它是没有持久工作区的沙盒 Agent。
@@ -12,7 +12,7 @@
 [![License](https://img.shields.io/badge/License-AGPL--3.0--or--later-blue)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-stdlib%20only-brightgreen)](gateway.py)
 [![Docker](https://img.shields.io/badge/Docker-零配置启动-blue)](#部署零配置)
-[![GHCR](https://img.shields.io/badge/GHCR-ghcr.io%2Fahyi8%2Fwin--agent--remote-blue)](https://github.com/AhYi8/win-agent-remote/pkgs/container/win-agent-remote)
+[![GHCR](https://img.shields.io/badge/GHCR-ghcr.io%2Fahyi8%2Fomni--agent--remote-blue)](https://github.com/AhYi8/omni-agent-remote/pkgs/container/omni-agent-remote)
 
 [界面](#界面) · [架构](#架构) · [核心特性](#核心特性) · [快速开始](#部署零配置) · [安全说明](#安全说明) · [License](#许可)
 
@@ -82,9 +82,9 @@ Agent ──HTTPS /mcp + Bearer token──▶ 网关（Docker，127.0.0.1:8766�
 ## 部署（零配置）
 
 ```bash
-docker run -d --name win-agent-remote -p 127.0.0.1:8766:8766 \
-  -v ./state:/state ghcr.io/ahyi8/win-agent-remote:latest
-docker logs win-agent-remote   # 首次启动会打印管理员密码和初始 token
+docker run -d --name omni-agent-remote -p 127.0.0.1:8766:8766 \
+  -v ./state:/state ghcr.io/ahyi8/omni-agent-remote:latest
+docker logs omni-agent-remote   # 首次启动会打印管理员密码和初始 token
 ```
 
 - 零配置启动：不用写任何配置文件。首次启动自动生成管理员密码和

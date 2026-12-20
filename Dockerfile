@@ -4,14 +4,14 @@ RUN pip install --no-cache-dir pillow \
 WORKDIR /app
 COPY gateway.py admin.html agent.ps1 install.ps1 uninstall.ps1 agent.py install.sh uninstall.sh mediamtx.yml /app/
 COPY vendor /app/vendor
-ARG WMCP_EXE_URL=https://github.com/AhYi8/win-agent-remote/releases/download/wmcp-exe-0.9.1/windows-mcp.exe
+ARG WMCP_EXE_URL=https://github.com/AhYi8/omni-agent-remote/releases/download/wmcp-exe-0.9.1/windows-mcp.exe
 ARG WMCP_EXE_SHA256=2b9bd531eec92f04cd63b76350636b188cd959d40b5d3804fa33e1b5a7a3129b
 RUN python3 -c "import urllib.request; urllib.request.urlretrieve('$WMCP_EXE_URL', '/app/vendor/windows-mcp.exe')" \
     && echo "$WMCP_EXE_SHA256  /app/vendor/windows-mcp.exe" | sha256sum -c - \
     && echo -n "0.9.1" > /app/vendor/windows-mcp-version.txt
 RUN python3 - <<'PYEOF'
 import hashlib, urllib.request, pathlib
-base = "https://github.com/AhYi8/win-agent-remote/releases/download/macos-mcp-0.4.7"
+base = "https://github.com/AhYi8/omni-agent-remote/releases/download/macos-mcp-0.4.7"
 pins = {"arm64": "d1bb4f2d399375f740d9e3efae1569c0ccd338be8214aadb097a27dee459a607",
         "x86_64": "1f1fbfc68347c994298aaee27283dea6a217c89069f1e52632ad2e2658b33e45"}
 for arch, pin in pins.items():
@@ -47,7 +47,7 @@ PYEOF
 # Optional native streamer.exe (built by build-streamer.yml from
 # streamer/; scrap/hwcodec reused from RustDesk). Supply a pinned
 # release asset at image build; without it clients use ffmpeg.
-ARG STREAMER_EXE_URL="https://github.com/AhYi8/win-agent-remote/releases/download/streamer-v0.1.33/streamer.exe"
+ARG STREAMER_EXE_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-v0.1.33/streamer.exe"
 ARG STREAMER_EXE_SHA256="0969cc7d14c601791bd223e1e44dda27823d49a7b3e02050a4ebd5802faa25fc"
 ARG STREAMER_VERSION="0.1.33"
 ENV STREAMER_EXE_URL=$STREAMER_EXE_URL STREAMER_EXE_SHA256=$STREAMER_EXE_SHA256 STREAMER_VERSION=$STREAMER_VERSION

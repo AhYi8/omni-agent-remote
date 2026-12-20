@@ -643,7 +643,7 @@ elif tool == "open_url":
     print("opened: " + p["url"])
 elif tool == "http_get":
     req = urllib.request.Request(
-        p["url"], headers={"User-Agent": "win-agent-remote http_get"})
+        p["url"], headers={"User-Agent": "omni-agent-remote http_get"})
     try:
         resp = urllib.request.urlopen(req, timeout=p["timeout_sec"])
         status, headers = resp.status, resp.headers
@@ -1621,7 +1621,7 @@ def make_handler(cfg, audit, guard, admin, registry=None):
     tunnels_lock = threading.Lock()
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
-        server_version = f"win-agent-remote/{VERSION}"
+        server_version = f"omni-agent-remote/{VERSION}"
 
         def log_message(self, fmt, *args):
             log(f"{self.client_address[0]} {fmt % args}")
@@ -2970,7 +2970,7 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                 self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "result": {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "win-agent-remote",
+                    "serverInfo": {"name": "omni-agent-remote",
                                    "version": VERSION},
                     "instructions": (
                         "Desktop control of the owner's Windows PCs plus "
@@ -3385,7 +3385,7 @@ def cmd_serve(args):
     handler = make_handler(cfg, audit, guard,
                            Admin(cfg), registry)
     server = ThreadingHTTPServer((cfg.listen_host, cfg.listen_port), handler)
-    log(f"win-agent-remote {VERSION} listening on "
+    log(f"omni-agent-remote {VERSION} listening on "
         f"{cfg.listen_host}:{cfg.listen_port}")
     server.serve_forever()
 

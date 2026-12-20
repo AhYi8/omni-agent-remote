@@ -156,7 +156,7 @@ def unit_tests():
     # service name (127.0.0.1 inside its container is itself)
     compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     assert ("MTX_AUTHHTTPADDRESS: "
-            '"http://win-agent-remote:8766/internal/mediamtx/auth"'
+            '"http://omni-agent-remote:8766/internal/mediamtx/auth"'
             in compose)
     # click bug regression: no PowerShell nested-struct assignment
     assert "$inp.mi.dwFlags" not in agent

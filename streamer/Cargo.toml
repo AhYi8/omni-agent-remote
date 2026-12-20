@@ -3,7 +3,7 @@ name = "win-agent-streamer"
 version = "0.1.33"
 edition = "2021"
 license = "AGPL-3.0-or-later"
-description = "Native remote-desktop streamer for win-agent-remote (scrap/hwcodec from RustDesk)"
+description = "Native remote-desktop streamer for omni-agent-remote (scrap/hwcodec from RustDesk)"
 
 [[bin]]
 name = "streamer"

@@ -1,4 +1,4 @@
-# win-agent-remote — Agent 开发与发布规范
+# omni-agent-remote — Agent 开发与发布规范
 
 ## 构建与发布流程（禁止自动触发 GitHub Workflow）
 

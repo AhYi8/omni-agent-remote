@@ -1,5 +1,5 @@
 #!/bin/bash
-# Win Agent Remote macOS / Linux uninstaller.
+# Omni Agent Remote macOS / Linux uninstaller.
 set -e
 SERVER="__SERVER_HTTPS__"
 if [ "$(uname -s)" = "Darwin" ]; then

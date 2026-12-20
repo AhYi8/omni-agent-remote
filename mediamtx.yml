@@ -1,4 +1,4 @@
-# MediaMTX: remote-desktop media forwarding for win-agent-remote.
+# MediaMTX: remote-desktop media forwarding for omni-agent-remote.
 # Publish: ffmpeg pushes RTSP/UDP (direct, low latency;
 # TCP fallback if UDP is blocked) to rtsp://<host>:8554/desktop-<id>;
 # 443-only PCs auto-relay RTSP bytes via gateway wss /remote-tunnel.

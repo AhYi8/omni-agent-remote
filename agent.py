@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Win Agent Remote Unix client (macOS & Linux): single file, stdlib only.
+"""Omni Agent Remote Unix client (macOS & Linux): single file, stdlib only.
 
 Connects out to the gateway over WSS and serves RPCs: shell exec,
 file transfer, DSH bridge, config get/set, self update, and on macOS

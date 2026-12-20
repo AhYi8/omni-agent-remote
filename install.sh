@@ -1,5 +1,5 @@
 #!/bin/bash
-# Win Agent Remote macOS / Linux installer (no sudo needed).
+# Omni Agent Remote macOS / Linux installer (no sudo needed).
 set -e
 SERVER="__SERVER__"
 CODE="__CODE__"
@@ -131,7 +131,7 @@ else
     mkdir -p "$UNIT_DIR"
     cat > "$UNIT_DIR/mcp-gateway-agent.service" <<EOF
 [Unit]
-Description=Win Agent Remote Client
+Description=Omni Agent Remote Client
 After=network-online.target
 
 [Service]
