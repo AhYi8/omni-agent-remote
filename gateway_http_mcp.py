@@ -14,7 +14,7 @@ from urllib.parse import quote
 from gateway_auth import summarize_args
 from gateway_common import SUPPORTED_PROTOCOLS, VERSION, log
 from gateway_tools import (
-    DEVICE_ID_PROP, LOCAL_TOOLS, MAX_OUTPUT, NEW_TOOL_NAMES, READONLY_TOOLS, check_sensitive_path, clean_new_tool_args, group_allowed, new_tool_command, tool_group)
+    DEVICE_ID_PROP, LOCAL_TOOLS, MAX_OUTPUT, NEW_TOOL_NAMES, READONLY_TOOLS, check_sensitive_path, clean_new_tool_args, group_allowed, new_tool_command, slim_desktop_tool, tool_group)
 
 
 class McpRoutes:
@@ -99,7 +99,7 @@ class McpRoutes:
             raw_tools = []
         tools = []
         for t in raw_tools:
-            t = json.loads(json.dumps(t))  # copy before mutating schema
+            t = slim_desktop_tool(json.loads(json.dumps(t)))
             schema = t.setdefault("inputSchema",
                                   {"type": "object", "properties": {}})
             schema.setdefault("properties", {})["device_id"] = DEVICE_ID_PROP
@@ -330,6 +330,35 @@ class McpRoutes:
                         part["text"] = part["text"][:MAX_OUTPUT] +\
                             "\n...[truncated]"
             elif name == "ssh_exec":
+                cwd = str(args.pop("cwd", "") or "").strip()
+                if cwd:
+                    if any(ord(c) < 32 for c in cwd):
+                        raise ValueError("cwd contains control characters")
+                    agent_os = getattr(self._agent(host_name), "os",
+                                       "windows")
+                    shell = str(args.get("shell") or "").lower() or (
+                        "powershell" if agent_os == "windows" else "bash")
+                    cmd = str(args.get("command") or "")
+                    if shell == "cmd":
+                        if '"' in cwd or "%" in cwd:
+                            raise ValueError(
+                                "cwd with quote/% not supported in cmd")
+                        args["command"] = 'cd /d "' + cwd + '" && ' + cmd
+                    elif shell in ("bash", "zsh"):
+                        args["command"] = (
+                            "cd -- '" + cwd.replace("'", "'\\''")
+                            + "' && " + cmd)
+                    else:
+                        # Base64 the path: PowerShell also treats
+                        # Unicode curly quotes as string delimiters,
+                        # so quote-doubling is not enough.
+                        b64 = base64.b64encode(
+                            cwd.encode()).decode()
+                        args["command"] = (
+                            "Set-Location -LiteralPath "
+                            "([Text.Encoding]::UTF8.GetString("
+                            "[Convert]::FromBase64String('" + b64
+                            + "'))) -ErrorAction Stop; " + cmd)
                 result = self._agent(host_name).call(
                     "exec", args, timeout=330)
             elif name == "gateway_status":

@@ -23,7 +23,7 @@ TOOL_GROUPS = {
     "desktop": {"list_windows", "focus_window", "open_url"},
     "command": {"ssh_exec", "system_info", "list_processes", "http_get"},
     "files": {"upload_file", "download_file", "list_dir", "read_file",
-              "write_file", "search_files"},
+              "write_file", "search_files", "file_ops"},
     "dsh": {"dsh"},
     "system": {"gateway_status", "list_devices"},
 }
@@ -31,10 +31,85 @@ LOCAL_TOOL_NAMES = {"Drag", "ssh_exec", "gateway_status", "upload_file",
                     "download_file", "list_devices", "dsh",
                     "list_dir", "read_file", "write_file", "search_files",
                     "system_info", "list_processes", "list_windows",
-                    "focus_window", "open_url", "http_get"}
+                    "focus_window", "open_url", "http_get", "file_ops"}
 NEW_TOOL_NAMES = {"list_dir", "read_file", "write_file", "search_files",
                   "system_info", "list_processes", "list_windows",
-                  "focus_window", "open_url", "http_get"}
+                  "focus_window", "open_url", "http_get", "file_ops"}
+
+# Core preset for token config: local tools + the desktop tools that
+# audit logs show actually get used. Mirrored as CORE_SET in
+# admin.html; tests/test_gateway.py asserts the two stay in sync.
+CORE_DESKTOP_TOOLS = {"Screenshot", "Snapshot", "Click", "Type",
+                      "Shortcut", "Scroll", "Move", "ControlStatus",
+                      "Wait"}
+
+# Short replacements for verbose upstream desktop-tool descriptions;
+# tools/list is paid for in context on every session.
+DESKTOP_SHORT_DESCRIPTIONS = {
+    "Snapshot": "UI element tree with coordinates; use_vision=true "
+                "also returns a screenshot. region=[left,top,right,"
+                "bottom]. Start here to see clickable elements.",
+    "Screenshot": "Plain screenshot image. region=[left,top,right,"
+                  "bottom].",
+    "Click": "Click at loc=[x, y] or on label (left/right/middle, "
+             "single/double).",
+    "Type": "Type text; provide loc=[x, y] or label of the field, "
+            "optionally clear first and press Enter after.",
+    "Scroll": "Scroll at loc=[x, y] or the current cursor position.",
+    "Move": "Move the mouse to loc=[x, y]; drag=true drags from "
+            "from_loc.",
+    "Shortcut": "Press a keyboard shortcut, e.g. ctrl+c.",
+    "Wait": "Wait a number of seconds.",
+    "WaitFor": "Wait until condition holds: text_exists / "
+               "active_window / element_exists / element_enabled / "
+               "focused_element (or timeout).",
+    "Scrape": "Extract readable text/content from the current page.",
+    "MultiSelect": "Select multiple UI elements at once.",
+    "MultiEdit": "Edit multiple fields: locs=[[x,y,text],...] or "
+                 "labels=[[label,text],...].",
+    "Clipboard": "Read or write the system clipboard text.",
+    "App": "mode=launch / launch_executable / resize / switch an "
+           "application or window (no close mode).",
+    "Process": "List or kill processes.",
+    "Notification": "Show a system notification (title + message; "
+                    "app_id is an AppUserModelID, not a display name).",
+    "ControlStatus": "Whether desktop control is enabled; "
+                     "release=true hands control back to the user.",
+    "DisplayInventory": "List displays with size and scaling.",
+    "PowerShell": "Run a PowerShell command (prefer ssh_exec).",
+}
+
+
+def slim_desktop_tool(tool):
+    """Shrink a forwarded desktop tool for tools/list: short tool
+    description, parameter descriptions truncated (not dropped --
+    some carry the only format/enum hints), schema noise removed.
+    Never pop keys from a properties mapping: those are parameter
+    names (e.g. Notification.title), not schema metadata."""
+    name = tool.get("name", "")
+    if name in DESKTOP_SHORT_DESCRIPTIONS:
+        tool["description"] = DESKTOP_SHORT_DESCRIPTIONS[name]
+    elif len(tool.get("description", "")) > 200:
+        tool["description"] = tool["description"][:200].rstrip() + "..."
+    def strip(node):
+        if isinstance(node, dict):
+            desc = node.get("description")
+            if isinstance(desc, str) and len(desc) > 140:
+                node["description"] = desc[:140].rstrip() + "..."
+            node.pop("title", None)
+            node.pop("examples", None)
+            for key, v in node.items():
+                if key in ("properties", "$defs", "definitions") \
+                        and isinstance(v, dict):
+                    for sub in v.values():
+                        strip(sub)
+                else:
+                    strip(v)
+        elif isinstance(node, list):
+            for v in node:
+                strip(v)
+    strip(tool.get("inputSchema") or {})
+    return tool
 
 
 def tool_group(name):
@@ -94,6 +169,9 @@ LOCAL_TOOLS = [
                           "default": "powershell"},
                 "timeout_sec": {"type": "integer", "minimum": 1,
                                 "maximum": 300, "default": 60},
+                "cwd": {"type": "string",
+                        "description": "Working directory to cd into "
+                                       "before running"},
                 "device_id": DEVICE_ID_PROP,
             },
             "required": ["command"],
@@ -293,6 +371,22 @@ LOCAL_TOOLS = [
                           "maximum": 1048576, "default": 204800},
             "device_id": DEVICE_ID_PROP}, "required": ["url"]},
     },
+    {
+        "name": "file_ops",
+        "description": "File operations without shell quoting: move, "
+                       "copy, delete (file or empty dir; recursive=true "
+                       "for a tree), or mkdir. Paths are absolute.",
+        "inputSchema": {"type": "object", "properties": {
+            "action": {"type": "string",
+                       "enum": ["move", "copy", "delete", "mkdir"]},
+            "path": {"type": "string"},
+            "dest": {"type": "string",
+                     "description": "Destination for move/copy"},
+            "recursive": {"type": "boolean", "default": False},
+            "overwrite": {"type": "boolean", "default": False},
+            "device_id": DEVICE_ID_PROP},
+            "required": ["action", "path"]},
+    },
 ]
 MAX_BODY = 14 * 1024 * 1024
 MAX_OUTPUT = 200 * 1024
@@ -449,6 +543,31 @@ $body = [Text.Encoding]::UTF8.GetString($buf, 0,
   [Math]::Min($read, $p.max_bytes))
 if ($read -gt $p.max_bytes) { $body += "`n...[truncated]" }
 "status: $status`n--- headers ---`n$htext`n--- body ---`n$body"
+""",
+    "file_ops": r"""
+switch ($p.action) {
+  'mkdir' { New-Item -ItemType Directory -Path $p.path -Force | Out-Null
+            "mkdir: $($p.path)" }
+  'delete' {
+    if (-not (Test-Path -LiteralPath $p.path)) { throw "not found: $($p.path)" }
+    if ($p.recursive) { Remove-Item -LiteralPath $p.path -Recurse -Force }
+    else { Remove-Item -LiteralPath $p.path -Force -Confirm:$false }
+    "deleted: $($p.path)" }
+  default {
+    if (-not (Test-Path -LiteralPath $p.path)) { throw "not found: $($p.path)" }
+    $srcFull = [IO.Path]::GetFullPath($p.path)
+    $dstFull = [IO.Path]::GetFullPath($p.dest)
+    if ($srcFull -ieq $dstFull) { throw "source and dest are the same path" }
+    if (Test-Path -LiteralPath $p.dest) {
+      if (-not $p.overwrite) { throw "dest exists (pass overwrite=true): $($p.dest)" }
+      Remove-Item -LiteralPath $p.dest -Recurse -Force -Confirm:$false }
+    if ($p.action -eq 'move') {
+      Move-Item -LiteralPath $p.path -Destination $p.dest
+      "moved: $($p.path) -> $($p.dest)" }
+    else {
+      Copy-Item -LiteralPath $p.path -Destination $p.dest -Recurse
+      "copied: $($p.path) -> $($p.dest)" } }
+}
 """,
 }
 
@@ -631,6 +750,37 @@ elif tool == "http_get":
     htext = "\n".join(f"{k}: {v}" for k, v in headers.items())
     print(f"status: {status}\n--- headers ---\n{htext}\n"
           f"--- body ---\n{text}")
+elif tool == "file_ops":
+    src, dest = Path(p["path"]), Path(p.get("dest") or "")
+    if p["action"] == "mkdir":
+        src.mkdir(parents=True, exist_ok=True); print(f"mkdir: {src}")
+    elif p["action"] == "delete":
+        if not src.exists() and not src.is_symlink():
+            raise SystemExit(f"not found: {src}")
+        if src.is_dir() and not src.is_symlink():
+            shutil.rmtree(src) if p.get("recursive") else src.rmdir()
+        else:
+            src.unlink()
+        print(f"deleted: {src}")
+    elif p["action"] in ("move", "copy"):
+        if not src.exists() and not src.is_symlink():
+            raise SystemExit(f"not found: {src}")
+        if os.path.abspath(src) == os.path.abspath(dest):
+            raise SystemExit("source and dest are the same path")
+        if dest.exists() or dest.is_symlink():
+            if not p.get("overwrite"):
+                raise SystemExit(
+                    f"dest exists (pass overwrite=true): {dest}")
+            if dest.is_dir() and not dest.is_symlink():
+                shutil.rmtree(dest)
+            else:
+                dest.unlink()
+        if p["action"] == "move":
+            shutil.move(str(src), str(dest)); print(f"moved: {src} -> {dest}")
+        elif src.is_dir() and not src.is_symlink():
+            shutil.copytree(src, dest); print(f"copied: {src} -> {dest}")
+        else:
+            shutil.copy2(src, dest); print(f"copied: {src} -> {dest}")
 else:
     raise SystemExit("unknown tool " + tool)
 '''
@@ -651,7 +801,7 @@ _SENSITIVE_PATH_PARTS = (
 )
 
 def check_sensitive_path(path):
-    low = (path or "").replace("/", "\\").lower()
+    low = (path or "").replace("/", "\\").lower().rstrip("\\") + "\\"
     if any(part.replace("/", "\\") in low
            for part in _SENSITIVE_PATH_PARTS):
         raise ValueError("path is in a protected location "
@@ -710,8 +860,20 @@ def clean_new_tool_args(name, args):
                                             1, 120)
             out["max_bytes"] = _clamp_int(args.get("max_bytes"), 204800,
                                           1, 1048576)
+    elif name == "file_ops":
+        action = req_str("action")
+        if action not in ("move", "copy", "delete", "mkdir"):
+            raise ValueError("action must be move/copy/delete/mkdir")
+        out = {"action": action, "path": req_str("path"),
+               "dest": opt_str("dest"),
+               "recursive": args.get("recursive") is True,
+               "overwrite": args.get("overwrite") is True}
+        if action in ("move", "copy") and not out["dest"]:
+            raise ValueError("dest is required for move/copy")
     if out.get("path"):
         check_sensitive_path(out["path"])
+    if out.get("dest"):
+        check_sensitive_path(out["dest"])
     return out
 
 
