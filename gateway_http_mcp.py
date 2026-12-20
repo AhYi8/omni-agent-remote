@@ -334,20 +334,31 @@ class McpRoutes:
                 if cwd:
                     if any(ord(c) < 32 for c in cwd):
                         raise ValueError("cwd contains control characters")
-                    shell = str(args.get("shell") or "powershell").lower()
+                    agent_os = getattr(self._agent(host_name), "os",
+                                       "windows")
+                    shell = str(args.get("shell") or "").lower() or (
+                        "powershell" if agent_os == "windows" else "bash")
                     cmd = str(args.get("command") or "")
                     if shell == "cmd":
-                        args["command"] = (
-                            'cd /d "' + cwd.replace('"', "") + '" && '
-                            + cmd)
+                        if '"' in cwd or "%" in cwd:
+                            raise ValueError(
+                                "cwd with quote/% not supported in cmd")
+                        args["command"] = 'cd /d "' + cwd + '" && ' + cmd
                     elif shell in ("bash", "zsh"):
                         args["command"] = (
-                            "cd '" + cwd.replace("'", "'\\''")
+                            "cd -- '" + cwd.replace("'", "'\\''")
                             + "' && " + cmd)
                     else:
+                        # Base64 the path: PowerShell also treats
+                        # Unicode curly quotes as string delimiters,
+                        # so quote-doubling is not enough.
+                        b64 = base64.b64encode(
+                            cwd.encode()).decode()
                         args["command"] = (
-                            "Set-Location -LiteralPath '"
-                            + cwd.replace("'", "''") + "'; " + cmd)
+                            "Set-Location -LiteralPath "
+                            "([Text.Encoding]::UTF8.GetString("
+                            "[Convert]::FromBase64String('" + b64
+                            + "'))) -ErrorAction Stop; " + cmd)
                 result = self._agent(host_name).call(
                     "exec", args, timeout=330)
             elif name == "gateway_status":

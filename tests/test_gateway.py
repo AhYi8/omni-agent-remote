@@ -133,5 +133,41 @@ def main():
         gw.terminate()
 
 
+
+def unit_tests():
+    sys.path.insert(0, str(ROOT))
+    import re
+    import gateway_tools as gt
+    # slimming must not eat parameters named like schema metadata
+    t = gt.slim_desktop_tool({
+        "name": "Notification", "description": "x" * 300,
+        "inputSchema": {"type": "object", "properties": {
+            "title": {"type": "string", "description": "t" * 200},
+            "message": {"type": "string"}},
+            "required": ["title", "message"]}})
+    assert list(t["inputSchema"]["properties"]) == ["title", "message"]
+    assert len(t["inputSchema"]["properties"]["title"]
+               ["description"]) <= 143
+    # file_ops: string "false" must not become True; bare .ssh blocked
+    out = gt.clean_new_tool_args("file_ops", {
+        "action": "delete", "path": "/tmp/x", "recursive": "false"})
+    assert out["recursive"] is False
+    for p in (r"C:\Users\a\.ssh", "/home/a/.ssh"):
+        try:
+            gt.clean_new_tool_args("file_ops", {
+                "action": "delete", "path": p, "recursive": True})
+            raise AssertionError(f"sensitive path allowed: {p}")
+        except ValueError:
+            pass
+    # admin CORE_SET stays in sync with gateway core definition
+    admin = (ROOT / "admin.html").read_text()
+    m = re.search(r"const CORE_SET = \[(.*?)\];", admin, re.S)
+    core = set(re.findall(r"'([A-Za-z_]+)'", m.group(1)))
+    assert core == gt.CORE_DESKTOP_TOOLS | gt.LOCAL_TOOL_NAMES, (
+        core ^ (gt.CORE_DESKTOP_TOOLS | gt.LOCAL_TOOL_NAMES))
+    print("UNIT TESTS PASSED")
+
+
 if __name__ == "__main__":
+    unit_tests()
     main()

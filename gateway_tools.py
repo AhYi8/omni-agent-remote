@@ -37,42 +37,55 @@ NEW_TOOL_NAMES = {"list_dir", "read_file", "write_file", "search_files",
                   "focus_window", "open_url", "http_get", "file_ops"}
 
 # Core preset for token config: local tools + the desktop tools that
-# audit logs show actually get used. Everything else stays available
-# in the full set; this only drives the admin one-click preset.
+# audit logs show actually get used. Mirrored as CORE_SET in
+# admin.html; tests/test_gateway.py asserts the two stay in sync.
 CORE_DESKTOP_TOOLS = {"Screenshot", "Snapshot", "Click", "Type",
-                      "Shortcut", "Scroll", "Move"}
+                      "Shortcut", "Scroll", "Move", "ControlStatus",
+                      "Wait"}
 
 # Short replacements for verbose upstream desktop-tool descriptions;
 # tools/list is paid for in context on every session.
 DESKTOP_SHORT_DESCRIPTIONS = {
-    "Snapshot": "Screenshot plus UI element tree with coordinates. "
-                "Start here to see the screen and clickable elements.",
-    "Screenshot": "Plain screenshot image of the desktop.",
-    "Click": "Click at [x, y] (left/right/middle, single/double).",
-    "Type": "Type text into the focused field; optionally clear first "
-            "and press Enter after.",
-    "Scroll": "Scroll at [x, y] or the current cursor position.",
-    "Move": "Move the mouse to [x, y]; drag=true drags from from_loc.",
+    "Snapshot": "UI element tree with coordinates; use_vision=true "
+                "also returns a screenshot. region=[left,top,right,"
+                "bottom]. Start here to see clickable elements.",
+    "Screenshot": "Plain screenshot image. region=[left,top,right,"
+                  "bottom].",
+    "Click": "Click at loc=[x, y] or on label (left/right/middle, "
+             "single/double).",
+    "Type": "Type text; provide loc=[x, y] or label of the field, "
+            "optionally clear first and press Enter after.",
+    "Scroll": "Scroll at loc=[x, y] or the current cursor position.",
+    "Move": "Move the mouse to loc=[x, y]; drag=true drags from "
+            "from_loc.",
     "Shortcut": "Press a keyboard shortcut, e.g. ctrl+c.",
     "Wait": "Wait a number of seconds.",
-    "WaitFor": "Wait until a UI element appears (or timeout).",
+    "WaitFor": "Wait until condition holds: text_exists / "
+               "active_window / element_exists / element_enabled / "
+               "focused_element (or timeout).",
     "Scrape": "Extract readable text/content from the current page.",
     "MultiSelect": "Select multiple UI elements at once.",
-    "MultiEdit": "Edit multiple text fields at once.",
+    "MultiEdit": "Edit multiple fields: locs=[[x,y,text],...] or "
+                 "labels=[[label,text],...].",
     "Clipboard": "Read or write the system clipboard text.",
-    "App": "Launch, switch to, or close an application/window.",
+    "App": "mode=launch / launch_executable / resize / switch an "
+           "application or window (no close mode).",
     "Process": "List or kill processes.",
-    "Notification": "Show a system notification.",
-    "ControlStatus": "Whether desktop control is enabled on this PC.",
+    "Notification": "Show a system notification (title + message; "
+                    "app_id is an AppUserModelID, not a display name).",
+    "ControlStatus": "Whether desktop control is enabled; "
+                     "release=true hands control back to the user.",
     "DisplayInventory": "List displays with size and scaling.",
     "PowerShell": "Run a PowerShell command (prefer ssh_exec).",
 }
 
 
 def slim_desktop_tool(tool):
-    """Shrink a forwarded desktop tool for tools/list: short
-    description, drop per-parameter description prose (types, enums
-    and required stay, so calls remain valid)."""
+    """Shrink a forwarded desktop tool for tools/list: short tool
+    description, parameter descriptions truncated (not dropped --
+    some carry the only format/enum hints), schema noise removed.
+    Never pop keys from a properties mapping: those are parameter
+    names (e.g. Notification.title), not schema metadata."""
     name = tool.get("name", "")
     if name in DESKTOP_SHORT_DESCRIPTIONS:
         tool["description"] = DESKTOP_SHORT_DESCRIPTIONS[name]
@@ -80,12 +93,18 @@ def slim_desktop_tool(tool):
         tool["description"] = tool["description"][:200].rstrip() + "..."
     def strip(node):
         if isinstance(node, dict):
-            node.pop("description", None)
+            desc = node.get("description")
+            if isinstance(desc, str) and len(desc) > 140:
+                node["description"] = desc[:140].rstrip() + "..."
             node.pop("title", None)
             node.pop("examples", None)
-            node.pop("default", None)
-            for v in node.values():
-                strip(v)
+            for key, v in node.items():
+                if key in ("properties", "$defs", "definitions") \
+                        and isinstance(v, dict):
+                    for sub in v.values():
+                        strip(sub)
+                else:
+                    strip(v)
         elif isinstance(node, list):
             for v in node:
                 strip(v)
@@ -530,19 +549,24 @@ switch ($p.action) {
   'mkdir' { New-Item -ItemType Directory -Path $p.path -Force | Out-Null
             "mkdir: $($p.path)" }
   'delete' {
+    if (-not (Test-Path -LiteralPath $p.path)) { throw "not found: $($p.path)" }
     if ($p.recursive) { Remove-Item -LiteralPath $p.path -Recurse -Force }
-    else { Remove-Item -LiteralPath $p.path -Force }
+    else { Remove-Item -LiteralPath $p.path -Force -Confirm:$false }
     "deleted: $($p.path)" }
-  'move' {
-    if ($p.overwrite -and (Test-Path -LiteralPath $p.dest)) {
-      Remove-Item -LiteralPath $p.dest -Recurse -Force }
-    Move-Item -LiteralPath $p.path -Destination $p.dest
-    "moved: $($p.path) -> $($p.dest)" }
-  'copy' {
-    if ($p.overwrite -and (Test-Path -LiteralPath $p.dest)) {
-      Remove-Item -LiteralPath $p.dest -Recurse -Force }
-    Copy-Item -LiteralPath $p.path -Destination $p.dest -Recurse
-    "copied: $($p.path) -> $($p.dest)" }
+  default {
+    if (-not (Test-Path -LiteralPath $p.path)) { throw "not found: $($p.path)" }
+    $srcFull = [IO.Path]::GetFullPath($p.path)
+    $dstFull = [IO.Path]::GetFullPath($p.dest)
+    if ($srcFull -ieq $dstFull) { throw "source and dest are the same path" }
+    if (Test-Path -LiteralPath $p.dest) {
+      if (-not $p.overwrite) { throw "dest exists (pass overwrite=true): $($p.dest)" }
+      Remove-Item -LiteralPath $p.dest -Recurse -Force -Confirm:$false }
+    if ($p.action -eq 'move') {
+      Move-Item -LiteralPath $p.path -Destination $p.dest
+      "moved: $($p.path) -> $($p.dest)" }
+    else {
+      Copy-Item -LiteralPath $p.path -Destination $p.dest -Recurse
+      "copied: $($p.path) -> $($p.dest)" } }
 }
 """,
 }
@@ -731,17 +755,29 @@ elif tool == "file_ops":
     if p["action"] == "mkdir":
         src.mkdir(parents=True, exist_ok=True); print(f"mkdir: {src}")
     elif p["action"] == "delete":
+        if not src.exists() and not src.is_symlink():
+            raise SystemExit(f"not found: {src}")
         if src.is_dir() and not src.is_symlink():
             shutil.rmtree(src) if p.get("recursive") else src.rmdir()
         else:
             src.unlink()
         print(f"deleted: {src}")
     elif p["action"] in ("move", "copy"):
-        if p.get("overwrite") and dest.exists():
-            shutil.rmtree(dest) if dest.is_dir() else dest.unlink()
+        if not src.exists() and not src.is_symlink():
+            raise SystemExit(f"not found: {src}")
+        if os.path.abspath(src) == os.path.abspath(dest):
+            raise SystemExit("source and dest are the same path")
+        if dest.exists() or dest.is_symlink():
+            if not p.get("overwrite"):
+                raise SystemExit(
+                    f"dest exists (pass overwrite=true): {dest}")
+            if dest.is_dir() and not dest.is_symlink():
+                shutil.rmtree(dest)
+            else:
+                dest.unlink()
         if p["action"] == "move":
             shutil.move(str(src), str(dest)); print(f"moved: {src} -> {dest}")
-        elif src.is_dir():
+        elif src.is_dir() and not src.is_symlink():
             shutil.copytree(src, dest); print(f"copied: {src} -> {dest}")
         else:
             shutil.copy2(src, dest); print(f"copied: {src} -> {dest}")
@@ -765,7 +801,7 @@ _SENSITIVE_PATH_PARTS = (
 )
 
 def check_sensitive_path(path):
-    low = (path or "").replace("/", "\\").lower()
+    low = (path or "").replace("/", "\\").lower().rstrip("\\") + "\\"
     if any(part.replace("/", "\\") in low
            for part in _SENSITIVE_PATH_PARTS):
         raise ValueError("path is in a protected location "
@@ -830,8 +866,8 @@ def clean_new_tool_args(name, args):
             raise ValueError("action must be move/copy/delete/mkdir")
         out = {"action": action, "path": req_str("path"),
                "dest": opt_str("dest"),
-               "recursive": bool(args.get("recursive")),
-               "overwrite": bool(args.get("overwrite"))}
+               "recursive": args.get("recursive") is True,
+               "overwrite": args.get("overwrite") is True}
         if action in ("move", "copy") and not out["dest"]:
             raise ValueError("dest is required for move/copy")
     if out.get("path"):
