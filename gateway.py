@@ -1814,6 +1814,27 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                                      "application/octet-stream")
                 else:
                     self._send_json(404, {"error": "not found"})
+            elif path in ("/static/remote.js", "/static/remote.css"):
+                # Remote-desktop frontend, split out of admin.html (step 1).
+                # Whitelist only; no-store like the admin page so a stale
+                # cached remote.js never pairs with a newer streamer.
+                name = path.rsplit("/", 1)[1]
+                target = Path(__file__).parent / name
+                ctype = ("text/javascript; charset=utf-8"
+                         if name.endswith(".js")
+                         else "text/css; charset=utf-8")
+                try:
+                    body = target.read_bytes()
+                except Exception:
+                    self._send_json(404, {"error": "file not available"})
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(body)
             elif path in ("/admin", "") and self.path.startswith("/admin"):
                 self._admin_page()
             elif path.startswith("/admin/api/"):
