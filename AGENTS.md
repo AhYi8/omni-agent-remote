@@ -10,6 +10,9 @@
 | `gateway.py`、`agent.ps1`/`agent.py` 客户端、安装/卸载脚本、后台控制台（`admin.html` 非远控部分）、Docker/部署/发版、文档 | Muse |
 | 共同契约：WS 协议、DataChannel 消息、manifest 字段、MCP 工具清单（见 `docs/PROTOCOL.md`） | 双方确认后改 |
 
+- **互审**：谁做完，另一方审查一遍再合入/上线。Antigravity 的提交由 Muse 独立核验
+  （看 diff、查实机/生产状态，不轻信报告）；Muse 的提交同样派 Antigravity 审查
+  （只读审查、报告问题，不直接改对方代码，问题由作者修）。审查结论记在合并提交或任务汇报里。
 - **分支**：各自用 `claude/*`、`antigravity/*` 功能分支，合并前 rebase 到最新 `main`；
   `main` 只进验证过的提交。同时在 lenovo 操作时各用独立 `git worktree`，不共享工作目录。
 - **发版经理只有 Muse**：`Dockerfile` 的版本 pin、网关版本号、生产部署只由 Muse 改。
