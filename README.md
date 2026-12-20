@@ -82,7 +82,26 @@ Agent ──HTTPS /mcp + Bearer token──▶ 网关（Docker，127.0.0.1:8766�
 - **Webhook 通知**：设置页填地址，电脑上下线时 POST JSON 通知。
 - 网关本体零依赖（Python 标准库）；Windows 客户端单文件 PowerShell、macOS 客户端单文件 Python，均零依赖。
 
-## 部署（零配置）
+## 部署
+
+整体流程：服务器上跑一个 Docker Compose（网关 + 媒体转发两个容器），
+配好域名反代，然后在后台生成安装命令、到每台电脑上运行一次，设备就
+注册上线了，之后远程桌面和 MCP 工具都能用，加设备不用再改任何配置。
+
+部署者需要自己准备三件事（只用 MCP 工具、不开远程桌面时，后两件不用）：
+
+1. **域名 + HTTPS 反代**：域名反代到 `http://127.0.0.1:8766`，反代必须
+   支持 WebSocket 升级（`proxy_http_version 1.1`、
+   `Upgrade`/`Connection: upgrade` 头、长超时）；要用远程桌面，再多加
+   一条 `/remote/` 转发到 `http://127.0.0.1:8889/`。
+2. **放行端口**（远程桌面用）：服务器防火墙放行 `8554/tcp`、
+   `8000/udp`、`8001/udp`（电脑推流）和 `8189/udp`、`8189/tcp`
+   （画面传输）。被控电脑所在网络只放行 443 时不用配置，会自动经
+   443 中继；但观看的浏览器仍需能连 8189。
+3. **填公网地址**（远程桌面用）：`docker-compose.yml` 里取消注释
+   `MTX_WEBRTCADDITIONALHOSTS` 并填你的公网域名或 IP，不填画面连不上。
+
+### 零配置启动（只用 MCP 工具时一个容器就够）
 
 ```bash
 docker run -d --name omni-agent-remote -p 127.0.0.1:8766:8766 \
@@ -95,11 +114,9 @@ docker logs omni-agent-remote   # 首次启动会打印管理员密码和初始 
   `INITIAL_TOKEN` 指定。
 - `-v ./state:/state` 可选但推荐：挂载后 token、已注册电脑等状态
   持久保存；不挂载也能跑，只是重启后状态清空。
-- 准备一个域名，HTTPS 反代到 `http://127.0.0.1:8766`，反代需支持
-  WebSocket 升级（`proxy_http_version 1.1`、
-  `Upgrade`/`Connection: upgrade` 头、长超时），然后打开
-  `https://<你的域名>/admin` 登录，在「电脑管理」生成安装命令，
-  到 Windows 电脑上以管理员运行即可。
+- 反代配好后打开 `https://<你的域名>/admin` 登录，在「电脑管理」
+  生成安装命令，到目标电脑上运行即可（Windows 需管理员权限，
+  macOS / Linux 一条命令）。
 - 也可以用仓库里的 `docker-compose.yml`，或 `docker build` 自行构建。
   镜像由 GitHub Actions 在 push main / 打 tag 时自动构建推送到 GHCR
   （amd64 + arm64）。
@@ -118,11 +135,9 @@ docker logs omni-agent-remote   # 首次启动会打印管理员密码和初始 
 - 锁屏界面和 UAC 弹窗看不到（Windows 系统限制），先解锁再连。
 - 只有登录后台的人能连；每次连接都是随机密钥、2 小时自动过期，
   谁连了哪台电脑都记在审计日志里。
-- 部署要用仓库的 `docker-compose.yml`（多一个 MediaMTX 媒体转发容器），
-  并在服务器防火墙放行：`8554/tcp`+`8000/udp`+`8001/udp`（电脑推流，
-  UDP 不通会自动改 TCP）、`8189/udp`+`8189/tcp`（画面传输）；
-  反代再加一条：`/remote/` 转发到 `http://127.0.0.1:8889/`。
-  被控电脑所在网络只放行 443（如公司网络）时不用做任何配置：
+- 部署前提（compose、反代、放行端口、填公网地址）见上文「部署」一节。
+  推流 UDP 不通会自动改 TCP。被控电脑所在网络只放行 443
+  （如公司网络）时不用做任何配置：
   客户端会自动探测推流端口，不通就把画面经 443 通道中继（从较低
   画质档位起步保流畅，后台会显示当前通道和档位）。注意观看的浏览器所在网络仍需
   能连 UDP 或 TCP 8189 接收画面，严格只放 443 的网络里看不了。
