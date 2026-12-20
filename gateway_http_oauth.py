@@ -4,39 +4,16 @@ Handler mixin split from gateway_http.py (step 5); methods use
 self.cfg/self.guard/etc. class attributes set by make_handler.
 """
 import base64
-import hashlib
 import hmac
 import json
-import os
 import re
 import secrets
-import socket
-import subprocess
-import threading
 import time
-import urllib.error
-import urllib.request
-import uuid
-from http.server import BaseHTTPRequestHandler
-from io import BytesIO
-from pathlib import Path
-from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
-from gateway_auth import summarize_args
-from gateway_common import (
-    STARTED_AT, STATE_LOCK, SUPPORTED_PROTOCOLS, VERSION,
-    atomic_write_json, log)
-from gateway_hosts import WSConnection, WS_GUID
+from gateway_common import STATE_LOCK, atomic_write_json
 from gateway_oauth import OAUTH_ACCESS_TTL, OAUTH_SCOPES, _sha256_hex
-from gateway_remote import (
-    REMOTE_DIRECT_FPS, REMOTE_DIRECT_KBPS, REMOTE_RELAY_FPS,
-    REMOTE_RELAY_KBPS, REMOTE_STREAM_H, REMOTE_STREAM_W, REMOTE_TIERS,
-    RemoteSessions, choose_remote_channel, clean_remote_events,
-    remote_tier)
-from gateway_tools import (
-    DEVICE_ID_PROP, LOCAL_TOOLS, MAX_BODY, MAX_OUTPUT, NEW_TOOL_NAMES,
-    READONLY_TOOLS, TOOL_GROUPS, check_sensitive_path,
-    clean_new_tool_args, group_allowed, new_tool_command, tool_group)
+from gateway_tools import MAX_BODY
 
 
 def _oauth_page(title, body_html):

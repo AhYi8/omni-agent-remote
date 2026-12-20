@@ -2,13 +2,11 @@
 
 Split from gateway.py (step 5 modularization).
 """
-import base64
 import hashlib
 import hmac
 import urllib.request
 import json
 import secrets
-import socket
 import struct
 import threading
 import time

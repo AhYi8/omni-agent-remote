@@ -10,25 +10,13 @@ auth key) stay on this gateway host; agents never receive them.
 Stdlib only. Run under systemd; see deploy/ for units and OpenResty vhost.
 """
 import argparse
-import base64
 import hashlib
-import hmac
 import json
 import os
-import re
 import secrets
-import socket
-import struct
-import subprocess
 import sys
-import threading
-from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 import time
-import uuid
-import urllib.error
-import urllib.request
-from collections import defaultdict, deque
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 
