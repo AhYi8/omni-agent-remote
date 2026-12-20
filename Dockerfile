@@ -2,7 +2,7 @@ FROM python:3.12-slim
 RUN pip install --no-cache-dir pillow \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY gateway.py admin.html remote.js remote.css agent.ps1 install.ps1 uninstall.ps1 agent.py install.sh uninstall.sh mediamtx.yml /app/
+COPY gateway.py gateway_common.py gateway_tools.py gateway_oauth.py gateway_remote.py admin.html remote.js remote.css agent.ps1 install.ps1 uninstall.ps1 agent.py install.sh uninstall.sh mediamtx.yml /app/
 COPY vendor /app/vendor
 ARG WMCP_EXE_URL=https://github.com/AhYi8/omni-agent-remote/releases/download/wmcp-exe-0.9.1/windows-mcp.exe
 ARG WMCP_EXE_SHA256=2b9bd531eec92f04cd63b76350636b188cd959d40b5d3804fa33e1b5a7a3129b
@@ -62,7 +62,7 @@ if url:
     pathlib.Path("/app/vendor/streamer.exe").write_bytes(data)
     pathlib.Path("/app/vendor/streamer-version.txt").write_text(ver or "pinned")
 PYEOF
-RUN chmod 644 /app/gateway.py /app/admin.html /app/remote.js /app/remote.css /app/agent.ps1 /app/install.ps1 /app/uninstall.ps1 /app/agent.py /app/install.sh /app/uninstall.sh /app/vendor/*
+RUN chmod 644 /app/gateway.py /app/gateway_common.py /app/gateway_tools.py /app/gateway_oauth.py /app/gateway_remote.py /app/admin.html /app/remote.js /app/remote.css /app/agent.ps1 /app/install.ps1 /app/uninstall.ps1 /app/agent.py /app/install.sh /app/uninstall.sh /app/vendor/*
 RUN useradd -r -u 10001 mcpgw && mkdir -p /state \
     && chown -R mcpgw:mcpgw /state
 USER mcpgw
