@@ -1,0 +1,1185 @@
+// Remote desktop frontend (split from admin.html).
+// Expects shared console globals from admin.html: $ (getElementById), 	oast, pi.
+// ---- remote desktop: WHEP playback + mouse/keyboard control ----
+let remote = null; // {session_id, pc, queue, timer, ...}
+let remotePrefs = {
+  quality: localStorage.getItem('war_cc_quality') || 'balanced',
+  fps: parseInt(localStorage.getItem('war_cc_fps') || '30', 10) || 30,
+  maxWidth: parseInt(localStorage.getItem('war_cc_maxw') || '1920', 10),
+  mouseMode: localStorage.getItem('war_cc_mouse') || 'remote',
+  fitMode: localStorage.getItem('war_cc_fit') || 'contain',
+};
+let remoteKeysLocked = false;
+const QUALITY_PRESETS = {
+  smooth:   {bitrate_kbps: 800,   fps: 20, max_width: 1280},
+  balanced: {bitrate_kbps: 2500,  fps: 30, max_width: 1920},
+  hd:       {bitrate_kbps: 6000,  fps: 30, max_width: 1920},
+  orig:     {bitrate_kbps: 12000, fps: 60, max_width: 0},
+};
+function remoteStatus(msg){ $('remoteInfo').textContent = msg; }
+function remoteFocusVideo(){
+  setTimeout(()=>{ const v=$('remoteVideo'); if(v) v.focus(); }, 60);
+}
+function remoteUpdateLockBadge(){
+  const b = $('ccLockBadge'); if(!b) return;
+  if(remoteKeysLocked){ b.textContent = '已锁键'; b.classList.remove('off'); }
+  else { b.textContent = '未锁键'; b.classList.add('off'); }
+}
+async function remoteLockKeys(){
+  if(!navigator.keyboard || !navigator.keyboard.lock){
+    remoteKeysLocked = false; remoteUpdateLockBadge(); return;
+  }
+  try{
+    await navigator.keyboard.lock();
+    remoteKeysLocked = true;
+  }catch(_){
+    try{ await navigator.keyboard.lock(['Escape']); remoteKeysLocked = true; }
+    catch(__){ remoteKeysLocked = false; }
+  }
+  remoteUpdateLockBadge();
+}
+function remoteUnlockKeys(){
+  try{ if(navigator.keyboard && navigator.keyboard.unlock) navigator.keyboard.unlock(); }catch(_){}
+  remoteKeysLocked = false;
+  remoteUpdateLockBadge();
+}
+document.addEventListener('fullscreenchange', ()=>{
+  const w = $('remoteWrap');
+  if(document.fullscreenElement === w){ remoteLockKeys(); remoteFocusVideo(); }
+  else { remoteUnlockKeys(); }
+});
+function remoteFullscreen(){
+  const w = $('remoteWrap');
+  if(document.fullscreenElement) document.exitFullscreen();
+  else if(w.requestFullscreen) w.requestFullscreen().catch(()=>{});
+  setTimeout(()=>{ const v=$('remoteVideo'); if(v) v.focus(); }, 300);
+}
+function remoteSyncCcUi(){
+  document.querySelectorAll('#remoteCc [data-q]').forEach(el=>
+    el.classList.toggle('active', el.dataset.q === remotePrefs.quality));
+  document.querySelectorAll('#remoteCc [data-fps]').forEach(el=>
+    el.classList.toggle('active', parseInt(el.dataset.fps,10) === remotePrefs.fps));
+  document.querySelectorAll('#remoteCc [data-res]').forEach(el=>
+    el.classList.toggle('active', parseInt(el.dataset.res,10) === remotePrefs.maxWidth));
+  document.querySelectorAll('#remoteCc [data-mouse]').forEach(el=>
+    el.classList.toggle('active', el.dataset.mouse === remotePrefs.mouseMode));
+  document.querySelectorAll('#remoteCc [data-fit]').forEach(el=>
+    el.classList.toggle('active', el.dataset.fit === remotePrefs.fitMode));
+  const v = $('remoteVideo');
+  if(v){
+    v.style.objectFit = remotePrefs.fitMode;
+    v.style.cursor = remotePrefs.mouseMode === 'local'
+      ? 'default'
+      : ((remote && remote.cursorShape) || 'default');
+  }
+  const mn = $('ccMouseNote');
+  if(mn){
+    mn.textContent = remotePrefs.mouseMode === 'local'
+      ? '显示本地系统光标，零输入滞后感'
+      : (remotePrefs.mouseMode === 'smart'
+        ? '智能模式：实时同步远端光标形状，点击精确'
+        : '实时同步被控端真实光标形状（箭头/工字/手型/拉伸）');
+  }
+  remoteUpdateLockBadge();
+}
+function remoteToggleCc(){
+  const cc = $('remoteCc'); if(!cc) return;
+  cc.classList.toggle('hidden');
+  remoteSyncCcUi();
+  if(cc.classList.contains('hidden')) remoteFocusVideo();
+}
+async function remoteApplyConfig(bitrate_kbps, fps, auto_qos=false, max_width=undefined){
+  if(!remote){ toast('请先连接远程桌面'); return; }
+  if(bitrate_kbps != null) remote.bitrate_kbps = bitrate_kbps;
+  if(fps != null) remote.fps = fps;
+  remoteHudUpdate();
+  const payload = {type:'config', auto_qos};
+  if(bitrate_kbps != null) payload.bitrate_kbps = bitrate_kbps;
+  if(fps != null) payload.fps = fps;
+  if(max_width !== undefined) payload.max_width = max_width;
+  if(remote.p2pActive && remote.p2pDc && remote.p2pDc.readyState === 'open'){
+    try{
+      remote.p2pDc.send(JSON.stringify(payload));
+      const label = max_width === 0 ? '原画' : (max_width ? max_width+'px' : (bitrate_kbps+' kbps / '+fps+' fps'));
+      toast('已切换：'+label+'（P2P 直连即时生效）');
+      return;
+    }catch(_){}
+  }
+  try{
+    const httpBody = {session_id: remote.session_id, auto_qos};
+    if(bitrate_kbps != null) httpBody.bitrate_kbps = bitrate_kbps;
+    if(fps != null) httpBody.fps = fps;
+    if(max_width !== undefined) httpBody.max_width = max_width;
+    const res = await api('/admin/api/remote/set', httpBody);
+    if(res && res.ok) toast('已切换画质参数');
+    else toast('切换失败：'+(res && res.error ? res.error : '设备未就绪'));
+  }catch(e){
+    toast('切换失败：'+(e.message||e));
+  }
+}
+function remoteSetMaxWidth(mw){
+  remotePrefs.maxWidth = mw;
+  localStorage.setItem('war_cc_maxw', String(mw));
+  remoteSyncCcUi();
+  remoteApplyConfig(null, null, false, mw);
+  remoteFocusVideo();
+}
+function remoteSetQuality(name){
+  const p = QUALITY_PRESETS[name]; if(!p) return;
+  remotePrefs.quality = name; remotePrefs.fps = p.fps; remotePrefs.maxWidth = p.max_width;
+  localStorage.setItem('war_cc_quality', name);
+  localStorage.setItem('war_cc_fps', String(p.fps));
+  localStorage.setItem('war_cc_maxw', String(p.max_width));
+  remoteSyncCcUi();
+  remoteApplyConfig(p.bitrate_kbps, p.fps, false, p.max_width);
+  remoteFocusVideo();
+}
+function remoteSetFps(fps){
+  remotePrefs.fps = fps;
+  localStorage.setItem('war_cc_fps', String(fps));
+  const p = QUALITY_PRESETS[remotePrefs.quality] || QUALITY_PRESETS.balanced;
+  remoteSyncCcUi();
+  remoteApplyConfig(p.bitrate_kbps, fps);
+  remoteFocusVideo();
+}
+function remoteSetMouseMode(mode){
+  remotePrefs.mouseMode = mode;
+  localStorage.setItem('war_cc_mouse', mode);
+  remoteSyncCcUi();
+  remoteFocusVideo();
+}
+function remoteSetFit(mode){
+  remotePrefs.fitMode = mode;
+  localStorage.setItem('war_cc_fit', mode);
+  remoteSyncCcUi();
+  remoteFocusVideo();
+}
+function remoteForceIdr(){
+  if(!remote || !remote.p2pActive || !remote.p2pDc || remote.p2pDc.readyState !== 'open'){
+    toast('当前未在 P2P 直连中'); return;
+  }
+  try{ remote.p2pDc.send(JSON.stringify({type:'force_idr'})); toast('已请求刷新关键帧'); }catch(_){}
+  remoteFocusVideo();
+}
+function remoteListFiles(dir){
+  if(!(remote && remote.p2pDc && remote.p2pDc.readyState === 'open')){
+    toast('需要 P2P 直连后才能浏览文件'); return;
+  }
+  remote.p2pDc.send(JSON.stringify({type:'file_list', dir}));
+}
+function remoteRenderFileList(dir, files){
+  const el = $('ccFileList');
+  if(!el) return;
+  el.innerHTML = '';
+  el.style.display = 'flex';
+  if(!files.length){
+    el.innerHTML = '<div class="cc-note">目录为空</div>';
+    return;
+  }
+  files.forEach(f=>{
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'cc-btn';
+    b.style.cssText = 'text-align:left;display:flex;justify-content:space-between;gap:6px;padding:4px 6px';
+    const kb = f.size >= 1048576 ? (f.size/1048576).toFixed(1)+'M' : Math.max(1,Math.round(f.size/1024))+'K';
+    b.innerHTML = '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+f.name+'</span><span style="opacity:.7;flex:0 0 auto">'+kb+'</span>';
+    b.onclick = ()=>{
+      if(remote && remote.p2pDc && remote.p2pDc.readyState === 'open'){
+        remote.p2pDc.send(JSON.stringify({type:'file_down_req', dir, name:f.name}));
+      }
+    };
+    el.appendChild(b);
+  });
+}
+function remoteSaveDownloadedFile(name, chunks){
+  const byteArrays = chunks.map(b64=>{
+    const bin = atob(b64);
+    const arr = new Uint8Array(bin.length);
+    for(let i=0;i<bin.length;i++) arr[i]=bin.charCodeAt(i);
+    return arr;
+  });
+  const blob = new Blob(byteArrays);
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = name; a.click();
+  setTimeout(()=>URL.revokeObjectURL(url), 5000);
+  const st = $('ccFileStatus');
+  if(st) st.textContent = '已下载：' + name;
+  toast('已下载文件：' + name);
+}
+async function remoteUploadFile(file){
+  if(!file) return;
+  if(!(remote && remote.p2pDc && remote.p2pDc.readyState === 'open')){
+    toast('需要 P2P 直连后才能上传文件'); return;
+  }
+  if(file.size > 100 * 1024 * 1024){ toast('单文件上限 100 MB'); return; }
+  const dc = remote.p2pDc;
+  const id = Date.now() & 0xfffffff;
+  const st = $('ccFileStatus');
+  if(st) st.textContent = '准备上传：' + file.name + '…';
+  dc.send(JSON.stringify({type:'file_up_start', id, name:file.name, size:file.size}));
+  const buf = new Uint8Array(await file.arrayBuffer());
+  const chunkSz = 16384;
+  for(let off = 0; off < buf.length; off += chunkSz){
+    const slice = buf.subarray(off, off + chunkSz);
+    let bin = '';
+    for(let i=0;i<slice.length;i+=4096){
+      bin += String.fromCharCode.apply(null, slice.subarray(i, i+4096));
+    }
+    dc.send(JSON.stringify({type:'file_up_chunk', id, data:btoa(bin)}));
+    if(st){
+      const pct = Math.min(100, Math.round(((off + slice.length) * 100) / Math.max(1, buf.length)));
+      st.textContent = '正在上传 ' + file.name + '：' + pct + '%';
+    }
+    if((off / chunkSz) % 8 === 7) await new Promise(r=>setTimeout(r, 8));
+  }
+  dc.send(JSON.stringify({type:'file_up_end', id}));
+}
+(function(){
+  const wrap = $('remoteWrap');
+  if(!wrap) return;
+  wrap.addEventListener('dragover', e=>{ e.preventDefault(); });
+  wrap.addEventListener('drop', e=>{
+    e.preventDefault();
+    const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if(f) remoteUploadFile(f);
+  });
+})();
+let remoteAudioOn = false, remoteAudioCtx = null, remoteGain = null, remoteAudioTime = 0;
+const IMA_STEPS = [7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767];
+const IMA_IDXT = [-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8];
+function remoteToggleAudio(){
+  remoteAudioOn = !remoteAudioOn;
+  const badge = $('ccAudioBadge'), btn = $('ccAudioBtn');
+  if(badge){ badge.textContent = remoteAudioOn ? '传输中' : '已静音'; badge.className = 'cc-badge ' + (remoteAudioOn ? 'on' : 'off'); }
+  if(btn){ btn.className = 'cc-btn' + (remoteAudioOn ? ' on' : ''); btn.textContent = remoteAudioOn ? '静音远端声音' : '开启远端声音'; }
+  if(remoteAudioOn){
+    if(!remoteAudioCtx){
+      remoteAudioCtx = new (window.AudioContext || window.webkitAudioContext)({sampleRate:24000});
+      remoteGain = remoteAudioCtx.createGain();
+      remoteGain.gain.value = (Number(($('ccAudioVol')||{}).value || 80)) / 100;
+      remoteGain.connect(remoteAudioCtx.destination);
+    }
+    if(remoteAudioCtx.state === 'suspended') remoteAudioCtx.resume().catch(()=>{});
+    remoteAudioTime = 0;
+  }
+  if(remote && remote.p2pDc && remote.p2pDc.readyState === 'open'){
+    remote.p2pDc.send(JSON.stringify({type:'audio', enabled:remoteAudioOn}));
+  }
+}
+function remotePlayAdpcm(msg){
+  if(!remoteAudioCtx || !remoteGain) return;
+  const bin = atob(msg.d || '');
+  const n = msg.n || (bin.length * 2);
+  let pred = msg.p || 0, idx = msg.i || 0;
+  const buf = remoteAudioCtx.createBuffer(1, n, msg.sr || 24000);
+  const ch = buf.getChannelData(0);
+  let out = 0;
+  for(let i = 0; i < bin.length && out < n; i++){
+    const b = bin.charCodeAt(i);
+    for(let k = 0; k < 2 && out < n; k++){
+      const nib = k === 0 ? (b & 0xf) : ((b >> 4) & 0xf);
+      const step = IMA_STEPS[idx];
+      let diff = step >> 3;
+      if(nib & 4) diff += step;
+      if(nib & 2) diff += step >> 1;
+      if(nib & 1) diff += step >> 2;
+      pred = (nib & 8) ? (pred - diff) : (pred + diff);
+      if(pred > 32767) pred = 32767; else if(pred < -32768) pred = -32768;
+      idx += IMA_IDXT[nib]; if(idx < 0) idx = 0; else if(idx > 88) idx = 88;
+      ch[out++] = pred / 32768;
+    }
+  }
+  const src = remoteAudioCtx.createBufferSource();
+  src.buffer = buf; src.connect(remoteGain);
+  const now = remoteAudioCtx.currentTime;
+  if(remoteAudioTime < now || remoteAudioTime > now + 0.35) remoteAudioTime = now + 0.04;
+  src.start(remoteAudioTime);
+  remoteAudioTime += buf.duration;
+}
+let remotePowerSave = true;
+function remoteSyncPowerUi(on){
+  remotePowerSave = !!on;
+  const badge = $('ccPowerBadge'), btn = $('ccPowerBtn');
+  if(badge){ badge.textContent = on ? '已开启' : '已关闭'; badge.className = 'cc-badge ' + (on ? 'on' : 'off'); }
+  if(btn){ btn.className = 'cc-btn' + (on ? ' on' : ''); btn.textContent = on ? '静止 1.5s 自动降到 2 fps' : '已关闭（始终保持目标帧率）'; }
+}
+function remoteTogglePowerSave(){
+  const next = !remotePowerSave;
+  remoteSyncPowerUi(next);
+  if(remote && remote.p2pDc && remote.p2pDc.readyState === 'open'){
+    remote.p2pDc.send(JSON.stringify({type:'config', power_save:next}));
+    toast(next ? '已开启智能节能降帧' : '已关闭智能节能降帧');
+  }
+}
+let remoteSyncedImgUrl = '';
+function remoteShowSyncedImg(b64){
+  const img = $('ccClipImgPreview'), wrap = $('ccClipImgWrap');
+  if(!img || !wrap || !b64) return;
+  remoteSyncedImgUrl = 'data:image/bmp;base64,' + b64;
+  img.src = remoteSyncedImgUrl;
+  wrap.style.display = '';
+  toast('已同步远端剪贴板图片');
+}
+async function remoteCopySyncedImg(){
+  if(!remoteSyncedImgUrl){ toast('还没有同步到远端图片'); return; }
+  try{
+    const img = $('ccClipImgPreview');
+    const c = document.createElement('canvas');
+    c.width = img.naturalWidth; c.height = img.naturalHeight;
+    c.getContext('2d').drawImage(img, 0, 0);
+    const blob = await new Promise(res => c.toBlob(res, 'image/png'));
+    if(blob && navigator.clipboard && navigator.clipboard.write && window.ClipboardItem){
+      await navigator.clipboard.write([new ClipboardItem({'image/png': blob})]);
+      toast('已复制图片到本机剪贴板');
+      return;
+    }
+  }catch(e){}
+  const a = document.createElement('a');
+  a.download = 'clipboard.bmp'; a.href = remoteSyncedImgUrl; a.click();
+  toast('浏览器不支持直接写入图片，已改为下载');
+}
+function remoteSendClipboardImage(file){
+  if(!file) return;
+  if(!(remote && remote.p2pDc && remote.p2pDc.readyState === 'open')){
+    toast('需要 P2P 直连后才能同步图片'); return;
+  }
+  const reader = new FileReader();
+  reader.onload = ()=>{
+    const img = new Image();
+    img.onload = ()=>{
+      const maxW = 1920;
+      let w = img.width, h = img.height;
+      if(w > maxW){ h = Math.round(h * maxW / w); w = maxW; }
+      const c = document.createElement('canvas');
+      c.width = w; c.height = h;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(img, 0, 0, w, h);
+      const idata = ctx.getImageData(0, 0, w, h).data;
+      const dib = new Uint8Array(40 + w * h * 4);
+      const dv = new DataView(dib.buffer);
+      dv.setUint32(0, 40, true);
+      dv.setInt32(4, w, true);
+      dv.setInt32(8, h, true);
+      dv.setUint16(12, 1, true);
+      dv.setUint16(14, 32, true);
+      dv.setUint32(20, w * h * 4, true);
+      for(let y = 0; y < h; y++){
+        const srcRow = (h - 1 - y) * w * 4;
+        const dstRow = 40 + y * w * 4;
+        for(let x = 0; x < w; x++){
+          const s = srcRow + x * 4, d = dstRow + x * 4;
+          dib[d] = idata[s+2]; dib[d+1] = idata[s+1]; dib[d+2] = idata[s]; dib[d+3] = idata[s+3];
+        }
+      }
+      let bin = '';
+      for(let i = 0; i < dib.length; i += 8192){
+        bin += String.fromCharCode.apply(null, dib.subarray(i, i + 8192));
+      }
+      const b64 = btoa(bin);
+      const id = Date.now() & 0xfffffff;
+      const dc = remote.p2pDc;
+      dc.send(JSON.stringify({type:'clip_img_start', id, total:b64.length}));
+      for(let i = 0; i < b64.length; i += 24576){
+        dc.send(JSON.stringify({type:'clip_img_chunk', id, data:b64.slice(i, i + 24576)}));
+      }
+      dc.send(JSON.stringify({type:'clip_img_end', id}));
+      toast('已发送图片到远端剪贴板（'+w+'×'+h+'）');
+    };
+    img.src = reader.result;
+  };
+  reader.readAsDataURL(file);
+}
+function remoteRenderMonitors(list, activeIdx){
+  const sec = $('ccMonitorsSec');
+  const grid = $('ccMonitorsGrid');
+  if(!sec || !grid) return;
+  if(!list || list.length <= 1){
+    sec.style.display = 'none';
+    grid.innerHTML = '';
+    return;
+  }
+  sec.style.display = '';
+  grid.innerHTML = '';
+  list.forEach(m=>{
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'cc-btn' + (m.index === activeIdx ? ' on' : '');
+    b.textContent = (m.primary ? '主屏 ' : '副屏 ') + (m.index + 1) + ' (' + m.width + '×' + m.height + ')';
+    b.onclick = ()=>{
+      if(remote && remote.p2pDc && remote.p2pDc.readyState === 'open'){
+        remote.p2pDc.send(JSON.stringify({type:'monitor', index:m.index}));
+        toast('正在切换到显示器 ' + (m.index + 1));
+      } else {
+        toast('当前未建立 P2P 直连，暂不支持热切显示器');
+      }
+    };
+    grid.appendChild(b);
+  });
+}
+function remoteAction(name){
+  if(name === 'lock_screen' && !confirm('确定要锁屏被控电脑吗？锁屏后画面可能暂时无法查看。')) return;
+  if(name === 'restart_explorer' && !confirm('确定要重启被控端资源管理器吗？')) return;
+  if(remote && remote.p2pDc && remote.p2pDc.readyState === 'open'){
+    remote.p2pDc.send(JSON.stringify({type:'action', name}));
+    toast('已发送操作：' + name);
+  } else {
+    toast('需要 P2P 直连后才能执行该系统操作');
+  }
+}
+function remoteSnapshot(){
+  const v = $('remoteVideo');
+  if(!v || !v.videoWidth || !v.videoHeight){ toast('当前没有可截图的画面'); return; }
+  const c = document.createElement('canvas');
+  c.width = v.videoWidth; c.height = v.videoHeight;
+  c.getContext('2d').drawImage(v, 0, 0);
+  const a = document.createElement('a');
+  const ts = new Date().toISOString().replace(/[:.]/g,'-').slice(0,19);
+  a.download = 'remote-' + ts + '.png';
+  a.href = c.toDataURL('image/png');
+  a.click();
+  toast('已保存截图 ' + c.width + '×' + c.height);
+}
+function remoteSendCombo(keys){
+  if(!remote){ toast('请先连接远程桌面'); return; }
+  for(const k of keys) remoteQueue({type:'key_down', key:k});
+  remoteFlush();
+  setTimeout(()=>{
+    if(!remote) return;
+    for(const k of keys.slice().reverse()) remoteQueue({type:'key_up', key:k});
+    remoteFlush();
+  }, 60);
+  remoteFocusVideo();
+}
+function remoteReleaseAllMods(){
+  if(!remote){ toast('请先连接远程桌面'); return; }
+  if(remote.heldKeys) remote.heldKeys.clear();
+  for(const k of ['Control','Shift','Alt','Meta']) remoteQueue({type:'key_up', key:k});
+  remoteFlush();
+  toast('已释放全部修饰键');
+  remoteFocusVideo();
+}
+function remoteToggleHudFromCc(){
+  const t = $('remoteHudToggle');
+  if(t){ t.checked = !t.checked; remoteHudVisible(); }
+  remoteFocusVideo();
+}
+function remoteSyncPrivacyUi(){
+  const on = !!(remote && remote.privacyOn);
+  const b = $('ccPrivacyBadge'), btn = $('ccPrivacyBtn');
+  if(b){ b.textContent = on ? '已开启' : '已关闭'; b.classList.toggle('off', !on); }
+  if(btn){
+    btn.textContent = on ? '关闭被控隐私屏' : '开启被控隐私屏';
+    btn.classList.toggle('active', on);
+  }
+}
+function remoteTogglePrivacy(){
+  if(!remote || !remote.p2pActive || !remote.p2pDc || remote.p2pDc.readyState !== 'open'){
+    toast('请先建立 P2P 直连后再开启隐私屏'); return;
+  }
+  const next = !remote.privacyOn;
+  try{
+    remote.p2pDc.send(JSON.stringify({type:'privacy', enabled: next}));
+    remote.privacyOn = next;
+    remoteSyncPrivacyUi();
+    toast(next ? '已开启被控隐私屏（断线自动恢复）' : '已关闭被控隐私屏');
+  }catch(_){
+    toast('隐私屏指令发送失败');
+  }
+  remoteFocusVideo();
+}
+function remoteSendClipboard(overrideText){
+  if(!remote || !remote.p2pActive || !remote.p2pDc || remote.p2pDc.readyState !== 'open'){
+    toast('请先建立 P2P 直连'); return;
+  }
+  const ta = $('ccClipText');
+  const text = overrideText !== undefined ? String(overrideText) : (ta ? ta.value : '');
+  if(!text){ toast('没有可发送的文本'); return; }
+  try{
+    remote.p2pDc.send(JSON.stringify({type:'clipboard', text}));
+    toast('已发送到远端剪贴板（'+text.length+' 字）');
+  }catch(_){
+    toast('剪贴板发送失败');
+  }
+  remoteFocusVideo();
+}
+async function remotePasteLocalClipboard(){
+  try{
+    const text = await navigator.clipboard.readText();
+    const ta = $('ccClipText'); if(ta) ta.value = text;
+    remoteSendClipboard(text);
+  }catch(_){
+    toast('浏览器阻止读取剪贴板，请在输入框中手动 Ctrl+V');
+  }
+}
+setTimeout(remoteSyncCcUi, 0);
+function remoteHudVisible(){
+  $('remoteHud').style.display =
+    $('remoteHudToggle').checked ? '' : 'none';
+}
+function remoteHudUpdate(){
+  const hud = $('remoteHud'); if(!hud || !remote) return;
+  const chan = remote.p2pActive ? 'P2P 直连' :
+    ((remote.chanTxt||'').includes('443') ? '443 中继' : '直连');
+  const lag = Math.round(remote.p2pActive && remote.rttMs != null ?
+    remote.rttMs : (remote.lagMs||0));
+  const lagLabel = remote.p2pActive && remote.rttMs != null ? 'RTT' : '延迟';
+  const lagCls = lag < 60 ? 'lag-ok' : (lag < 120 ? 'lag-warn' : 'lag-bad');
+  const row = (k,v,cls)=>'<div class="hud-row"><span class="hud-k">'+k+
+    '</span><span'+(cls?' class="'+cls+'"':'')+'>'+v+'</span></div>';
+  const fpsVal = (remote.actual_fps != null ? remote.actual_fps : (remote.fps||'?'));
+  const capEnc = (remote.capture_ms != null && remote.encode_ms != null)
+    ? row('采/编', remote.capture_ms+' / '+remote.encode_ms+' ms') : '';
+  const idleBadge = remote.idle ? ' · 节能' : '';
+  hud.innerHTML =
+    '<div class="hud-chan"><span class="hud-dot"></span>'+chan+idleBadge+'</div>'+
+    row('帧率', fpsVal+' fps')+
+    row('码率', Math.round(remote.bitrate_kbps||0)+' Kbps')+
+    row(lagLabel, lag+' ms', lagCls)+
+    capEnc+
+    row('分辨率', (remote.stream_w||'?')+'×'+(remote.stream_h||'?'));
+  hud.classList.remove('hidden');
+  remoteHudVisible();
+}
+function remoteTierTxt(t){
+  return '画质档位 '+(t.tier??0)+'：'+(t.stream_w||'?')+'×'+
+    (t.stream_h||'?')+' · '+(t.fps||'?')+' 帧 · '+
+    ((t.bitrate_kbps||0)/1000)+' Mbps';
+}
+// (Re)negotiate WHEP playback only. The control session (session_id,
+// input queue, status polling) is untouched, so mouse/keyboard keep
+// working while the picture reconnects. Needed because a tier change
+// restarts ffmpeg at a new resolution/fps and the old decoder freezes
+// on the last frame instead of picking up the new stream.
+async function remoteConnectWhep(reason){
+  if(!remote || remote.reconnecting) return;
+  const gen = remote.gen;
+  remote.reconnecting = true;
+  remote.lastReconnect = Date.now();
+  if(reason) remoteStatus(reason+'，正在重新连接画面…（操控不受影响）');
+  const old = remote.pc;
+  const pc = new RTCPeerConnection();
+  remote.pc = pc;
+  pc.addTransceiver('video', {direction:'recvonly'});
+  pc.ontrack = ev=>{ try{ ev.receiver.jitterBufferTarget = 0; }catch(e){}
+    try{ ev.receiver.playoutDelayHint = 0; }catch(e){}
+    remote.whepStream = ev.streams[0];
+    if(remote.p2pActive) return;
+    const v = $('remoteVideo');
+    v.srcObject = ev.streams[0];
+    v.play().catch(()=>{});
+    remoteMarkFrame();
+  };
+  pc.onconnectionstatechange = ()=>{
+    if(!remote || remote.pc !== pc || remote.p2pActive) return;
+    if(pc.connectionState==='failed' ||
+       pc.connectionState==='disconnected')
+      remoteReconnectSoon('画面连接断了');
+  };
+  try{
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await new Promise(res=>{
+      if(pc.iceGatheringState==='complete') return res();
+      pc.onicegatheringstatechange = ()=>{
+        if(pc.iceGatheringState==='complete') res(); };
+      setTimeout(res, 800);
+    });
+    const r = await fetch(remote.whep_url, {method:'POST',
+      headers:{'Content-Type':'application/sdp',
+        'Authorization':'Basic '+btoa(remote.view_user+':'+remote.view_key)},
+      body: pc.localDescription.sdp});
+    if(!r.ok) throw new Error('播放连接失败 HTTP '+r.status+
+      '（反代 /remote/ 或 UDP/TCP 8189 可能没通）');
+    await pc.setRemoteDescription({type:'answer', sdp: await r.text()});
+    if(!remote || remote.gen !== gen){ pc.close(); return; }
+    if(old && old !== pc){ try{ old.close(); }catch(e){} }
+    remoteMarkFrame();
+    remote.failSince = 0; remote.failCount = 0;
+    remote.noticeCode = null; remote.noticeAt = 0; remote.noticeFrames = 0;
+    remoteStatus('已连接 · 通道 '+remote.chanTxt+
+      '：点画面即可操控（鼠标/拖拽/滚轮/键盘/组合键）');
+  }catch(e){
+    if(remote && remote.gen === gen){
+      // Transient 404 while ffmpeg restarts between tiers is normal:
+      // retry silently with backoff, only tell the user after 10s.
+      if(!remote.failSince) remote.failSince = Date.now();
+      remote.failCount = (remote.failCount||0)+1;
+      if(Date.now()-remote.failSince > 10000)
+        remoteStatus('画面暂时连不上，正在自动重试…（操控不受影响）');
+      const backoff = Math.min(2000, 250*Math.pow(2, remote.failCount-1));
+      clearTimeout(remote.reconnectTimer);
+      remote.reconnectTimer = setTimeout(()=>{
+        if(remote && remote.gen===gen) remoteConnectWhep('');
+      }, backoff);
+    }
+  }finally{
+    if(remote && remote.gen === gen) remote.reconnecting = false;
+  }
+}
+// Debounced reconnect with cooldown so a flapping stream cannot spin
+// a tight reconnect loop.
+function remoteReconnectSoon(reason, force){
+  if(!remote || remote.reconnecting || remote.p2pActive) return;
+  const wait = force ? 0 :
+    Math.max(0, 3000 - (Date.now()-(remote.lastReconnect||0)));
+  clearTimeout(remote.reconnectTimer);
+  remote.reconnectTimer = setTimeout(()=>{
+    if(remote) remoteConnectWhep(reason);
+  }, wait);
+}
+function remoteMarkFrame(){
+  if(!remote) return;
+  remote.lastFrameAt = Date.now();
+  remote.lastVideoTime = $('remoteVideo').currentTime;
+}
+function remoteClearSecureNotice(){
+  if(!remote || remote.noticeCode !== 'secure_desktop') return;
+  remote.noticeCode = null;
+  remote.noticeAt = 0;
+  remote.noticeFrames = 0;
+  if(remote.p2pActive){
+    remoteStatus('已连接 · P2P 直连（视频+键鼠低延迟直通）');
+  }else{
+    remoteStatus('已连接 · 通道 '+remote.chanTxt+
+      '：点画面即可操控（鼠标/拖拽/滚轮/键盘/组合键）');
+  }
+}
+// Stall watchdog: if no new frame arrives for a few seconds while we
+// believe we are connected, the decoder is frozen -- reconnect WHEP.
+function remoteWatchStall(){
+  if(!remote || remote.reconnecting || remote.p2pActive) return;
+  const v = $('remoteVideo');
+  if(v.currentTime !== remote.lastVideoTime) remoteMarkFrame();
+  else if(remote.lastFrameAt &&
+          Date.now()-remote.lastFrameAt > 2500){
+    remoteFeedback('stall', Date.now()-remote.lastFrameAt);
+    remoteReconnectSoon('画面卡住了');
+  }
+}
+// End-to-end lag signal: the browser measures its own jitter-buffer
+// delay (inbound-rtp stats); sustained >150ms asks the client (via
+// gateway) to step the tier down -- bitrate first, then fps, the
+// RustDesk QoS order. A frozen picture reports 'stall' so a blocked
+// UDP publish can fall back to TCP. Cooldown keeps it from flapping.
+async function remoteFeedback(action, lagMs){
+  if(!remote) return;
+  const now = Date.now();
+  const cooldown = action==='downgrade' ? 3000 : 15000;
+  if(now-(remote.lastFeedback||0) < cooldown) return;
+  remote.lastFeedback = now;
+  try{ await api('/admin/api/remote/feedback',
+    {session_id:remote.session_id, action, lag_ms:Math.round(lagMs||0)});
+  }catch(e){}
+}
+async function remoteCheckLag(){
+  if(!remote || !remote.pc || remote.reconnecting) return;
+  try{
+    const stats = await remote.pc.getStats();
+    // jitterBufferDelay/EmittedCount are lifetime totals, so the
+    // plain ratio is a since-connect average that hides current
+    // lag (and startup spikes). Diff against the last sample for
+    // the current window's average instead.
+    let lagMs = 0;
+    let updated = false;
+    stats.forEach(r=>{
+      if(r.type==='inbound-rtp' && r.kind==='video' &&
+         r.jitterBufferEmittedCount > 0){
+        const prev = remote.lagPrev;
+        if(prev && r.jitterBufferEmittedCount > prev.count){
+          lagMs = 1000 * (r.jitterBufferDelay - prev.delay) /
+                  (r.jitterBufferEmittedCount - prev.count);
+          updated = true;
+        }
+        remote.lagPrev = {delay:r.jitterBufferDelay,
+                          count:r.jitterBufferEmittedCount};
+      }
+    });
+    if(!updated) return;
+    remote.lagMs = lagMs; remoteHudUpdate();
+    if(lagMs > 80){
+      remote.lagBad = (remote.lagBad||0)+1;
+      if(lagMs > 120 || remote.lagBad >= 2){
+        remote.lagBad = 0;
+        remoteStatus('画面延迟偏高（约 '+Math.round(lagMs)+
+          ' 毫秒），正在自动降低码率保流畅…');
+        remoteFeedback('downgrade', lagMs);
+      }
+    }else{
+      remote.lagBad = 0;
+      // Feed periodic low-lag samples so native QoS can step quality back up.
+      const now = Date.now();
+      if(remote.lastFrameAt && now - (remote.lastSample||0) >= 1000){
+        remote.lastSample = now;
+        api('/admin/api/remote/feedback', {
+          session_id:remote.session_id, action:'sample',
+          lag_ms:Math.round(lagMs)
+        }).catch(()=>{});
+      }
+    }
+  }catch(e){}
+}
+function remoteEncoderTxt(enc){
+  if(!enc) return '';
+  if(enc.startsWith('native:vram:')) return '原生硬编（显卡零拷贝）';
+  if(enc.startsWith('native:hwram:')) return '原生硬编';
+  if(enc==='h264_qsv') return 'Intel 硬编（兼容模式）';
+  if(enc==='h264_nvenc') return 'NVIDIA 硬编（兼容模式）';
+  if(enc==='libx264') return '软件编码（兼容模式）';
+  return enc;
+}
+async function remoteStart(){
+  const host = $('remoteHost').value;
+  if(!host){ toast('先选一台电脑'); return; }
+  await remoteStop(true);
+  remoteStatus('正在让电脑开始推流…（如需更新组件会显示下载进度）');
+  const fmtBytes = b => (b/1048576).toFixed(1)+' MB';
+  const fmtSpeed = bps => bps>=1048576 ? (bps/1048576).toFixed(1)+' MB/s' : Math.round(bps/1024)+' KB/s';
+  let startDone = false;
+  const progTimer = setInterval(async ()=>{
+    if(startDone) return;
+    try{
+      const p = await api('/admin/api/remote/progress', {host});
+      if(startDone || !p || !p.phase || p.phase==='idle') return;
+      const ver = p.version ? ' v'+p.version : '';
+      const fn = p.file || '推流组件';
+      if(p.phase==='downloading'){
+        if(p.pct>=0 && p.total>0){
+          remoteStatus(`正在下载 ${fn}${ver}：${p.pct}%（${fmtBytes(p.bytes)} / ${fmtBytes(p.total)}，${fmtSpeed(p.speed_bps)}）`);
+        }else{
+          remoteStatus(`正在下载 ${fn}${ver}：${fmtBytes(p.bytes)}（${fmtSpeed(p.speed_bps)}）`);
+        }
+      }else if(p.phase==='verifying'){
+        remoteStatus(`正在校验 ${fn}${ver} SHA256…`);
+      }else if(p.phase==='starting'){
+        remoteStatus(`正在启动原生推流 ${fn}${ver}…`);
+      }else if(p.phase==='checking'){
+        remoteStatus(`正在检查 ${fn} 版本…`);
+      }
+    }catch(e){}
+  }, 600);
+  let s;
+  try{ s = await api('/admin/api/remote/start', {host}); }
+  catch(e){ remoteStatus('启动失败：'+e.message); return; }
+  finally{ startDone = true; clearInterval(progTimer); }
+  const chanTxt = (s.channel==='relay443'
+    ? '443 中继（这台电脑网络只放行 443，已自动切换）' : '直连')+
+    ' · '+remoteTierTxt(s)+
+    (s.encoder?' · 编码 '+remoteEncoderTxt(s.encoder):'')+
+    (s.real_w?' · 屏幕 '+s.real_w+'×'+s.real_h:'');
+  remote = {session_id:s.session_id, pc:null, queue:[], timer:null,
+            real_w:s.real_w, real_h:s.real_h, tier:s.tier,
+            fps:s.fps, bitrate_kbps:s.bitrate_kbps,
+            stream_w:s.stream_w, stream_h:s.stream_h,
+            whep_url:s.whep_url, view_user:s.view_user,
+            view_key:s.view_key, chanTxt, gen:Date.now(),
+            reconnecting:false, lastReconnect:0,
+            lastFrameAt:0, lastVideoTime:-1,
+            p2pPc:null, p2pDc:null, p2pActive:false, p2pStream:null,
+            statusTimer:null, stallTimer:null, reconnectTimer:null};
+  await remoteConnectWhep('');
+  if(!remote) return;
+  remoteTryP2p();
+  const v = $('remoteVideo');
+  if(v) v.focus();
+  remoteHudUpdate();
+  if(v.requestVideoFrameCallback){
+    const gen = remote.gen;
+    const onFrame = ()=>{ remoteMarkFrame();
+      if(remote && remote.gen===gen){
+        if(remote.noticeCode === 'secure_desktop' &&
+           Date.now() - (remote.noticeAt || 0) >= 500){
+          remote.noticeFrames = (remote.noticeFrames || 0) + 1;
+          if(remote.noticeFrames >= 2) remoteClearSecureNotice();
+        }
+        v.requestVideoFrameCallback(onFrame);
+      }
+    };
+    v.requestVideoFrameCallback(onFrame);
+  }
+  remote.stallTimer = setInterval(()=>{ remoteWatchStall();
+    remoteCheckLag(); }, 1000);
+  remote.statusTimer = setInterval(async ()=>{
+    if(!remote) return;
+    try{
+      const t = await api('/admin/api/remote/status',
+        {session_id:remote.session_id});
+      const changed = t.tier !== remote.tier ||
+        (t.fps && t.fps !== remote.fps) ||
+        (t.bitrate_kbps && t.bitrate_kbps !== remote.bitrate_kbps) ||
+        (t.stream_w && t.stream_w !== remote.stream_w) ||
+        (t.stream_h && t.stream_h !== remote.stream_h);
+      if(changed){
+        remote.tier = t.tier;
+        remote.fps = t.fps; remote.bitrate_kbps = t.bitrate_kbps;
+        remote.stream_w = t.stream_w; remote.stream_h = t.stream_h;
+        remote.chanTxt = remote.chanTxt.replace(/画质档位.*?(?= · 编码| · 屏幕|$)/,
+          remoteTierTxt(t));
+        // Resolution is fixed for the session; only fps/bitrate
+        // adapt, so the picture continues without reconnecting.
+        // Reconnect only if the size somehow changed.
+        if(t.stream_w && remote.prevW && t.stream_w !== remote.prevW)
+          remoteReconnectSoon('画质已自动调整 · 当前'+remoteTierTxt(t), true);
+        else
+          remoteStatus('已连接 · 通道 '+remote.chanTxt+
+            '：点画面即可操控（鼠标/拖拽/滚轮/键盘/组合键）');
+        remote.prevW = t.stream_w; remoteHudUpdate();
+      }
+    }catch(e){}
+  }, 5000);
+}
+async function remoteTryP2p(){
+  const cur = remote;
+  if(!cur || !cur.real_w || !cur.real_h) return;
+  const gen = cur.gen;
+  try{
+    const pc = new RTCPeerConnection({
+      iceServers:[
+        {urls:'stun:stun.cloudflare.com:3478'},
+        {urls:'stun:stun.l.google.com:19302'},
+      ],
+    });
+    cur.p2pPc = pc;
+    pc.addTransceiver('video', {direction:'recvonly'});
+    const dc = pc.createDataChannel('input', {ordered:true});
+    let videoReady = false, dcReady = false;
+    const activate = ()=>{
+      if(!remote || remote.gen !== gen) return;
+      if(dcReady && videoReady && cur.p2pStream){
+        const v = $('remoteVideo');
+        if(v && v.srcObject !== cur.p2pStream){
+          v.srcObject = cur.p2pStream;
+          v.play().catch(()=>{});
+        }
+        cur.p2pDc = dc;
+        cur.p2pActive = true;
+        try{ dc.send(JSON.stringify({type:'force_idr'})); }catch(_){}
+        clearInterval(cur.pingTimer);
+        const sendPing = ()=>{
+          if(!remote || remote.gen !== gen || !cur.p2pActive ||
+             !cur.p2pDc || cur.p2pDc.readyState !== 'open') return;
+          try{ cur.p2pDc.send(JSON.stringify({type:'ping', t:performance.now()})); }catch(_){}
+        };
+        sendPing();
+        cur.pingTimer = setInterval(sendPing, 2000);
+        remoteHudUpdate();
+        if(cur.noticeCode !== 'secure_desktop'){
+          remoteStatus('已连接 · P2P 直连（视频+键鼠低延迟直通）');
+        }
+      }
+    };
+    dc.onmessage = ev=>{
+      if(!remote || remote.gen !== gen) return;
+      try{
+        const msg = JSON.parse(ev.data);
+        if(msg && msg.type === 'pong' && typeof msg.t === 'number'){
+          cur.rttMs = Math.max(0, performance.now() - msg.t);
+          remoteHudUpdate();
+        } else if(msg && msg.type === 'cursor' && typeof msg.shape === 'string'){
+          cur.cursorShape = msg.shape;
+          if(remotePrefs.mouseMode !== 'local'){
+            const v = $('remoteVideo');
+            if(v) v.style.cursor = msg.shape;
+          }
+        } else if(msg && msg.type === 'clipboard' && typeof msg.text === 'string'){
+          const ta = $('ccClipText');
+          if(ta) ta.value = msg.text;
+          if(navigator.clipboard && navigator.clipboard.writeText){
+            navigator.clipboard.writeText(msg.text).catch(()=>{});
+          }
+          toast('已同步远端剪贴板（'+msg.text.length+' 字）');
+        } else if(msg && msg.type === 'clip_img_start'){
+          cur._clipImg = {id:msg.id, chunks:[]};
+        } else if(msg && msg.type === 'clip_img_chunk' && cur._clipImg && cur._clipImg.id === msg.id){
+          cur._clipImg.chunks.push(msg.data || '');
+        } else if(msg && msg.type === 'clip_img_end' && cur._clipImg && cur._clipImg.id === msg.id){
+          const b64 = cur._clipImg.chunks.join('');
+          cur._clipImg = null;
+          remoteShowSyncedImg(b64);
+        } else if(msg && msg.type === 'file_up_done'){
+          const st = $('ccFileStatus');
+          if(st) st.textContent = '已上传：' + msg.name + '（' + (msg.size/1024).toFixed(1) + ' KB）';
+          toast('文件已保存到远端：' + msg.name);
+        } else if(msg && msg.type === 'file_up_err'){
+          const st = $('ccFileStatus');
+          if(st) st.textContent = '上传失败：' + msg.error;
+          toast('上传失败：' + msg.error);
+        } else if(msg && msg.type === 'file_list_res'){
+          remoteRenderFileList(msg.dir, msg.files || []);
+        } else if(msg && msg.type === 'file_down_start'){
+          cur._downFile = {id:msg.id, name:msg.name, size:msg.size, chunks:[]};
+          const st = $('ccFileStatus');
+          if(st) st.textContent = '正在下载：' + msg.name + '…';
+        } else if(msg && msg.type === 'file_down_chunk' && cur._downFile && cur._downFile.id === msg.id){
+          cur._downFile.chunks.push(msg.data || '');
+        } else if(msg && msg.type === 'file_down_end' && cur._downFile && cur._downFile.id === msg.id){
+          const df = cur._downFile; cur._downFile = null;
+          remoteSaveDownloadedFile(df.name, df.chunks);
+        } else if(msg && msg.type === 'audio' && remoteAudioOn){
+          remotePlayAdpcm(msg);
+        } else if(msg && msg.type === 'monitors' && Array.isArray(msg.list)){
+          remoteRenderMonitors(msg.list, msg.active || 0);
+        } else if(msg && msg.type === 'notice' && msg.message){
+          if(msg.code === 'secure_desktop' || msg.message.includes('画面采集受阻')){
+            cur.noticeCode = 'secure_desktop';
+            cur.noticeAt = Date.now();
+            cur.noticeFrames = 0;
+          }else{
+            cur.noticeCode = msg.code || '';
+          }
+          toast(msg.message);
+          remoteStatus(msg.message);
+        } else if(msg && msg.type === 'stats'){
+          cur.actual_fps = msg.actual_fps;
+          if(msg.enc_w) cur.stream_w = msg.enc_w;
+          if(msg.enc_h) cur.stream_h = msg.enc_h;
+          if(msg.bitrate_kbps) cur.bitrate_kbps = msg.bitrate_kbps;
+          cur.capture_ms = msg.capture_ms;
+          cur.encode_ms = msg.encode_ms;
+          cur.idle = !!msg.idle;
+          if(typeof msg.power_save === 'boolean') remoteSyncPowerUi(msg.power_save);
+          if(cur.noticeCode === 'secure_desktop' &&
+             Number(msg.actual_fps) > 0 &&
+             Date.now() - (cur.noticeAt || 0) >= 2000){
+            remoteClearSecureNotice();
+          }
+          remoteHudUpdate();
+        }
+      }catch(_){}
+    };
+    dc.onopen = ()=>{ dcReady = true; activate(); };
+    dc.onclose = ()=>{
+      if(!remote || remote.gen !== gen) return;
+      clearInterval(cur.pingTimer); cur.pingTimer = null;
+      cur.p2pActive = false; cur.p2pDc = null; cur.rttMs = null;
+      remoteHudUpdate();
+    };
+    pc.ontrack = ev=>{
+      if(!remote || remote.gen !== gen) return;
+      cur.p2pStream = ev.streams && ev.streams[0] ?
+        ev.streams[0] : new MediaStream([ev.track]);
+      videoReady = true; activate();
+    };
+    pc.onconnectionstatechange = ()=>{
+      if(!remote || remote.gen !== gen) return;
+      if(pc.connectionState === 'failed' || pc.connectionState === 'closed'){
+        clearInterval(cur.pingTimer); cur.pingTimer = null;
+        cur.p2pActive = false; cur.p2pDc = null; cur.rttMs = null;
+        if(cur.whepStream){
+          const v = $('remoteVideo');
+          if(v && v.srcObject !== cur.whepStream) v.srcObject = cur.whepStream;
+        }
+        remoteHudUpdate();
+      }
+    };
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await new Promise(resolve=>{
+      if(pc.iceGatheringState === 'complete') return resolve();
+      const t = setTimeout(resolve, 2500);
+      pc.onicegatheringstatechange = ()=>{
+        if(pc.iceGatheringState === 'complete'){ clearTimeout(t); resolve(); }
+      };
+    });
+    if(!remote || remote.gen !== gen){ pc.close(); return; }
+    const res = await api('/admin/api/remote/webrtc_offer', {
+      session_id: cur.session_id,
+      sdp: pc.localDescription.sdp,
+    });
+    if(!remote || remote.gen !== gen || !res.sdp){ pc.close(); return; }
+    await pc.setRemoteDescription({type:'answer', sdp:res.sdp});
+  }catch(e){
+    if(cur.p2pPc){ try{ cur.p2pPc.close(); }catch(_){} cur.p2pPc = null; }
+    console.warn('P2P fallback to MediaMTX:', e.message || e);
+  }
+}
+function remoteReleaseHeldKeys(){
+  if(!remote || !remote.heldKeys || !remote.heldKeys.size) return;
+  const keys = Array.from(remote.heldKeys);
+  remote.heldKeys.clear();
+  for(const k of keys) remoteQueue({type:'key_up', key:k});
+  remoteFlush();
+}
+async function remoteStop(notify=true){
+  if(!remote) return;
+  remoteReleaseHeldKeys();
+  remoteUnlockKeys();
+  remote.privacyOn = false;
+  remoteSyncPrivacyUi();
+  const sid = remote.session_id;
+  clearInterval(remote.statusTimer);
+  clearInterval(remote.stallTimer);
+  clearInterval(remote.pingTimer);
+  clearTimeout(remote.reconnectTimer);
+  try{ if(remote.pc) remote.pc.close(); }catch(e){}
+  try{ if(remote.p2pPc) remote.p2pPc.close(); }catch(e){}
+  $('remoteVideo').srcObject = null;
+  $('remoteHud').classList.add('hidden');
+  remote = null;
+  if(notify){
+    try{ await api('/admin/api/remote/stop', {session_id:sid}); }catch(e){}
+    remoteStatus('已断开');
+  }
+}
+function remoteQueue(ev){
+  if(!remote) return;
+  // Coalesce moves only (keep latest); down/up/wheel/keys are never
+  // merged or delayed -- flush them immediately so clicks land.
+  if(ev.type==='move' && remote.queue.length &&
+     remote.queue[remote.queue.length-1].type==='move')
+    remote.queue[remote.queue.length-1] = ev;
+  else
+    remote.queue.push(ev);
+  if(ev.type==='down' || ev.type==='up' || remote.queue.length >= 50)
+    return remoteFlush();
+  if(!remote.timer) remote.timer = setTimeout(remoteFlush, 16);
+}
+function remoteMapEventsForP2p(events, rw, rh){
+  return events.map(ev=>{
+    if(ev.type==='move' || ev.type==='down' || ev.type==='up' || ev.type==='wheel'){
+      const x = Math.round(Math.min(Math.max(ev.nx||0,0),1)*(rw-1));
+      const y = Math.round(Math.min(Math.max(ev.ny||0),1)*(rh-1));
+      const o = {type:ev.type, x, y};
+      if(ev.type==='down' || ev.type==='up') o.button = ev.button||'left';
+      if(ev.type==='wheel'){ o.delta_y = ev.delta_y||0; o.delta_x = ev.delta_x||0; }
+      return o;
+    }
+    return ev;
+  });
+}
+async function remoteFlush(){
+  if(!remote || remote.flushing) return;
+  clearTimeout(remote.timer); remote.timer = null;
+  const events = remote.queue.splice(0, remote.queue.length);
+  if(!events.length) return;
+  if(remote.p2pActive && remote.p2pDc && remote.p2pDc.readyState==='open' &&
+     remote.real_w && remote.real_h){
+    try{
+      remote.p2pDc.send(JSON.stringify(
+        remoteMapEventsForP2p(events, remote.real_w, remote.real_h)));
+      return;
+    }catch(e){}
+  }
+  remote.flushing = true;
+  try{ await api('/admin/api/remote/input',
+    {session_id:remote.session_id, events}); }
+  catch(e){ remoteStatus('操控失败：'+e.message); }
+  finally{
+    if(remote){
+      remote.flushing = false;
+      if(remote.queue.length) remoteFlush();
+    }
+  }
+}
+function remoteNorm(e){
+  const v = $('remoteVideo'), r = v.getBoundingClientRect();
+  const vw = v.videoWidth || 1920, vh = v.videoHeight || 1200;
+  const scale = Math.min(r.width/vw, r.height/vh);
+  const cw = vw*scale, ch = vh*scale;
+  const ox = r.left + (r.width-cw)/2, oy = r.top + (r.height-ch)/2;
+  return {nx: Math.min(1, Math.max(0, (e.clientX-ox)/cw)),
+          ny: Math.min(1, Math.max(0, (e.clientY-oy)/ch))};
+}
+(function(){
+  const v = document.getElementById('remoteVideo');
+  if(!v) return;
+  let lastMove = 0;
+  v.addEventListener('mousemove', e=>{
+    const now = performance.now();
+    if(now-lastMove < 16) return; lastMove = now;
+    remoteQueue({type:'move', ...remoteNorm(e)});
+  });
+  v.addEventListener('mousedown', e=>{
+    v.focus(); e.preventDefault();
+    remoteQueue({type:'down', button:['left','middle','right'][e.button]||'left',
+      ...remoteNorm(e)});
+  });
+  window.addEventListener('mouseup', e=>{
+    if(!remote) return;
+    remoteQueue({type:'up', button:['left','middle','right'][e.button]||'left',
+      ...remoteNorm(e)});
+  });
+  v.addEventListener('contextmenu', e=>e.preventDefault());
+  v.addEventListener('wheel', e=>{
+    e.preventDefault();
+    remoteQueue({type:'wheel', delta_y: Math.round(-e.deltaY),
+      delta_x: Math.round(e.deltaX), ...remoteNorm(e)});
+  }, {passive:false});
+  const ime = document.getElementById('remoteIme');
+  if(ime){
+    ime.addEventListener('compositionstart', ()=>{ ime.composing = true; });
+    ime.addEventListener('compositionend', e=>{
+      ime.composing = false;
+      if(remote && e.data) remoteQueue({type:'text', text:e.data});
+      ime.value = '';
+    });
+    ime.addEventListener('input', ()=>{
+      // Non-composition text (only when user explicitly focuses ime).
+      if(remote && ime.value && !ime.composing){
+        remoteQueue({type:'text', text:ime.value}); ime.value='';
+      }
+    });
+  }
+  const CODE_MAP = {
+    Minus:'-', Equal:'=', BracketLeft:'[', BracketRight:']',
+    Backslash:'\\', Semicolon:';', Quote:"'", Backquote:'`',
+    Comma:',', Period:'.', Slash:'/', Space:' ',
+    Escape:'Escape', Tab:'Tab', Enter:'Enter', NumpadEnter:'Enter',
+    Backspace:'Backspace', Delete:'Delete', Insert:'Insert',
+    Home:'Home', End:'End', PageUp:'PageUp', PageDown:'PageDown',
+    ArrowUp:'ArrowUp', ArrowDown:'ArrowDown',
+    ArrowLeft:'ArrowLeft', ArrowRight:'ArrowRight',
+    ShiftLeft:'Shift', ShiftRight:'Shift',
+    ControlLeft:'Control', ControlRight:'Control',
+    AltLeft:'Alt', AltRight:'Alt',
+    MetaLeft:'Meta', MetaRight:'Meta',
+    CapsLock:'CapsLock',
+  };
+  function remoteKeyName(e){
+    const c = e.code || '';
+    if(/^Key[A-Z]$/.test(c)) return c[3].toLowerCase();
+    if(/^Digit[0-9]$/.test(c)) return c[5];
+    if(/^F([1-9]|1[0-2])$/.test(c)) return c;
+    if(CODE_MAP[c]) return CODE_MAP[c];
+    return e.key;
+  }
+  const isAllowedKey = k => !!k && (k.length === 1 || [
+    'Escape','Tab','Enter','Backspace','Delete','Insert','Home','End',
+    'PageUp','PageDown','ArrowUp','ArrowDown','ArrowLeft','ArrowRight',
+    'Shift','Control','Alt','Meta','CapsLock','Space',
+    'F1','F2','F3','F4','F5','F6','F7','F8','F9','F10','F11','F12'
+  ].includes(k));
+  const inField = el => el && (el.tagName==='INPUT' ||
+    el.tagName==='TEXTAREA' || el.tagName==='SELECT' ||
+    el.isContentEditable);
+  window.addEventListener('blur', ()=>remoteReleaseHeldKeys());
+  document.addEventListener('visibilitychange', ()=>{
+    if(document.hidden) remoteReleaseHeldKeys();
+  });
+  // Capture phase on window: intercept physical keys before browser/local IME
+  // shortcuts (Ctrl+V, Ctrl+W, Space, etc.) and forward scancode-equivalent
+  // key_down/key_up so the remote PC's own IME and shortcuts handle them.
+  window.addEventListener('keydown', e=>{
+    if(!remote) return;
+    const ae = document.activeElement;
+    if(inField(ae) && ae !== ime) return;
+    const key = remoteKeyName(e);
+    if(!isAllowedKey(key)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if(!remote.heldKeys) remote.heldKeys = new Set();
+    remote.heldKeys.add(key);
+    remoteQueue({type:'key_down', key});
+  }, true);
+  window.addEventListener('keyup', e=>{
+    if(!remote) return;
+    const ae = document.activeElement;
+    if(inField(ae) && ae !== ime) return;
+    const key = remoteKeyName(e);
+    if(!isAllowedKey(key)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if(remote.heldKeys) remote.heldKeys.delete(key);
+    remoteQueue({type:'key_up', key});
+  }, true);
+})();
