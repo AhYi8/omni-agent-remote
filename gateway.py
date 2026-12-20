@@ -905,6 +905,8 @@ class OAuthStore:
         self.cfg = cfg
         self.failures = defaultdict(deque)   # authorize/token attempts
         self.registrations = defaultdict(deque)
+        self.token_failures = defaultdict(deque)
+        self.authorize_gets = defaultdict(deque)
         self.lock = threading.Lock()
 
     # -- persistence ---------------------------------------------------
@@ -948,6 +950,12 @@ class OAuthStore:
         for uri in uris:
             if not isinstance(uri, str) or len(uri) > 2048:
                 raise ValueError("invalid_redirect_uri")
+            # urlparse silently strips CR/LF/tab: reject control chars,
+            # whitespace, backslash and fragment outright (CRLF header
+            # injection via _redirect, review 2026-12-20).
+            if any(ord(c) <= 32 or ord(c) == 127 or c == "\\"
+                   for c in uri) or "#" in uri:
+                raise ValueError("invalid_redirect_uri")
             p = urlparse(uri)
             local = p.hostname in ("localhost", "127.0.0.1", "::1")
             if p.fragment or p.username or p.password or not p.hostname:
@@ -955,13 +963,16 @@ class OAuthStore:
             if p.scheme != "https" and not (p.scheme == "http" and local):
                 raise ValueError("invalid_redirect_uri")
         grants = meta.get("grant_types") or ["authorization_code"]
-        if not isinstance(grants, list) or not set(grants) <= {
+        if not isinstance(grants, list) or not all(
+                isinstance(g, str) for g in grants) or not set(grants) <= {
                 "authorization_code", "refresh_token"}:
             raise ValueError("invalid_client_metadata")
         if "authorization_code" not in grants:
             grants = ["authorization_code"] + list(grants)
         responses = meta.get("response_types") or ["code"]
-        if not isinstance(responses, list) or not set(responses) <= {"code"}:
+        if not isinstance(responses, list) or not all(
+                isinstance(r, str) for r in responses) or \
+                not set(responses) <= {"code"}:
             raise ValueError("invalid_client_metadata")
         auth_method = meta.get("token_endpoint_auth_method") or \
             "client_secret_basic"
@@ -1025,6 +1036,7 @@ class OAuthStore:
         nonce = secrets.token_urlsafe(24)
         with STATE_LOCK:
             data = self._load()
+            data["nonces"] = data["nonces"][-499:]
             data["nonces"].append({
                 "sha256": _sha256_hex(nonce), "client_id": client_id,
                 "redirect_uri": redirect_uri, "challenge": challenge,
@@ -1049,7 +1061,7 @@ class OAuthStore:
 
     # -- authorization codes ----------------------------------------------
     def create_code(self, client_id, redirect_uri, challenge,
-                    token_name, scope):
+                    token_name, scope, token_sha256=""):
         code = secrets.token_urlsafe(32)
         with STATE_LOCK:
             data = self._load()
@@ -1057,6 +1069,7 @@ class OAuthStore:
                 "sha256": _sha256_hex(code), "client_id": client_id,
                 "redirect_uri": redirect_uri, "challenge": challenge,
                 "token_name": token_name, "scope": scope,
+                "token_sha256": token_sha256,
                 "expires_at": time.time() + OAUTH_CODE_TTL})
             self._save(data)
         return code
@@ -1077,7 +1090,9 @@ class OAuthStore:
             self._save(data)
         if rec is None or rec.get("client_id") != client_id:
             return None
-        if redirect_uri and rec.get("redirect_uri") != redirect_uri:
+        if not redirect_uri or rec.get("redirect_uri") != redirect_uri:
+            return None
+        if not re.fullmatch(r"[A-Za-z0-9\-._~]{43,128}", verifier):
             return None
         calc = base64.urlsafe_b64encode(
             hashlib.sha256(verifier.encode()).digest()
@@ -1087,7 +1102,8 @@ class OAuthStore:
         return rec
 
     # -- access / refresh tokens -------------------------------------------
-    def issue_tokens(self, client_id, token_name, scope, family=None):
+    def issue_tokens(self, client_id, token_name, scope, family=None,
+                     token_sha256="", with_refresh=True):
         access = "oat_" + secrets.token_urlsafe(32)
         refresh = "ort_" + secrets.token_urlsafe(32)
         now = time.time()
@@ -1097,11 +1113,17 @@ class OAuthStore:
             data["access"].append({
                 "sha256": _sha256_hex(access), "client_id": client_id,
                 "token_name": token_name, "scope": scope,
+                "token_sha256": token_sha256,
                 "family": family, "expires_at": now + OAUTH_ACCESS_TTL})
-            data["refresh"].append({
-                "sha256": _sha256_hex(refresh), "client_id": client_id,
-                "token_name": token_name, "scope": scope,
-                "family": family, "expires_at": now + OAUTH_REFRESH_TTL})
+            if with_refresh:
+                data["refresh"].append({
+                    "sha256": _sha256_hex(refresh), "client_id": client_id,
+                    "token_name": token_name, "scope": scope,
+                    "token_sha256": token_sha256,
+                    "family": family,
+                    "expires_at": now + OAUTH_REFRESH_TTL})
+            else:
+                refresh = ""
             for client in data["clients"]:
                 if client["client_id"] == client_id:
                     client["last_used"] = int(now)
@@ -1147,18 +1169,39 @@ class OAuthStore:
                 return rec
         return None
 
-    def revoke(self, token):
+    def revoke(self, token, client_id=""):
+        """RFC 7009: only the owning client may revoke; revoking a
+        refresh token cascades to its whole family."""
         if not token:
             return
         digest = _sha256_hex(token)
         with STATE_LOCK:
             data = self._load()
-            data["access"] = [r for r in data["access"]
-                              if not hmac.compare_digest(
-                                  digest, r.get("sha256", ""))]
-            data["refresh"] = [r for r in data["refresh"]
-                               if not hmac.compare_digest(
-                                   digest, r.get("sha256", ""))]
+            fam = None
+            for r in data["refresh"]:
+                if hmac.compare_digest(digest, r.get("sha256", "")) and \
+                        (not client_id or r.get("client_id") == client_id):
+                    fam = r.get("family")
+            def keep(r):
+                if client_id and r.get("client_id") != client_id:
+                    return True
+                if hmac.compare_digest(digest, r.get("sha256", "")):
+                    return False
+                return not (fam and r.get("family") == fam)
+            data["access"] = [r for r in data["access"] if keep(r)]
+            data["refresh"] = [r for r in data["refresh"] if keep(r)]
+            self._save(data)
+
+    def purge_token(self, token_name, token_sha256=""):
+        """Drop every grant bound to a revoked gateway token, so a
+        same-named token created later cannot revive old clients."""
+        with STATE_LOCK:
+            data = self._load()
+            for key in ("codes", "access", "refresh"):
+                data[key] = [r for r in data[key]
+                             if not (r.get("token_name") == token_name
+                                     or (token_sha256 and r.get(
+                                         "token_sha256") == token_sha256))]
             self._save(data)
 
 
@@ -1217,7 +1260,14 @@ class AuthGuard:
             grant = self.oauth.lookup_access(token)
             if grant:
                 for rec in records:
-                    if rec["name"] == grant.get("token_name"):
+                    # Immutable binding: a same-named token created
+                    # after revocation must not revive the grant.
+                    if grant.get("token_sha256"):
+                        bound = hmac.compare_digest(
+                            grant["token_sha256"], rec.get("sha256", ""))
+                    else:
+                        bound = rec["name"] == grant.get("token_name")
+                    if bound:
                         matched = dict(rec)
                         matched["via_oauth"] = grant.get("client_id", "")
                         break
@@ -1962,12 +2012,13 @@ def _ensure_oauth_token(cfg, client, scope, host):
         for rec in records:
             if rec.get("oauth_client") == client["client_id"]:
                 rec["scope"] = scope
+                rec.pop("expires_at", None)
                 if host:
                     rec["host"] = host
                 else:
                     rec.pop("host", None)
                 atomic_write_json(cfg.tokens_file, records)
-                return rec["name"]
+                return rec["name"], rec.get("sha256", "")
         name, n = base, 2
         while any(r["name"] == name for r in records):
             name = f"{base}-{n}"
@@ -1981,7 +2032,7 @@ def _ensure_oauth_token(cfg, client, scope, host):
             rec["host"] = host
         records.append(rec)
         atomic_write_json(cfg.tokens_file, records)
-        return name
+        return name, rec["sha256"]
 
 
 def make_handler(cfg, audit, guard, admin, registry=None):
@@ -2024,7 +2075,9 @@ def make_handler(cfg, audit, guard, admin, registry=None):
         def _base_url(self):
             host = self._safe_host()
             if host:
-                proto = self.headers.get("X-Forwarded-Proto", "")
+                proto = ""
+                if self.client_address[0] in ("127.0.0.1", "::1"):
+                    proto = self.headers.get("X-Forwarded-Proto", "")
                 if proto not in ("http", "https"):
                     proto = "http" if host.startswith(
                         ("127.0.0.1", "localhost")) else "https"
@@ -2058,6 +2111,9 @@ def make_handler(cfg, audit, guard, admin, registry=None):
             self.wfile.write(data)
 
         def _redirect(self, url):
+            if "\r" in url or "\n" in url:
+                self._send_json(400, {"error": "invalid redirect"})
+                return
             self.send_response(302)
             self.send_header("Location", url)
             self.send_header("Content-Length", "0")
@@ -2184,6 +2240,12 @@ def make_handler(cfg, audit, guard, admin, registry=None):
             return client, None
 
         def _oauth_authorize_get(self):
+            ip = self._client_ip()
+            if guard.oauth.throttled(ip, "authorize_gets", 60, 600):
+                self._send_html(429, _oauth_page(
+                    "请求太频繁", "<p>请过几分钟再试。</p>"))
+                return
+            guard.oauth.note_failure(ip, "authorize_gets")
             qs = parse_qs(urlparse(self.path).query)
             params = self._authorize_params(
                 {k: v[0] for k, v in qs.items()})
@@ -2199,7 +2261,8 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                     params, "unsupported_response_type",
                     "only code is supported")
                 return
-            if (not params["code_challenge"]
+            if (not re.fullmatch(r"[A-Za-z0-9\-_]{43}",
+                                 params["code_challenge"])
                     or params["code_challenge_method"] != "S256"):
                 self._authorize_redirect_error(
                     params, "invalid_request", "PKCE S256 is required")
@@ -2273,7 +2336,18 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                     "连接请求无效",
                     "<p>这个授权请求有问题，请回到应用里重新发起连接。</p>"))
                 return
+            if params["response_type"] != "code" or \
+                    not re.fullmatch(r"[A-Za-z0-9\-_]{43}",
+                                     params["code_challenge"]) or \
+                    params["code_challenge_method"] != "S256":
+                self._send_html(400, _oauth_page(
+                    "连接请求无效",
+                    "<p>这个授权请求有问题，请回到应用里重新发起连接。</p>"))
+                return
             if form.get("action") == "deny":
+                guard.oauth.consume_nonce(
+                    str(form.get("nonce") or ""), params["client_id"],
+                    params["redirect_uri"], params["code_challenge"])
                 self._authorize_redirect_error(
                     params, "access_denied", "user denied")
                 return
@@ -2289,14 +2363,14 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                                      "页面已过期，请重新确认。")
                 return
             credential = str(form.get("credential") or "")
-            token_name = ""
+            token_name, token_sha = "", ""
             if credential and admin.enabled() and \
                     admin.check_password(credential):
                 scope_choice = form.get("scope_choice")
                 if scope_choice not in ("full", "readonly"):
                     scope_choice = "full"
                 host_choice = str(form.get("host_choice") or "").strip()
-                token_name = _ensure_oauth_token(
+                token_name, token_sha = _ensure_oauth_token(
                     cfg, client, scope_choice, host_choice)
                 audit.write({"event": "oauth_authorized", "ip": ip,
                              "client": client["client_name"],
@@ -2309,6 +2383,7 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                         if not (rec.get("expires_at")
                                 and rec["expires_at"] < time.time()):
                             token_name = rec["name"]
+                            token_sha = rec.get("sha256", "")
                         break
                 if token_name:
                     audit.write({"event": "oauth_authorized", "ip": ip,
@@ -2325,7 +2400,8 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                       if s in OAUTH_SCOPES] or ["mcp"]
             code = guard.oauth.create_code(
                 params["client_id"], params["redirect_uri"],
-                params["code_challenge"], token_name, " ".join(scopes))
+                params["code_challenge"], token_name, " ".join(scopes),
+                token_sha)
             qs = {"code": code}
             if params["state"]:
                 qs["state"] = params["state"]
@@ -2334,11 +2410,15 @@ def make_handler(cfg, audit, guard, admin, registry=None):
 
         def _oauth_token(self):
             ip = self._client_ip()
+            if guard.oauth.throttled(ip, "token_failures", 20, 600):
+                self._oauth_error(429, "too_many_requests",
+                                  "too many failed attempts")
+                return
             form = self._read_form_body()
             client_id, secret = self._client_credentials(form)
             client = guard.oauth.verify_client(client_id, secret)
             if client is None:
-                guard.oauth.note_failure(ip, "failures")
+                guard.oauth.note_failure(ip, "token_failures")
                 self._send_json(401, {"error": "invalid_client",
                                       "error_description":
                                       "client authentication failed"},
@@ -2352,54 +2432,81 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                     str(form.get("redirect_uri") or ""),
                     str(form.get("code_verifier") or ""))
                 if rec is None:
-                    guard.oauth.note_failure(ip, "failures")
+                    guard.oauth.note_failure(ip, "token_failures")
                     self._oauth_error(400, "invalid_grant",
                                       "code invalid, expired or PKCE "
                                       "check failed")
                     return
                 token_name, scope, family = (rec["token_name"],
                                              rec["scope"], None)
-            elif grant_type == "refresh_token":
+                token_sha = rec.get("token_sha256", "")
+            elif grant_type == "refresh_token" and \
+                    "refresh_token" in client.get("grant_types", []):
                 rec = guard.oauth.rotate_refresh(
                     str(form.get("refresh_token") or ""), client_id)
                 if rec is None:
-                    guard.oauth.note_failure(ip, "failures")
+                    guard.oauth.note_failure(ip, "token_failures")
                     self._oauth_error(400, "invalid_grant",
                                       "refresh token invalid or revoked")
                     return
                 token_name, scope, family = (rec["token_name"],
                                              rec["scope"],
                                              rec.get("family"))
+                token_sha = rec.get("token_sha256", "")
             else:
                 self._oauth_error(400, "unsupported_grant_type",
                                   "use authorization_code or refresh_token")
                 return
-            # Bound gateway token must still exist (revocation check).
-            if not any(r["name"] == token_name for r in cfg.tokens()):
+            # Bound gateway token must still exist, be unexpired and
+            # be the same token the grant was issued against.
+            bound = None
+            for r in cfg.tokens():
+                if token_sha:
+                    if hmac.compare_digest(token_sha, r.get("sha256", "")):
+                        bound = r
+                        break
+                elif r["name"] == token_name:
+                    bound = r
+                    break
+            if bound is None or (bound.get("expires_at")
+                                 and bound["expires_at"] < time.time()):
                 self._oauth_error(400, "invalid_grant",
-                                  "bound token was revoked")
+                                  "bound token was revoked or expired")
                 return
+            with_refresh = "refresh_token" in client.get(
+                "grant_types", [])
             access, refresh = guard.oauth.issue_tokens(
-                client_id, token_name, scope, family)
+                client_id, token_name, scope, family, token_sha,
+                with_refresh)
             audit.write({"event": "oauth_token_issued", "ip": ip,
                          "client": client["client_name"],
                          "token": token_name, "grant": grant_type})
-            self._send_json(200, {
+            payload = {
                 "access_token": access,
                 "token_type": "Bearer",
                 "expires_in": OAUTH_ACCESS_TTL,
-                "refresh_token": refresh,
                 "scope": scope,
-            }, {"Cache-Control": "no-store", "Pragma": "no-cache"})
+            }
+            if refresh:
+                payload["refresh_token"] = refresh
+            self._send_json(200, payload,
+                            {"Cache-Control": "no-store",
+                             "Pragma": "no-cache"})
 
         def _oauth_revoke(self):
+            ip = self._client_ip()
+            if guard.oauth.throttled(ip, "token_failures", 20, 600):
+                self._oauth_error(429, "too_many_requests",
+                                  "too many failed attempts")
+                return
             form = self._read_form_body()
             client_id, secret = self._client_credentials(form)
             if guard.oauth.verify_client(client_id, secret) is None:
+                guard.oauth.note_failure(ip, "token_failures")
                 self._oauth_error(401, "invalid_client",
                                   "client authentication failed")
                 return
-            guard.oauth.revoke(str(form.get("token") or ""))
+            guard.oauth.revoke(str(form.get("token") or ""), client_id)
             self._send_json(200, {}, {"Cache-Control": "no-store"})
 
         # -- routes ------------------------------------------------------
@@ -3246,8 +3353,12 @@ def make_handler(cfg, audit, guard, admin, registry=None):
             elif path == "/admin/api/tokens/revoke" and method == "POST":
                 name = str(body.get("name", ""))
                 with STATE_LOCK:
+                    doomed = [r for r in cfg.tokens()
+                              if r["name"] == name]
                     records = [r for r in cfg.tokens() if r["name"] != name]
                     atomic_write_json(cfg.tokens_file, records)
+                for r in doomed:
+                    guard.oauth.purge_token(name, r.get("sha256", ""))
                 audit.write({"event": "admin_token_revoke", "ip": ip,
                              "name": name})
                 self._send_json(200, {"ok": True})
@@ -4236,9 +4347,24 @@ def cmd_token(args):
         os.chmod(path, 0o600)
         print(token)
     elif args.action == "revoke":
+        doomed = [r for r in records if r["name"] == args.name]
         records = [r for r in records if r["name"] != args.name]
         path.write_text(json.dumps(records, indent=2))
         os.chmod(path, 0o600)
+        # Purge OAuth grants bound to the revoked token (same-named
+        # recreation must not revive old clients).
+        oauth_path = path.parent / "oauth.json"
+        if oauth_path.exists():
+            try:
+                data = json.loads(oauth_path.read_text())
+                shas = {r.get("sha256", "") for r in doomed}
+                for key in ("codes", "access", "refresh"):
+                    data[key] = [r for r in data.get(key, [])
+                                 if not (r.get("token_name") == args.name
+                                         or r.get("token_sha256") in shas)]
+                atomic_write_json(str(oauth_path), data)
+            except Exception:
+                pass
         print(f"revoked {args.name}")
     elif args.action == "list":
         for r in records:

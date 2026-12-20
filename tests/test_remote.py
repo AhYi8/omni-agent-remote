@@ -309,8 +309,11 @@ def test_streamer_predownload_not_starved():
     # predownload, so native streamer was never fetched (dell
     # 2026-12-17). The job must not return before the streamer block.
     agent = open("agent.ps1", encoding="utf-8").read()
+    # Slice only Start-FfmpegPredownload itself: later functions
+    # (Send-StreamProgress etc.) sit between it and Get-Ffmpeg and
+    # their guard returns are not part of the predownload job.
     job = agent.split("function Start-FfmpegPredownload")[1].split(
-        "function Get-Ffmpeg")[0]
+        "\nfunction ")[0]
     assert "ffmpegCurrent" in job
     body = job.split("$job = {")[1]
     assert "return" not in body.replace("early return", ""), body
@@ -318,7 +321,7 @@ def test_streamer_predownload_not_starved():
     # On-demand download fallback in Start-NativeStream.
     native = agent.split("function Start-NativeStream")[1].split(
         "function Invoke-StartStream")[0]
-    assert "streamer downloaded from gateway" in native
+    assert "streamer updated from gateway" in native
     assert "streamer.exe missing" in native
 
 

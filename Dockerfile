@@ -62,7 +62,7 @@ if url:
     pathlib.Path("/app/vendor/streamer.exe").write_bytes(data)
     pathlib.Path("/app/vendor/streamer-version.txt").write_text(ver or "pinned")
 PYEOF
-RUN chmod 644 /app/gateway.py /app/admin.html /app/agent.ps1 /app/install.ps1 /app/uninstall.ps1 /app/agent.py /app/install.sh /app/uninstall.sh /app/vendor/*
+RUN chmod 644 /app/gateway.py /app/admin.html /app/remote.js /app/remote.css /app/agent.ps1 /app/install.ps1 /app/uninstall.ps1 /app/agent.py /app/install.sh /app/uninstall.sh /app/vendor/*
 RUN useradd -r -u 10001 mcpgw && mkdir -p /state \
     && chown -R mcpgw:mcpgw /state
 USER mcpgw
