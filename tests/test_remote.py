@@ -94,7 +94,7 @@ def unit_tests():
     assert (ROOT / ".github" / "workflows" /
             "build-streamer.yml").is_file()
     # gateway manifest distributes streamer.exe like ffmpeg
-    gw_src = (ROOT / "gateway.py").read_text()
+    gw_src = (ROOT / "gateway_http.py").read_text()
     for frag in ('"streamer_exe"', '"streamer_sha256"',
                  '"streamer_version"'):
         assert frag in gw_src, frag
