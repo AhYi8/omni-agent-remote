@@ -7,7 +7,7 @@
 | 区域 | 负责人 |
 |---|---|
 | `streamer/`（Rust 原生推流）、远程桌面前端（`remote.js`/`remote.css`，第 1 步拆出） | Antigravity |
-| `gateway.py` + `gateway_common.py`/`gateway_tools.py`/`gateway_oauth.py`/`gateway_remote.py`（第 2 步拆出）、`agent-src/` 分片（`agent.ps1` 为构建产物，第 3 步）/`agent.py` 客户端、安装/卸载脚本、后台控制台（`admin.html` 非远控部分）、Docker/部署/发版、文档 | Muse |
+| `gateway.py` + `gateway_common.py`/`gateway_tools.py`/`gateway_oauth.py`/`gateway_remote.py`（第 2 步拆出）、`agent-src/` 分片 + `build_agent.py`（`agent.ps1` 为构建产物，第 3 步）/`agent.py` 客户端、安装/卸载脚本、后台控制台（`admin.html` 非远控部分）、Docker/部署/发版、文档 | Muse |
 | 共同契约：WS 协议、DataChannel 消息、manifest 字段、MCP 工具清单（见 `docs/PROTOCOL.md`） | 双方确认后改 |
 
 - **互审**：谁做完，另一方审查一遍再合入/上线。Antigravity 的提交由 Muse 独立核验
@@ -42,12 +42,13 @@
 | （预留）新 Agent | `<名字>/*` | 待定，登记时划定 | 任一已登记 Agent |
 
 - **区域所有权**：每个文件/目录同一时间只有一个负责人；新 Agent 加入时先划
-  区域再开工，区域重叠的先拆文件（模块化就是为这个）。改别人区域先打招呼，
-  大改先在分支里做、由区域负责人审查。
+  区域再开工，区域重叠的先拆文件（模块化就是为这个）。改别人区域无论大小
+  都走功能分支，且审查者必须包含受影响区域的负责人。
 - **互审配对**：每个提交至少被一个非作者 Agent 审查后才能合入 `main`；
   审查只读报告、作者自己修。审查结论记在合并提交或汇报里。
 - **契约冻结**：跨区域接口（WS 协议、DataChannel 消息、manifest 字段、
-  MCP 工具清单、agent-src 分片顺序）只写在 `docs/PROTOCOL.md` 与本文件，
+  MCP 工具清单）只写在 `docs/PROTOCOL.md` 与本文件；agent-src 分片顺序
+  以 `agent-src/README.md` 为准，改顺序同样按契约改动处理。
   改契约须所有受影响区域的负责人确认，并在同一提交里更新文档。
 - **发版经理唯一**：无论多少 Agent，`Dockerfile` pin、版本号、生产部署
   始终只有一人（当前 Muse）；其他人交 `(tag, url, sha256, 摘要)`。

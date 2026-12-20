@@ -30,6 +30,15 @@ def build():
     parts = sorted(SRC.glob("*.ps1"))
     if not parts:
         raise SystemExit("no fragments in agent-src/")
+    seen = set()
+    for part in parts:
+        if not re.fullmatch(r"\d{2}-[a-z0-9-]+\.ps1", part.name):
+            raise SystemExit(
+                f"{part.name}: fragment names must look like "
+                "NN-name.ps1 (stray .ps1 files must not be spliced in)")
+        if part.name[:2] in seen:
+            raise SystemExit(f"duplicate fragment number {part.name[:2]}")
+        seen.add(part.name[:2])
     chunks = []
     for part in parts:
         raw = part.read_bytes()
@@ -40,20 +49,33 @@ def build():
                 "(agent.ps1 must stay pure ASCII for PS5.1)")
         if b"\r" in raw:
             raise SystemExit(f"{part.name}: CR found, fragments use LF")
+        if not raw.endswith(b"\n"):
+            raise SystemExit(
+                f"{part.name}: missing trailing LF "
+                "(next fragment would splice onto its last line)")
         chunks.append(raw)
     data = b"".join(chunks)
     text = data.decode("ascii")
-    versions = re.findall(r"\$script:ClientVersion\s*=\s*'[^']+'", text)
-    if len(versions) != 1:
+    code = "\n".join(line for line in text.splitlines()
+                      if not line.lstrip().startswith("#"))
+    assigns = re.findall(r"(?i)\$script:ClientVersion\s*=", code)
+    versions = re.findall(
+        r"\$script:ClientVersion\s*=\s*'\d+\.\d+\.\d+'", code)
+    if len(assigns) != 1 or len(versions) != 1:
         raise SystemExit(
-            f"expected exactly one ClientVersion, found {len(versions)}")
+            "expected exactly one $script:ClientVersion = 'X.Y.Z' "
+            f"assignment, found {len(assigns)} assignments / "
+            f"{len(versions)} in canonical form")
     return data
 
 
 def main():
+    args = sys.argv[1:]
+    if args not in ([], ["--check"]):
+        raise SystemExit("usage: build_agent.py [--check]")
     data = build()
-    if "--check" in sys.argv[1:]:
-        if OUT.read_bytes() != data:
+    if args == ["--check"]:
+        if not OUT.exists() or OUT.read_bytes() != data:
             raise SystemExit(
                 "agent.ps1 is out of sync with agent-src/; "
                 "run: python3 build_agent.py")

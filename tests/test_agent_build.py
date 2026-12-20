@@ -10,7 +10,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-r = subprocess.run([sys.executable, str(ROOT / "build_agent.py"), "--check"],
-                   capture_output=True, text=True)
-assert r.returncode == 0, r.stdout + r.stderr
-print("test_agent_build: agent.ps1 in sync with agent-src/")
+def test_agent_build():
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "build_agent.py"), "--check"],
+        capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+if __name__ == "__main__":
+    test_agent_build()
+    print("test_agent_build: agent.ps1 in sync with agent-src/")

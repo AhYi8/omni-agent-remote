@@ -1,0 +1,12 @@
+# Repo files are LF; production sync converts to CRLF on the server.
+# Without this, Windows checkouts (core.autocrlf=true) turn agent
+# fragments CRLF and build_agent.py --check fails out of the box.
+agent.ps1 text eol=lf
+agent-src/*.ps1 text eol=lf
+*.py text eol=lf
+*.js text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.md text eol=lf
+*.sh text eol=lf
+Dockerfile text eol=lf
