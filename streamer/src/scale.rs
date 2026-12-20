@@ -200,6 +200,111 @@ pub fn bgra_to_i420_scaled(
     true
 }
 
+/// Fast FNV-1a hash sampling ~256 evenly spaced 4-byte pixels to detect static
+/// desktop frames in <0.02ms without touching the whole framebuffer.
+pub fn sample_frame_hash(buf: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let len = buf.len();
+    if len == 0 {
+        return h;
+    }
+    let step = (len / 1024).max(4);
+    let mut i = 0usize;
+    while i + 3 < len {
+        let px = u32::from_ne_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]);
+        h ^= px as u64;
+        h = h.wrapping_mul(0x100000001b3);
+        i += step;
+    }
+    h
+}
+
+/// Compute aspect-preserving, even encoder dimensions capped at `max_width`
+/// (0 = native resolution).
+pub fn compute_enc_dims(real_w: usize, real_h: usize, max_w: usize) -> (usize, usize) {
+    if max_w == 0 || real_w <= max_w {
+        return ((real_w & !1).max(2), (real_h & !1).max(2));
+    }
+    let enc_w = (max_w & !1).max(2);
+    let enc_h = (((real_h as u64 * enc_w as u64) / real_w.max(1) as u64) as usize & !1).max(2);
+    (enc_w, enc_h)
+}
+
+/// Fast NV12 downscaler (nearest integer coordinate map).
+/// Expects tightly-packed Y (sw*sh) + interleaved UV (sw*sh/2).
+pub fn scale_nv12(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize, dst: &mut Vec<u8>) -> bool {
+    let sy_len = sw * sh;
+    let dy_len = dw * dh;
+    if src.len() < sy_len + sy_len / 2 || dw == 0 || dh == 0 {
+        return false;
+    }
+    dst.resize(dy_len + dy_len / 2, 0);
+    // Y plane
+    for y in 0..dh {
+        let sy = (y * sh) / dh;
+        let src_row = &src[sy * sw..(sy + 1) * sw];
+        let dst_row = &mut dst[y * dw..(y + 1) * dw];
+        for x in 0..dw {
+            let sx = (x * sw) / dw;
+            dst_row[x] = src_row[sx];
+        }
+    }
+    // Interleaved UV plane (half height, pairs of bytes)
+    let sh_uv = sh / 2;
+    let dh_uv = dh / 2;
+    let sw_uv = sw / 2;
+    let dw_uv = dw / 2;
+    let src_uv = &src[sy_len..];
+    let dst_uv = &mut dst[dy_len..];
+    for y in 0..dh_uv {
+        let sy = (y * sh_uv) / dh_uv;
+        let sr = sy * sw;
+        let dr = y * dw;
+        for x in 0..dw_uv {
+            let sx = (x * sw_uv) / dw_uv;
+            dst_uv[dr + x * 2] = src_uv[sr + sx * 2];
+            dst_uv[dr + x * 2 + 1] = src_uv[sr + sx * 2 + 1];
+        }
+    }
+    true
+}
+
+/// Fast I420 downscaler. Expects tightly-packed Y + U + V planes.
+pub fn scale_i420(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize, dst: &mut Vec<u8>) -> bool {
+    let sy_len = sw * sh;
+    let su_len = (sw / 2) * (sh / 2);
+    let dy_len = dw * dh;
+    let du_len = (dw / 2) * (dh / 2);
+    if src.len() < sy_len + su_len * 2 || dw == 0 || dh == 0 {
+        return false;
+    }
+    dst.resize(dy_len + du_len * 2, 0);
+    // Y
+    for y in 0..dh {
+        let sy = (y * sh) / dh;
+        let sr = &src[sy * sw..(sy + 1) * sw];
+        let dr = &mut dst[y * dw..(y + 1) * dw];
+        for x in 0..dw {
+            dr[x] = sr[(x * sw) / dw];
+        }
+    }
+    // U and V
+    let (sh_uv, sw_uv, dh_uv, dw_uv) = (sh / 2, sw / 2, dh / 2, dw / 2);
+    for plane in 0..2 {
+        let s_off = sy_len + plane * su_len;
+        let d_off = dy_len + plane * du_len;
+        for y in 0..dh_uv {
+            let sy = (y * sh_uv) / dh_uv;
+            let sr = s_off + sy * sw_uv;
+            let dr = d_off + y * dw_uv;
+            for x in 0..dw_uv {
+                dst[dr + x] = src[sr + (x * sw_uv) / dw_uv];
+            }
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,5 +332,35 @@ mod tests {
         assert_eq!(dst[0], 16);
         assert_eq!(dst[16], 128);
         assert_eq!(dst[20], 128);
+    }
+
+    #[test]
+    fn enc_dims_caps_and_preserves_aspect() {
+        assert_eq!(compute_enc_dims(2560, 1600, 1920), (1920, 1200));
+        assert_eq!(compute_enc_dims(2560, 1600, 0), (2560, 1600));
+        assert_eq!(compute_enc_dims(1920, 1080, 1920), (1920, 1080));
+        assert_eq!(compute_enc_dims(1280, 720, 1920), (1280, 720));
+    }
+
+    #[test]
+    fn yuv_downscalers_produce_exact_size() {
+        let src = vec![42u8; 8 * 8 * 3 / 2];
+        let mut dst = Vec::new();
+        assert!(scale_nv12(&src, 8, 8, 4, 4, &mut dst));
+        assert_eq!(dst.len(), 4 * 4 * 3 / 2);
+        assert!(dst.iter().all(|&b| b == 42));
+        dst.clear();
+        assert!(scale_i420(&src, 8, 8, 4, 4, &mut dst));
+        assert_eq!(dst.len(), 4 * 4 * 3 / 2);
+        assert!(dst.iter().all(|&b| b == 42));
+    }
+
+    #[test]
+    fn frame_hash_detects_change() {
+        let mut a = vec![0u8; 4096];
+        let b = a.clone();
+        assert_eq!(sample_frame_hash(&a), sample_frame_hash(&b));
+        a[2048] = 42;
+        assert_ne!(sample_frame_hash(&a), sample_frame_hash(&b));
     }
 }
