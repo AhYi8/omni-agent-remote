@@ -1,5 +1,31 @@
 # omni-agent-remote — Agent 开发与发布规范
 
+## 双人协作分工（Muse × Antigravity，2026-12-20 定）
+
+按「层」分工，文件所有权如下；改对方文件前先打招呼，契约改动须双方确认。
+
+| 区域 | 负责人 |
+|---|---|
+| `streamer/`（Rust 原生推流）、远程桌面前端（`remote.js`/`remote.css`，第 1 步拆出） | Antigravity |
+| `gateway.py`、`agent.ps1`/`agent.py` 客户端、安装/卸载脚本、后台控制台（`admin.html` 非远控部分）、Docker/部署/发版、文档 | Muse |
+| 共同契约：WS 协议、DataChannel 消息、manifest 字段、MCP 工具清单（见 `docs/PROTOCOL.md`） | 双方确认后改 |
+
+- **分支**：各自用 `claude/*`、`antigravity/*` 功能分支，合并前 rebase 到最新 `main`；
+  `main` 只进验证过的提交。同时在 lenovo 操作时各用独立 `git worktree`，不共享工作目录。
+- **发版经理只有 Muse**：`Dockerfile` 的版本 pin、网关版本号、生产部署只由 Muse 改。
+  Antigravity 发 streamer 时：改 `streamer/Cargo.toml` 版本 → lenovo 本地
+  `cargo test` + `--release` + `--version` 冒烟 → 算 sha256 → 建 `streamer-vX.Y.Z`
+  GitHub Release → 把 `(tag, url, sha256, 改动摘要)` 交 Muse 更新 pin、部署野草云、
+  核验 `manifest.json` 后再通知用户测试。Antigravity 不碰 `Dockerfile`。
+- **静态文件约定（第 1 步）**：远控前端拆为仓库根目录 `remote.js`/`remote.css`，
+  网关以 `GET /static/remote.js`、`GET /static/remote.css` 伺服（白名单两文件，
+  `Cache-Control: no-store`，与 `admin.html` 一致）；`admin.html` 引用时带
+  `?v=<gateway_version>` 防旧缓存连新 streamer。拆分单独部署验证、无回归再进下一步。
+- **生产目录与仓库的差异（勿覆盖）**：野草云 `/opt/mcp-gateway-docker/` 的
+  `docker-compose.yml`（host 网络、容器名 `mcp-gateway`）与 `mediamtx.yml`
+  （`webrtcAdditionalHosts` 公网地址）是生产专属，部署时只同步代码文件，
+  不用仓库版覆盖这两个文件。生产文件为 CRLF，同步时保持 CRLF 以免 manifest sha 无谓变化。
+
 ## 构建与发布流程（禁止自动触发 GitHub Workflow）
 
 - GitHub Actions（`.github/workflows/build-streamer.yml`、`docker.yml`）已改为仅手动 `workflow_dispatch`，日常发版**不要依赖或触发 CI**。
@@ -21,7 +47,8 @@
   2. 本地运行 `cargo build --release --target x86_64-pc-windows-msvc` 与 `--version` 冒烟测试。
   3. 计算 `streamer.exe` 的 SHA256，生成 `streamer.exe.sha256`。
   4. `gh release create streamer-vX.Y.Z dist/streamer.exe dist/streamer.exe.sha256 ...` 上传 Release。
-  5. 更新 `Dockerfile` 中的 `STREAMER_EXE_URL`、`STREAMER_EXE_SHA256`、`STREAMER_VERSION`。
+  5. 把 `(tag, url, sha256, 改动摘要)` 交 Muse，由 Muse 更新 `Dockerfile` 中的
+     `STREAMER_EXE_URL`、`STREAMER_EXE_SHA256`、`STREAMER_VERSION` 并部署（见上方分工）。
 
 ### 2. Docker 镜像与生产部署 — 野草云本地构建并推 DockerHub
 - 生产目录：野草云 `/opt/mcp-gateway-docker/`（非 git 仓库，使用 `scp` 同步改动文件）。
