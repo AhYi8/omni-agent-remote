@@ -52,9 +52,64 @@ sha256 按生产文件字节计算（CRLF），改行尾等于改版本，禁止
 
 ## 4. DataChannel DcEnvelope（浏览器 ↔ streamer）— Antigravity 维护
 
-> 待 Antigravity 起草：`config` / `monitor` / `action` / `stats` / `clip` /
-> `clip_img` / `file_list` / `file_up` / `file_down` / `audio` 各类型的字段与方向，
-> 以及 P2P 信令（offer/answer/ICE）经网关转发的消息格式。
+### 4.1 传输通道与编码
+
+- 通道：WebRTC 有序可靠 DataChannel，名称固定为 `"input"`（浏览器侧 `createDataChannel("input", {ordered: true})`）。
+- 帧格式：UTF-8 文本帧（JSON 对象），以 `"type"`（`snake_case`）区分消息类型。
+- 历史兼容（仅浏览器 → streamer 键鼠输入）：当前浏览器 `remoteFlush()` 仍发送顶层 JSON 数组 `InputEvent[]`；streamer（`streamer/src/p2p.rs` `parse_dc_message`）优先按带 `"type"` 的 `DcEnvelope` 解析，失败时回退解析为 `Vec<InputEvent>`。
+
+### 4.2 DataChannel 消息表（按代码实况）
+
+| `type` | 方向 | 字段 | 用途与约束 |
+|---|---|---|---|
+| `input`（或顶层数组） | 浏览器 → streamer | `events: InputEvent[]`（或裸 `InputEvent[]`）。`InputEvent`: `type`（`"move"`/`"down"`/`"up"`/`"wheel"`/`"key_down"`/`"key_up"`/`"text"`）、`x?`、`y?`（像素坐标，streamer 叠加当前显示器 `origin_x`/`origin_y`）、`button?`（`"left"`/`"middle"`/`"right"`，默认 `"left"`）、`delta_x?`、`delta_y?`、`key?`、`text?` | 低延迟键鼠与 IME 文本注入（enigo）。 |
+| `ping` | 浏览器 → streamer | `t: f64`（浏览器 `performance.now()`） | RTT 探测（浏览器每 2s 发一次）。 |
+| `pong` | streamer → 浏览器 | `t: f64`（原样回传） | 响应 `ping`，浏览器计算 RTT 展示在 HUD。 |
+| `force_idr` | 浏览器 → streamer | 无额外字段 | 请求编码器输出 IDR 关键帧（250ms 冷却防洪泛）。 |
+| `config` | 浏览器 → streamer | `bitrate_kbps?: u32`、`fps?: u32`、`auto_qos?: bool`、`max_width?: u32`（`0` 为原画不缩放）、`power_save?: bool` | 免重启热切码率/帧率/QoS/最大宽度/智能节能（注：`max_width` 即时重建编码器目前仅在 WGC 采集模式下生效，DXGI/GDI 下仅更新目标上限）。 |
+| `privacy` | 浏览器 → streamer | `enabled: bool` | 开关被控端防窥隐私屏；P2P 断开时 streamer 自动关闭。 |
+| `monitor` | 浏览器 → streamer | `index: usize` | 热切换到指定索引显示器（切到 WGC 采集并同步输入坐标偏移）。 |
+| `monitors` | streamer → 浏览器 | `list: [{index, name, x, y, width, height, primary}]`、`active: usize` | DataChannel 打开时及切屏成功后推送可用显示器列表与当前激活索引。 |
+| `action` | 浏览器 → streamer | `name: string`（已实现：`"lock_screen"` / `"restart_explorer"` / `"force_idr"`） | 触发被控端快捷系统操作或刷新关键帧。 |
+| `stats` | streamer → 浏览器 | `actual_fps: f64`、`target_fps: u32`、`bitrate_kbps: u32`、`enc_w: usize`、`enc_h: usize`、`capture: "dxgi"\|"wgc"\|"gdi"`、`encoder: string`、`capture_ms: u64`、`encode_ms: u64`、`idle: bool`、`power_save: bool` | 每 2s 推送一次实时采/编状态与节能状态供 HUD 展示。 |
+| `cursor` | streamer → 浏览器 | `shape: string`（CSS 光标名：`default`/`text`/`wait`/`crosshair`/`nwse-resize`/`nesw-resize`/`ew-resize`/`ns-resize`/`move`/`not-allowed`/`pointer`/`progress`/`help`） | 每 40ms 轮询宿主光标，仅变化时推送。 |
+| `notice` | streamer → 浏览器 | `code: string`、`message: string`（已实现 `code`：`"secure_desktop"` / `"monitor_switch_failed"` / `"file_down_err"`） | 向远控页推送异常/受阻提示（如锁屏或 UAC 安全桌面采集受阻）。 |
+| `clipboard` | 双向 | `text: string` | 文本剪贴板同步（streamer 每 400ms 轮询剪贴板序号，变化时推送；写回时更新序号防回环）。注：实际 `type` 名为 `clipboard` 而非 `clip`。 |
+| `clip_img_start` | 双向 | `id: u32`、`total: usize`（完整 base64 长度） | 剪贴板图片分片开始（无单独 `clip_img` 类型；入站上限 12 MiB base64）。 |
+| `clip_img_chunk` | 双向 | `id: u32`、`data: string`（每片 24 KiB base64 字符） | 剪贴板图片分片数据。浏览器 → streamer 为 32-bit BGRA DIB（40 字节头，无 BMP 文件头）；streamer → 浏览器为完整 BMP（含 14 字节文件头）。 |
+| `clip_img_end` | 双向 | `id: u32` | 剪贴板图片分片结束，接收端重组并写入剪贴板或渲染预览。 |
+| `file_list` | 浏览器 → streamer | `dir: "downloads" \| "desktop"`（其它值回退 `"downloads"`） | 请求列出被控端安全目录下的文件。 |
+| `file_list_res` | streamer → 浏览器 | `dir: string`、`files: [{name: string, size: u64, mtime: u64}]` | 返回按 `mtime`（Unix 秒）降序的最多 40 个普通文件。 |
+| `file_up_start` | 浏览器 → streamer | `id: u32`、`name: string`、`size: u64` | 开始上传文件到被控端 `Downloads` 目录（单文件上限 100 MiB，文件名严格净化并自动防覆盖重命名）。 |
+| `file_up_chunk` | 浏览器 → streamer | `id: u32`、`data: string`（原始 16 KiB 分片后 base64） | 上传文件数据分片，streamer 流式落盘。 |
+| `file_up_end` | 浏览器 → streamer | `id: u32` | 上传分片结束，触发落盘刷新。 |
+| `file_up_done` | streamer → 浏览器 | `id: u32`、`name: string`、`path: string`、`size: u64` | 上传成功回执（返回最终文件名、完整路径与实际写入字节数）。 |
+| `file_up_err` | streamer → 浏览器 | `id: u32`、`error: string` | 上传开始/分片/结束任一步失败回执。 |
+| `file_down_req` | 浏览器 → streamer | `dir: "downloads" \| "desktop"`、`name: string` | 请求下载被控端安全目录下的指定普通文件（上限 100 MiB）；失败时返回 `notice`（`code: "file_down_err"`）。 |
+| `file_down_start` | streamer → 浏览器 | `id: u32`、`name: string`、`size: u64` | 下载开始头信息。 |
+| `file_down_chunk` | streamer → 浏览器 | `id: u32`、`data: string`（原始 16 KiB 分片后 base64） | 下载文件数据分片。 |
+| `file_down_end` | streamer → 浏览器 | `id: u32` | 下载分片结束，浏览器合并触发保存。 |
+| `audio`（控制） | 浏览器 → streamer | `enabled: bool` | 开关被控端 WASAPI 系统音频回环采集。 |
+| `audio`（数据） | streamer → 浏览器 | `sr: u32`（`24000`）、`n: usize`（`960`）、`p: i32`、`i: usize`、`d: string`（base64） | 仅在开启且非静音时推送 ~40ms 单声道 24 kHz IMA-ADPCM 块（`p` 为起始 predictor，`i` 为 step index，`d` 为 480 字节 ADPCM 的 base64）。 |
+
+### 4.3 P2P 信令（Offer / Answer / ICE）经网关转发格式
+
+- **ICE 策略（无 Trickle ICE）**：采用 Vanilla ICE，**无独立 ICE candidate 信令消息**。
+  - 浏览器侧收集完 ICE candidate 后（STUN：`stun:stun.cloudflare.com:3478`、`stun:stun.l.google.com:19302`，`iceGatheringState === "complete"` 或超时 2500ms）将完整 SDP Offer 一次性提交。
+  - streamer 侧（`str0m`）枚举本机可用 IPv4 host candidate 并并发探测 STUN（`stun.miwifi.com:3478`、`stun.cloudflare.com:3478`、`stun.l.google.com:19302`，超时 900ms）获取 srflx candidate，全部内嵌在 SDP Answer 中一次性返回。
+- **第 1 跳（浏览器 ↔ 网关，HTTP JSON，需管理员 Cookie + `X-Admin-CSRF`）**：
+  - 请求：`POST /admin/api/remote/webrtc_offer`，请求体 `{"session_id": string, "sdp": string}`（`sdp` 上限 65536 字节）。
+  - 成功（200）：`{"ok": true, "sdp": string}`。
+  - 失败（400/404/409/502/503）：`{"error": string}`。
+- **第 2 跳（网关 ↔ `agent.ps1`，设备 WS `/agent` `req`/`res`）**：
+  - 网关 → 客户端：`req` 帧 `method: "webrtc_offer"`, `params: {"sdp": string}`（超时 15s）。
+  - 客户端 → 网关：`res` 帧 `result: {"ok": true, "sdp": string}` 或 `{"ok": false, "error": string}`（客户端等待 streamer 应答超时 9s）。
+- **第 3 跳（`agent.ps1` ↔ `streamer.exe`，stdin/stdout JSON 行）**：
+  - stdin：`{"cmd": "webrtc_offer", "sdp": string}`。
+  - stdout 成功：`{"event": "webrtc_answer", "sdp": string}`（`p2p.rs` 内部超时 8s）。
+  - stdout 失败：`{"event": "webrtc_error", "error": string}`。
+  - stdout 状态日志事件：`{"event": "p2p", "state": "answering"|"new"|"checking"|"connected"|"completed"|"disconnected"}`。
+- **失败回退**：信令或连接任意环节失败均为非致命；浏览器保持/回退到 MediaMTX WHEP 播放与 `POST /admin/api/remote/input`，streamer 在 P2P 断开后自动恢复 RTSP 推流。
 
 ## 5. 静态文件（第 1 步拆分后生效）
 
