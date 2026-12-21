@@ -236,7 +236,10 @@ fn main() {
                 let chunk_len = front.len().min(DC_CHUNK);
                 let chunk: Vec<u8> = front[..chunk_len].to_vec();
                 match ch.write(true, &chunk) {
-                    Ok(_) => {
+                    // Ok(false): SCTP send buffer full, chunk NOT
+                    // queued; keep it and retry next loop turn.
+                    Ok(false) => break,
+                    Ok(true) => {
                         let rest = out_queue.pop_front().unwrap();
                         queued_bytes -= rest.len();
                         if rest.len() > chunk_len {
