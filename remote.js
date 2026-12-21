@@ -43,15 +43,87 @@ function remoteUnlockKeys(){
   remoteKeysLocked = false;
   remoteUpdateLockBadge();
 }
-document.addEventListener('fullscreenchange', ()=>{
+let remotePseudoFs = false;
+function remoteIsFullscreen(){
   const w = $('remoteWrap');
-  if(document.fullscreenElement === w){ remoteLockKeys(); remoteFocusVideo(); }
-  else { remoteUnlockKeys(); }
-});
+  const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+  return (!!w && fsEl === w) || remotePseudoFs;
+}
+function remoteIsTouchDevice(){
+  return (navigator.maxTouchPoints > 0) ||
+    ('ontouchstart' in window) ||
+    (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches);
+}
+async function remoteLockLandscape(){
+  if(!remoteIsTouchDevice()) return;
+  const ori = window.screen && window.screen.orientation;
+  if(!ori || typeof ori.lock !== 'function'){
+    toast('当前浏览器不支持自动横屏，请手动旋转手机横屏观看');
+    return;
+  }
+  try{
+    await ori.lock('landscape');
+  }catch(_){
+    toast('未能自动切换横屏，请手动旋转手机（若已开启竖屏锁定请先关闭）');
+  }
+}
+function remoteUnlockLandscape(){
+  const ori = window.screen && window.screen.orientation;
+  if(ori && typeof ori.unlock === 'function'){
+    try{ ori.unlock(); }catch(_){}
+  }
+}
+function remoteOnFullscreenChange(){
+  const w = $('remoteWrap');
+  const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+  if(w && fsEl === w){
+    remoteLockKeys();
+    remoteFocusVideo();
+    remoteLockLandscape();
+  }else{
+    remoteUnlockKeys();
+    remoteUnlockLandscape();
+  }
+}
+document.addEventListener('fullscreenchange', remoteOnFullscreenChange);
+document.addEventListener('webkitfullscreenchange', remoteOnFullscreenChange);
 function remoteFullscreen(){
   const w = $('remoteWrap');
-  if(document.fullscreenElement) document.exitFullscreen();
-  else if(w.requestFullscreen) w.requestFullscreen().catch(()=>{});
+  if(!w) return;
+  const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+  if(remotePseudoFs){
+    remotePseudoFs = false;
+    w.classList.remove('is-pseudo-fs');
+    remoteUnlockLandscape();
+    return;
+  }
+  if(fsEl){
+    if(document.exitFullscreen) document.exitFullscreen().catch(()=>{});
+    else if(document.webkitExitFullscreen) document.webkitExitFullscreen();
+    return;
+  }
+  if(w.requestFullscreen){
+    w.requestFullscreen().catch(err=>{
+      // Some mobile WebViews block Fullscreen API; fall back cleanly.
+      remotePseudoFs = true;
+      w.classList.add('is-pseudo-fs');
+      remoteLockLandscape();
+      toast('已进入全屏模式；如未自动横屏，请手动旋转手机');
+    });
+  }else if(w.webkitRequestFullscreen){
+    try{
+      w.webkitRequestFullscreen();
+    }catch(_){
+      remotePseudoFs = true;
+      w.classList.add('is-pseudo-fs');
+      toast('当前浏览器不支持自动横屏，请手动旋转手机横屏观看');
+    }
+  }else{
+    // iOS Safari does not support requestFullscreen on arbitrary divs or orientation.lock.
+    remotePseudoFs = true;
+    w.classList.add('is-pseudo-fs');
+    toast('当前浏览器不支持自动横屏，请手动旋转手机横屏观看');
+  }
   setTimeout(()=>{ const v=$('remoteVideo'); if(v) v.focus(); }, 300);
 }
 const MAC_MOD_DEFAULT = {meta: 'command', alt: 'option', control: 'control'};
@@ -1226,6 +1298,7 @@ async function remoteStop(notify=true){
   }
   const sid = remote.session_id;
   clearInterval(remote.statusTimer);
+  if(typeof remoteResetView === 'function') remoteResetView();
   clearInterval(remote.stallTimer);
   clearInterval(remote.pingTimer);
   clearTimeout(remote.reconnectTimer);
@@ -1289,14 +1362,59 @@ async function remoteFlush(){
     }
   }
 }
-function remoteNorm(e){
-  const v = $('remoteVideo'), r = v.getBoundingClientRect();
-  const vw = v.videoWidth || 1920, vh = v.videoHeight || 1200;
-  const scale = Math.min(r.width/vw, r.height/vh);
+let remoteView = {scale: 1, tx: 0, ty: 0};
+function remoteApplyView(){
+  const v = $('remoteVideo');
+  const w = $('remoteWrap');
+  if(!v) return;
+  if(remoteView.scale <= 1.01){
+    remoteView.scale = 1; remoteView.tx = 0; remoteView.ty = 0;
+    v.style.transform = '';
+  }else{
+    v.style.transform = `translate(${remoteView.tx.toFixed(1)}px, ${remoteView.ty.toFixed(1)}px) scale(${remoteView.scale.toFixed(3)})`;
+  }
+  let badge = $('remoteZoomBadge');
+  if(remoteView.scale > 1.01 && w){
+    if(!badge){
+      badge = document.createElement('button');
+      badge.id = 'remoteZoomBadge';
+      badge.type = 'button';
+      badge.title = '点击还原画面缩放';
+      badge.addEventListener('click', ev=>{ ev.stopPropagation(); remoteResetView(); });
+      w.appendChild(badge);
+    }
+    badge.textContent = Math.round(remoteView.scale * 100) + '% · 还原';
+    badge.hidden = false;
+  }else if(badge){
+    badge.hidden = true;
+  }
+}
+function remoteResetView(){
+  remoteView = {scale: 1, tx: 0, ty: 0};
+  remoteApplyView();
+}
+function remoteClampViewPan(){
+  const w = $('remoteWrap');
+  if(!w || remoteView.scale <= 1.01){ remoteView.tx = 0; remoteView.ty = 0; return; }
+  const maxX = Math.max(0, (w.clientWidth * (remoteView.scale - 1)) / 2);
+  const maxY = Math.max(0, (w.clientHeight * (remoteView.scale - 1)) / 2);
+  remoteView.tx = Math.min(maxX, Math.max(-maxX, remoteView.tx));
+  remoteView.ty = Math.min(maxY, Math.max(-maxY, remoteView.ty));
+}
+function remoteNormFromRect(clientX, clientY, r, vw, vh, fitMode){
+  vw = vw || 1920; vh = vh || 1200;
+  const scale = fitMode === 'cover'
+    ? Math.max(r.width/vw, r.height/vh)
+    : Math.min(r.width/vw, r.height/vh);
   const cw = vw*scale, ch = vh*scale;
   const ox = r.left + (r.width-cw)/2, oy = r.top + (r.height-ch)/2;
-  return {nx: Math.min(1, Math.max(0, (e.clientX-ox)/cw)),
-          ny: Math.min(1, Math.max(0, (e.clientY-oy)/ch))};
+  return {nx: Math.min(1, Math.max(0, (clientX-ox)/cw)),
+          ny: Math.min(1, Math.max(0, (clientY-oy)/ch))};
+}
+function remoteNorm(e){
+  const v = $('remoteVideo');
+  const fit = (typeof remotePrefs !== 'undefined' && remotePrefs && remotePrefs.fitMode) || 'contain';
+  return remoteNormFromRect(e.clientX, e.clientY, v.getBoundingClientRect(), v.videoWidth, v.videoHeight, fit);
 }
 (function(){
   const rh = document.getElementById('remoteHost');
@@ -1312,22 +1430,169 @@ function remoteNorm(e){
   const v = document.getElementById('remoteVideo');
   if(!v) return;
   let lastMove = 0;
+  let lastTouchAt = 0;
+  const isSyntheticMouse = () => (performance.now() - lastTouchAt) < 500;
   v.addEventListener('mousemove', e=>{
+    if(isSyntheticMouse()) return;
     const now = performance.now();
     if(now-lastMove < 16) return; lastMove = now;
     remoteQueue({type:'move', ...remoteNorm(e)});
   });
   v.addEventListener('mousedown', e=>{
+    if(isSyntheticMouse()) return;
     v.focus(); e.preventDefault();
     remoteQueue({type:'down', button:['left','middle','right'][e.button]||'left',
       ...remoteNorm(e)});
   });
   window.addEventListener('mouseup', e=>{
-    if(!remote) return;
+    if(!remote || isSyntheticMouse()) return;
     remoteQueue({type:'up', button:['left','middle','right'][e.button]||'left',
       ...remoteNorm(e)});
   });
   v.addEventListener('contextmenu', e=>e.preventDefault());
+
+  // Touch gesture mapping for mobile browsers:
+  // - Single tap -> left click
+  // - Single drag (>10px) -> left mouse drag (starts at touchstart point)
+  // - Long press (550ms) -> right click
+  // - Two-finger drag -> wheel scroll (natural direction)
+  // - Two-finger pinch -> local video zoom (1x..4x) + pan
+  const TOUCH_TAP_SLOP = 10;
+  const TOUCH_LONG_PRESS_MS = 550;
+  const TOUCH_PINCH_DEADZONE = 8;
+  const touchState = {
+    mode: 'idle', // idle | pending | drag | longpress | two_finger | cooldown
+    startX: 0, startY: 0,
+    lastX: 0, lastY: 0,
+    lastEmitAt: 0,
+    timer: null,
+    pinchStartDist: 0,
+    pinchStartScale: 1,
+    pinchActive: false,
+    midX: 0, midY: 0,
+  };
+  function clearLongPress(){
+    if(touchState.timer){ clearTimeout(touchState.timer); touchState.timer = null; }
+  }
+  function touchDist(t1, t2){
+    const dx = t2.clientX - t1.clientX, dy = t2.clientY - t1.clientY;
+    return Math.hypot(dx, dy);
+  }
+  function touchMid(t1, t2){
+    return {clientX: (t1.clientX + t2.clientX) / 2, clientY: (t1.clientY + t2.clientY) / 2};
+  }
+  v.addEventListener('touchstart', e=>{
+    lastTouchAt = performance.now();
+    if(!remote) return;
+    e.preventDefault();
+    v.focus();
+    const ts = e.touches;
+    if(ts.length === 1 && (touchState.mode === 'idle' || touchState.mode === 'cooldown')){
+      const t = ts[0];
+      touchState.mode = 'pending';
+      touchState.startX = t.clientX; touchState.startY = t.clientY;
+      touchState.lastX = t.clientX; touchState.lastY = t.clientY;
+      clearLongPress();
+      touchState.timer = setTimeout(()=>{
+        if(touchState.mode !== 'pending' || !remote) return;
+        touchState.mode = 'longpress';
+        const pt = remoteNorm({clientX: touchState.startX, clientY: touchState.startY});
+        remoteQueue({type:'move', ...pt});
+        remoteQueue({type:'down', button:'right', ...pt});
+        remoteQueue({type:'up', button:'right', ...pt});
+        try{ if(navigator.vibrate) navigator.vibrate(20); }catch(_){}
+      }, TOUCH_LONG_PRESS_MS);
+    }else if(ts.length >= 2){
+      clearLongPress();
+      if(touchState.mode === 'drag'){
+        const pt = remoteNorm({clientX: touchState.lastX, clientY: touchState.lastY});
+        remoteQueue({type:'up', button:'left', ...pt});
+      }
+      const mid = touchMid(ts[0], ts[1]);
+      touchState.mode = 'two_finger';
+      touchState.pinchStartDist = touchDist(ts[0], ts[1]);
+      touchState.pinchStartScale = remoteView.scale;
+      touchState.pinchActive = false;
+      touchState.midX = mid.clientX;
+      touchState.midY = mid.clientY;
+    }
+  }, {passive:false});
+  v.addEventListener('touchmove', e=>{
+    lastTouchAt = performance.now();
+    if(!remote) return;
+    e.preventDefault();
+    const ts = e.touches;
+    if(ts.length === 1 && (touchState.mode === 'pending' || touchState.mode === 'drag')){
+      const t = ts[0];
+      const moved = Math.hypot(t.clientX - touchState.startX, t.clientY - touchState.startY);
+      if(touchState.mode === 'pending' && moved > TOUCH_TAP_SLOP){
+        clearLongPress();
+        touchState.mode = 'drag';
+        const startPt = remoteNorm({clientX: touchState.startX, clientY: touchState.startY});
+        remoteQueue({type:'move', ...startPt});
+        remoteQueue({type:'down', button:'left', ...startPt});
+      }
+      touchState.lastX = t.clientX; touchState.lastY = t.clientY;
+      if(touchState.mode === 'drag'){
+        const now = performance.now();
+        if(now - touchState.lastEmitAt >= 16){
+          touchState.lastEmitAt = now;
+          remoteQueue({type:'move', ...remoteNorm(t)});
+        }
+      }
+    }else if(ts.length >= 2 && touchState.mode === 'two_finger'){
+      const mid = touchMid(ts[0], ts[1]);
+      const dist = touchDist(ts[0], ts[1]);
+      const dx = mid.clientX - touchState.midX;
+      const dy = mid.clientY - touchState.midY;
+      touchState.midX = mid.clientX;
+      touchState.midY = mid.clientY;
+      if(!touchState.pinchActive && Math.abs(dist - touchState.pinchStartDist) >= TOUCH_PINCH_DEADZONE){
+        touchState.pinchActive = true;
+      }
+      if(touchState.pinchActive && touchState.pinchStartDist > 0){
+        remoteView.scale = Math.min(4, Math.max(1, touchState.pinchStartScale * (dist / touchState.pinchStartDist)));
+        remoteView.tx += dx;
+        remoteView.ty += dy;
+        remoteClampViewPan();
+        remoteApplyView();
+      }else if(Math.abs(dy) >= 1 || Math.abs(dx) >= 1){
+        const pt = remoteNorm(mid);
+        remoteQueue({
+          type: 'wheel',
+          delta_y: Math.round(dy * 2.5),
+          delta_x: Math.round(-dx * 2.5),
+          ...pt,
+        });
+      }
+    }
+  }, {passive:false});
+  function handleTouchEnd(e){
+    lastTouchAt = performance.now();
+    if(!remote){ clearLongPress(); touchState.mode = 'idle'; return; }
+    e.preventDefault();
+    const remaining = e.touches ? e.touches.length : 0;
+    if(touchState.mode === 'two_finger'){
+      if(remaining === 0) touchState.mode = 'idle';
+      else touchState.mode = 'cooldown';
+      return;
+    }
+    if(remaining > 0) return;
+    clearLongPress();
+    if(touchState.mode === 'pending'){
+      const pt = remoteNorm({clientX: touchState.startX, clientY: touchState.startY});
+      remoteQueue({type:'move', ...pt});
+      remoteQueue({type:'down', button:'left', ...pt});
+      remoteQueue({type:'up', button:'left', ...pt});
+    }else if(touchState.mode === 'drag'){
+      const pt = remoteNorm({clientX: touchState.lastX, clientY: touchState.lastY});
+      remoteQueue({type:'move', ...pt});
+      remoteQueue({type:'up', button:'left', ...pt});
+    }
+    touchState.mode = 'idle';
+  }
+  v.addEventListener('touchend', handleTouchEnd, {passive:false});
+  v.addEventListener('touchcancel', handleTouchEnd, {passive:false});
   v.addEventListener('wheel', e=>{
     e.preventDefault();
     const mult = e.deltaMode === 1 ? 32 : (e.deltaMode === 2 ? 320 : 1);
