@@ -91,6 +91,52 @@ for arch, url, sha in items:
 if any_dl:
     pathlib.Path("/app/vendor/streamer-mac-version.txt").write_text(ver or "pinned")
 PYEOF
+# Optional terminal P2P helper (termrtc/, str0m DataChannel bridge).
+# Per-platform release assets; empty URL = that platform stays relay.
+ARG TERM_RTC_VERSION="0.1.0"
+ARG TERM_RTC_LINUX_AMD64_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/termrtc-v0.1.0/termrtc-linux-amd64"
+ARG TERM_RTC_LINUX_AMD64_SHA256="a86e925c7d8a78b21b1a6a4d2b319390cc8959a1b27b88bb84970b882923cebf"
+ARG TERM_RTC_LINUX_ARM64_URL=""
+ARG TERM_RTC_LINUX_ARM64_SHA256=""
+ARG TERM_RTC_MACOS_ARM64_URL=""
+ARG TERM_RTC_MACOS_ARM64_SHA256=""
+ARG TERM_RTC_MACOS_X86_64_URL=""
+ARG TERM_RTC_MACOS_X86_64_SHA256=""
+ARG TERM_RTC_WINDOWS_AMD64_URL=""
+ARG TERM_RTC_WINDOWS_AMD64_SHA256=""
+ENV TERM_RTC_VERSION=$TERM_RTC_VERSION \
+    TERM_RTC_LINUX_AMD64_URL=$TERM_RTC_LINUX_AMD64_URL \
+    TERM_RTC_LINUX_AMD64_SHA256=$TERM_RTC_LINUX_AMD64_SHA256 \
+    TERM_RTC_LINUX_ARM64_URL=$TERM_RTC_LINUX_ARM64_URL \
+    TERM_RTC_LINUX_ARM64_SHA256=$TERM_RTC_LINUX_ARM64_SHA256 \
+    TERM_RTC_MACOS_ARM64_URL=$TERM_RTC_MACOS_ARM64_URL \
+    TERM_RTC_MACOS_ARM64_SHA256=$TERM_RTC_MACOS_ARM64_SHA256 \
+    TERM_RTC_MACOS_X86_64_URL=$TERM_RTC_MACOS_X86_64_URL \
+    TERM_RTC_MACOS_X86_64_SHA256=$TERM_RTC_MACOS_X86_64_SHA256 \
+    TERM_RTC_WINDOWS_AMD64_URL=$TERM_RTC_WINDOWS_AMD64_URL \
+    TERM_RTC_WINDOWS_AMD64_SHA256=$TERM_RTC_WINDOWS_AMD64_SHA256
+RUN python3 - <<'PYEOF'
+import hashlib, os, pathlib, urllib.request
+ver = os.environ.get("TERM_RTC_VERSION", "")
+items = [
+    ("termrtc-linux-amd64", "TERM_RTC_LINUX_AMD64"),
+    ("termrtc-linux-arm64", "TERM_RTC_LINUX_ARM64"),
+    ("termrtc-macos-arm64", "TERM_RTC_MACOS_ARM64"),
+    ("termrtc-macos-x86_64", "TERM_RTC_MACOS_X86_64"),
+    ("termrtc-windows-amd64.exe", "TERM_RTC_WINDOWS_AMD64"),
+]
+any_dl = False
+for name, prefix in items:
+    url = os.environ.get(prefix + "_URL", "")
+    sha = os.environ.get(prefix + "_SHA256", "")
+    if url:
+        data = urllib.request.urlopen(url, timeout=600).read()
+        assert sha and hashlib.sha256(data).hexdigest() == sha, f"{name} sha mismatch"
+        pathlib.Path(f"/app/vendor/{name}").write_bytes(data)
+        any_dl = True
+if any_dl:
+    pathlib.Path("/app/vendor/termrtc-version.txt").write_text(ver or "pinned")
+PYEOF
 RUN chmod 644 /app/gateway.py /app/gateway_*.py /app/admin.html /app/remote.js /app/remote.css /app/agent.ps1 /app/install.ps1 /app/uninstall.ps1 /app/agent.py /app/install.sh /app/uninstall.sh /app/vendor/* \
     && python3 -c "import gateway"
 RUN useradd -r -u 10001 mcpgw && mkdir -p /state \
