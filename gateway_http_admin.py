@@ -699,6 +699,42 @@ class AdminRoutes:
                 self._send_json(502, {"error": str(out.get("error") or "no answer")})
                 return
             self._send_json(200, {"ok": True, "sdp": out["sdp"]})
+        elif path == "/admin/api/terminal/webrtc_offer" and method == "POST":
+            # Terminal P2P signaling only: gateway never sees the
+            # DataChannel bytes. Session must be a live terminal
+            # session opened by this admin (term_ready session_id).
+            session = self.terminals.get(str(body.get("session_id", "")))
+            if session is None or session.closed:
+                self._send_json(404, {"error": "终端会话不存在或已结束"})
+                return
+            sdp = str(body.get("sdp", ""))
+            if not sdp or len(sdp) > 65536:
+                self._send_json(400, {"error": "bad sdp"})
+                return
+            try:
+                out = session.agent.call(
+                    "term_webrtc_offer",
+                    {"session_id": session.id, "sdp": sdp},
+                    timeout=20) or {}
+            except Exception as e:
+                self.audit.write({"event": "terminal_p2p", "ip": ip,
+                                  "host": session.device,
+                                  "channel": "relay",
+                                  "error": str(e)[:200]})
+                self._send_json(502, {"error": f"直连信令失败：{e}"})
+                return
+            if not out.get("ok") or not out.get("sdp"):
+                self.audit.write({"event": "terminal_p2p", "ip": ip,
+                                  "host": session.device,
+                                  "channel": "relay",
+                                  "error": str(out.get("error") or "")[:200]})
+                self._send_json(502, {"error": str(
+                    out.get("error") or "设备不支持终端直连")})
+                return
+            session.channel = "p2p-signaled"
+            self.audit.write({"event": "terminal_p2p", "ip": ip,
+                              "host": session.device, "channel": "p2p"})
+            self._send_json(200, {"ok": True, "sdp": out["sdp"]})
         elif path == "/admin/api/remote/set" and method == "POST":
             rec = self.remote.get(body.get("session_id", ""))
             if rec is None:
@@ -841,7 +877,7 @@ class AdminRoutes:
             self.audit.write({"event": "terminal_open", "ip": ip,
                               "host": device})
             ws.send_json({"type": "term_ready", "device": device,
-                          "os": agent.os})
+                          "os": agent.os, "session_id": session.id})
             # Short poll: recv is buffered (partial frames survive a
             # timeout) and sendall to a stuck browser fails fast
             # instead of wedging the agent loop via the sender queue.
@@ -885,5 +921,7 @@ class AdminRoutes:
                 except Exception:
                     pass
                 self.audit.write({"event": "terminal_close", "ip": ip,
-                                  "host": device})
+                                  "host": device,
+                                  "channel": getattr(session, "channel",
+                                                     "relay")})
             ws.close()
