@@ -712,9 +712,12 @@ class AdminRoutes:
                 self._send_json(400, {"error": "bad sdp"})
                 return
             try:
+                proto = self.headers.get("X-Forwarded-Proto", "https")
+                host_hdr = (self.headers.get("Host") or "").strip()
                 out = session.agent.call(
                     "term_webrtc_offer",
-                    {"session_id": session.id, "sdp": sdp},
+                    {"session_id": session.id, "sdp": sdp,
+                     "downloads_base": f"{proto}://{host_hdr}"},
                     timeout=20) or {}
             except Exception as e:
                 self.audit.write({"event": "terminal_p2p", "ip": ip,

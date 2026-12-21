@@ -368,18 +368,174 @@ public class ConPtySession {
         try { ClosePseudoConsole(hPC); } catch {}
     }
 }
+
+// termrtc helper bridge: JSON lines over the helper's stdin/stdout,
+// mirroring agent.py. Open=true only after the DataChannel opens;
+// until then (or after a drop) the pump keeps using the relay.
+public class TermRtcBridge {
+    public volatile bool Open = false;
+    public string Answer = null;
+    public string Error = null;
+    public string Diag = "";
+    public AutoResetEvent Answered = new AutoResetEvent(false);
+    private System.Diagnostics.Process proc;
+    private ConPtySession sess;
+    private string logPath;
+    private readonly object writeLock = new object();
+    private readonly object logLock = new object();
+
+    private void Log(string msg) {
+        if (logPath == null) return;
+        lock (logLock) {
+            try {
+                System.IO.File.AppendAllText(logPath,
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") +
+                    " terminal p2p " + msg + "\r\n");
+            } catch {}
+        }
+    }
+
+    private static string JsonEscape(string s) {
+        StringBuilder sb = new StringBuilder();
+        foreach (char c in s) {
+            if (c == '"') sb.Append("\\\"");
+            else if (c == '\\') sb.Append("\\\\");
+            else if (c == '\r') sb.Append("\\r");
+            else if (c == '\n') sb.Append("\\n");
+            else if (c < 0x20) sb.Append("\\u" + ((int)c).ToString("x4"));
+            else sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
+    // Extract a JSON string field value, unescaping standard escapes.
+    private static string JsonField(string line, string field) {
+        string key = "\"" + field + "\":\"";
+        int i = line.IndexOf(key);
+        if (i < 0) return null;
+        i += key.Length;
+        StringBuilder sb = new StringBuilder();
+        while (i < line.Length) {
+            char c = line[i++];
+            if (c == '"') return sb.ToString();
+            if (c == '\\' && i < line.Length) {
+                char e = line[i++];
+                if (e == 'n') sb.Append('\n');
+                else if (e == 'r') sb.Append('\r');
+                else if (e == 't') sb.Append('\t');
+                else if (e == 'u' && i + 4 <= line.Length) {
+                    sb.Append((char)Convert.ToInt32(
+                        line.Substring(i, 4), 16));
+                    i += 4;
+                } else sb.Append(e);
+            } else sb.Append(c);
+        }
+        return null;
+    }
+
+    public void Start(string exe, string offerSdp, ConPtySession session,
+                      string agentLogPath) {
+        sess = session;
+        logPath = agentLogPath;
+        System.Diagnostics.ProcessStartInfo psi =
+            new System.Diagnostics.ProcessStartInfo(exe);
+        psi.UseShellExecute = false;
+        psi.RedirectStandardInput = true;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
+        psi.CreateNoWindow = true;
+        proc = System.Diagnostics.Process.Start(psi);
+        Thread errThread = new Thread(() => {
+            try {
+                string l;
+                while ((l = proc.StandardError.ReadLine()) != null)
+                    Log("diag " + l);
+            } catch {}
+        });
+        errThread.IsBackground = true;
+        errThread.Start();
+        Thread reader = new Thread(() => {
+            try {
+                string line;
+                while ((line = proc.StandardOutput.ReadLine()) != null) {
+                    string ev = JsonField(line, "event");
+                    if (ev == "answer") {
+                        Answer = JsonField(line, "sdp");
+                        Answered.Set();
+                    } else if (ev == "error") {
+                        Error = JsonField(line, "error");
+                        Answered.Set();
+                        Log("error " + Error);
+                    } else if (ev == "open") {
+                        Open = true;
+                        Log("open");
+                    } else if (ev == "data") {
+                        string b64 = JsonField(line, "data");
+                        if (b64 != null) {
+                            byte[] data = Convert.FromBase64String(b64);
+                            if (data.Length > 0 && data.Length <= 65536)
+                                sess.Write(data);
+                        }
+                    } else if (ev == "state" || ev == "closed") {
+                        string st = JsonField(line, "state");
+                        if (ev == "closed" || st == "disconnected") {
+                            Open = false;
+                            Log("closed");
+                        } else {
+                            Log("state " + st);
+                        }
+                    } else if (ev == "diag") {
+                        Diag = JsonField(line, "message") ?? "";
+                        Log("diag " + Diag);
+                    }
+                }
+            } catch {}
+            Open = false;
+            Answered.Set();
+        });
+        reader.IsBackground = true;
+        reader.Start();
+        SendLine("{\"cmd\":\"offer\",\"sdp\":\"" +
+                 JsonEscape(offerSdp) + "\"}");
+    }
+
+    private void SendLine(string line) {
+        lock (writeLock) {
+            proc.StandardInput.WriteLine(line);
+            proc.StandardInput.Flush();
+        }
+    }
+
+    public bool SendData(byte[] data) {
+        if (!Open) return false;
+        try {
+            SendLine("{\"cmd\":\"data\",\"data\":\"" +
+                     Convert.ToBase64String(data) + "\"}");
+            return true;
+        } catch {
+            Open = false;
+            return false;
+        }
+    }
+
+    public void Stop() {
+        Open = false;
+        try { SendLine("{\"cmd\":\"close\"}"); } catch {}
+        try { if (proc != null && !proc.HasExited) proc.Kill(); } catch {}
+    }
+}
 }
 '@
 }
 
 function Start-TerminalPump {
-    param($Ws, $Session, [string]$SessionId)
+    param($Ws, $Session, [string]$SessionId, $Entry)
     $rs = [runspacefactory]::CreateRunspace()
     $rs.Open()
     $ps = [powershell]::Create()
     $ps.Runspace = $rs
     [void]$ps.AddScript({
-        param($ws, $sess, $sid, $lock)
+        param($ws, $sess, $sid, $lock, $entry)
         $send = {
             param([string]$text)
             $bytes = [Text.Encoding]::UTF8.GetBytes($text)
@@ -398,9 +554,15 @@ function Start-TerminalPump {
             while (-not $sess.Exited -or -not $sess.Output.IsEmpty) {
                 $chunk = $null
                 if ($sess.Output.TryDequeue([ref]$chunk)) {
-                    $b64 = [Convert]::ToBase64String($chunk)
-                    & $send ('{"type":"term_data","session_id":"' + $sid +
-                             '","data":"' + $b64 + '"}')
+                    $sent = $false
+                    if ($entry.rtc -and $entry.rtc.Open) {
+                        $sent = $entry.rtc.SendData($chunk)
+                    }
+                    if (-not $sent) {
+                        $b64 = [Convert]::ToBase64String($chunk)
+                        & $send ('{"type":"term_data","session_id":"' + $sid +
+                                 '","data":"' + $b64 + '"}')
+                    }
                 } else {
                     # Event-driven wakeup: 10ms polling added ~5ms
                     # average to every keystroke echo.
@@ -410,7 +572,7 @@ function Start-TerminalPump {
             & $send ('{"type":"term_exit","session_id":"' + $sid +
                      '","code":' + $sess.ExitCode + '}')
         } catch {}
-    }).AddArgument($Ws).AddArgument($Session).AddArgument($SessionId).AddArgument($script:WsSendLock)
+    }).AddArgument($Ws).AddArgument($Session).AddArgument($SessionId).AddArgument($script:WsSendLock).AddArgument($Entry)
     $ar = $ps.BeginInvoke()
     return [pscustomobject]@{ ps = $ps; rs = $rs; ar = $ar }
 }
@@ -431,12 +593,83 @@ function Invoke-TermOpen {
     if ($Params.rows) { $rows = [Math]::Max(5, [Math]::Min([int]$Params.rows, 200)) }
     $sess = New-Object McpGw.ConPtySession
     $sess.Start('powershell.exe -NoLogo', [int16]$cols, [int16]$rows)
-    $pump = Start-TerminalPump $Ws $sess $sid
-    $script:TermSessions[$sid] = [pscustomobject]@{
-        sess = $sess; pump = $pump
-    }
+    $entry = [pscustomobject]@{ sess = $sess; pump = $null; rtc = $null }
+    $entry.pump = Start-TerminalPump $Ws $sess $sid $entry
+    $script:TermSessions[$sid] = $entry
     Write-Log "terminal opened $sid"
     return [ordered]@{ ok = $true; shell = 'powershell.exe' }
+}
+
+function Ensure-TermRtc {
+    param([string]$DownloadsBase)
+    $exe = Join-Path $script:BaseDir 'termrtc.exe'
+    $base = $DownloadsBase
+    if (-not $base -and $script:Config -and $script:Config.server) {
+        $base = "$($script:Config.server)" -replace '^wss://', 'https://' `
+            -replace '^ws://', 'http://' -replace '/agent$', ''
+    }
+    if ($base) {
+        try {
+            $manifest = Invoke-RestMethod "$base/downloads/manifest.json" -TimeoutSec 20
+            if ($manifest.termrtc_windows_amd64) {
+                $sha = "$($manifest.termrtc_windows_amd64_sha256)".ToLower()
+                $current = (Test-Path $exe) -and $sha -and
+                    (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower() -eq $sha
+                if (-not $current) {
+                    $tmp = "$exe.download"
+                    Invoke-WebRequest "$base/downloads/$($manifest.termrtc_windows_amd64)" `
+                        -OutFile $tmp -TimeoutSec 120
+                    if ($sha -and (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower() -ne $sha) {
+                        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+                        throw 'termrtc sha256 mismatch'
+                    }
+                    Move-Item $tmp $exe -Force
+                    Write-Log "termrtc updated ($($manifest.termrtc_version))"
+                }
+            }
+        } catch {
+            Write-Log "termrtc manifest check failed: $($_.Exception.Message)"
+        }
+    }
+    if (-not (Test-Path $exe)) {
+        throw 'termrtc helper not available for this platform'
+    }
+    return $exe
+}
+
+function Invoke-TermWebrtcOffer {
+    param($Params)
+    Ensure-ConPtyType
+    $sid = "$($Params.session_id)"
+    $entry = $script:TermSessions[$sid]
+    if (-not $entry) {
+        return [ordered]@{ ok = $false; error = 'terminal session not found' }
+    }
+    $sdp = "$($Params.sdp)"
+    if (-not $sdp -or $sdp.Length -gt 65536) {
+        return [ordered]@{ ok = $false; error = 'bad sdp' }
+    }
+    try {
+        $exe = Ensure-TermRtc "$($Params.downloads_base)"
+    } catch {
+        return [ordered]@{ ok = $false; error = "$($_.Exception.Message)" }
+    }
+    if ($entry.rtc) { try { $entry.rtc.Stop() } catch {} }
+    $bridge = New-Object McpGw.TermRtcBridge
+    $entry.rtc = $bridge
+    try {
+        $bridge.Start($exe, $sdp, $entry.sess, $script:LogPath)
+    } catch {
+        return [ordered]@{ ok = $false; error = "termrtc start failed: $($_.Exception.Message)" }
+    }
+    if (-not $bridge.Answered.WaitOne(12000) -or -not $bridge.Answer) {
+        $err = $bridge.Error
+        try { $bridge.Stop() } catch {}
+        if (-not $err) { $err = 'termrtc answer timed out' }
+        return [ordered]@{ ok = $false; error = $err }
+    }
+    Write-Log "terminal p2p signaled $sid"
+    return [ordered]@{ ok = $true; sdp = $bridge.Answer }
 }
 
 function Invoke-TermInput {
@@ -464,6 +697,7 @@ function Invoke-TermClose {
     $entry = $script:TermSessions[$sid]
     if (-not $entry) { return }
     $script:TermSessions.Remove($sid)
+    if ($entry.rtc) { try { $entry.rtc.Stop() } catch {} }
     try { $entry.sess.Close() } catch {}
     Write-Log "terminal closed $sid"
 }
@@ -498,6 +732,9 @@ function Handle-Request {
             }
             'term_open' {
                 $result = Invoke-TermOpen $Ws $Msg.params
+            }
+            'term_webrtc_offer' {
+                $result = Invoke-TermWebrtcOffer $Msg.params
             }
             'dsh_call' {
                 $result = Invoke-Dsh $Msg.params
