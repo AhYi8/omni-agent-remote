@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Web terminal: gateway limits, agent.py PTY, frontend wiring."""
+import base64
+import importlib.util
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from gateway_terminal import (  # noqa: E402
+    RateLimiter, TerminalSessions, clean_size, decode_input)
+from gateway_tools import TOOL_GROUPS, group_allowed, tool_group  # noqa: E402
+
+
+def test_clean_size():
+    assert clean_size(80, 24) == (80, 24)
+    assert clean_size(1, 1) == (20, 5)
+    assert clean_size(9999, 9999) == (400, 200)
+    assert clean_size("x", None) == (80, 24)
+
+
+def test_decode_input():
+    assert decode_input(base64.b64encode(b"ls\n").decode()) == b"ls\n"
+    assert decode_input("!!!not-b64!!!") is None
+    assert decode_input(base64.b64encode(b"x" * 70000).decode()) is None
+    assert decode_input(None) is None
+
+
+def test_rate_limiter():
+    rl = RateLimiter(rate=1000, burst=2000)
+    t0 = rl.updated
+    assert rl.allow(2000, now=t0)
+    assert not rl.allow(500, now=t0)
+    assert rl.allow(500, now=t0 + 1.0)  # refilled 1000 tokens
+    assert rl.dropped == 500
+
+
+class FakeWS:
+    def __init__(self):
+        self.sent = []
+
+    def send_json(self, obj):
+        self.sent.append(obj)
+
+
+def test_session_caps_and_routing():
+    sessions = TerminalSessions()
+    agent = object()
+    opened = [sessions.open("agents", agent, FakeWS()) for _ in range(4)]
+    try:
+        sessions.open("agents", agent, FakeWS())
+        raise AssertionError("5th session on same device must fail")
+    except RuntimeError:
+        pass
+    s = opened[0]
+    s.on_agent_data(base64.b64encode(b"hello").decode())
+    assert s.browser_ws.sent[-1]["type"] == "term_data"
+    s.on_agent_exit(code=0)
+    assert s.closed
+    assert s.browser_ws.sent[-1]["type"] == "term_exit"
+    assert sessions.close_for_agent(agent) == 3
+
+
+def test_terminal_permission_group():
+    assert tool_group("terminal") == "terminal"
+    assert "terminal" in TOOL_GROUPS
+    assert group_allowed({}, "terminal") is True
+    assert group_allowed({"tool_groups": ["command"]}, "terminal") is False
+    assert group_allowed({"tool_groups": ["terminal"]}, "terminal") is True
+
+
+def test_agent_py_pty():
+    spec = importlib.util.spec_from_file_location(
+        "agent_term", ROOT / "agent.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    out = []
+
+    class WS:
+        def send_json(self, obj):
+            out.append(obj)
+
+    mod._active_ws = WS()
+    result = mod.term_open({"session_id": "t1", "cols": 80, "rows": 24})
+    assert result["ok"]
+    time.sleep(0.5)
+    mod.term_input({"session_id": "t1", "data": base64.b64encode(
+        b"echo term-test-$((6*7))\n").decode()})
+    mod.term_resize({"session_id": "t1", "cols": 120, "rows": 40})
+    mod.term_input({"session_id": "t1", "data": base64.b64encode(
+        b"stty size\n").decode()})
+    deadline = time.time() + 5
+    data = b""
+    while time.time() < deadline:
+        data = b"".join(base64.b64decode(o["data"]) for o in out
+                        if o["type"] == "term_data")
+        if b"term-test-42" in data and b"40 120" in data:
+            break
+        time.sleep(0.1)
+    assert b"term-test-42" in data, data[-400:]
+    assert b"40 120" in data, data[-400:]
+    mod.term_close({"session_id": "t1"})
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        if any(o["type"] == "term_exit" for o in out):
+            break
+        time.sleep(0.1)
+    assert any(o["type"] == "term_exit" for o in out)
+
+
+def test_frontend_wiring():
+    admin = (ROOT / "admin.html").read_text()
+    assert 'data-tab="terminal"' in admin
+    assert 'id="tab-terminal"' in admin
+    assert "/static/xterm.js?v=" in admin
+    assert "/static/terminal.js?v=" in admin
+    assert "terminal:'终端'" in admin
+    term_js = (ROOT / "terminal.js").read_text()
+    assert "/admin/api/terminal/ws" in term_js
+    assert "term_open" in term_js and "term_input" in term_js
+    for name in ("xterm.js", "xterm.css", "xterm-addon-fit.js"):
+        assert (ROOT / "vendor" / name).is_file(), name
+    proto = (ROOT / "docs" / "PROTOCOL.md").read_text()
+    assert "在线终端" in proto and "term_open" in proto
+
+
+def test_windows_conpty_fragment():
+    dispatch = (ROOT / "agent-src" / "05-dispatch.ps1").read_text()
+    assert "ConPtySession" in dispatch
+    assert "CreatePseudoConsole" in dispatch
+    assert "'term_open'" in dispatch
+    main = (ROOT / "agent-src" / "10-update-main.ps1").read_text()
+    assert "'term_input'" in main and "Close-AllTerminals" in main
+    agent = (ROOT / "agent.ps1").read_bytes()
+    assert all(b < 128 for b in agent), "agent.ps1 must stay pure ASCII"
+
+
+if __name__ == "__main__":
+    for name, fn in sorted(dict(globals()).items()):
+        if name.startswith("test_"):
+            fn()
+            print(f"ok {name}")
+    print("terminal tests passed")

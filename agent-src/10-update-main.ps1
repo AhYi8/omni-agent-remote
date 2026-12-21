@@ -170,6 +170,9 @@ while ($true) {
                 'req' {
                     Handle-Request $ws $msg
                 }
+                'term_input' { Invoke-TermInput $msg }
+                'term_resize' { Invoke-TermResize $msg }
+                'term_close' { Invoke-TermClose $msg }
                 default {
                     Write-Log "unknown message type: $($msg.type)"
                 }
@@ -180,6 +183,7 @@ while ($true) {
     } catch {
         Write-Log "disconnected: $($_.Exception.Message); retry in ${backoff}s"
     } finally {
+        Close-AllTerminals
         if ($ws) { try { $ws.Dispose() } catch {} }
         $script:McpReady = $false
         $script:McpSession = $null

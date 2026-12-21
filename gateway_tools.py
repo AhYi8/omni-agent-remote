@@ -26,6 +26,7 @@ TOOL_GROUPS = {
               "write_file", "search_files", "file_ops"},
     "dsh": {"dsh"},
     "system": {"gateway_status", "list_devices"},
+    "terminal": {"terminal"},
 }
 LOCAL_TOOL_NAMES = {"Drag", "ssh_exec", "gateway_status", "upload_file",
                     "download_file", "list_devices", "dsh",
