@@ -208,31 +208,77 @@ pub fn dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
 #[cfg(target_os = "windows")]
 pub use imp::{get_image_bmp, get_text, sequence_number, set_image_dib, set_text};
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 #[allow(dead_code)]
 pub fn sequence_number() -> u32 {
     0
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub fn get_text() -> Option<String> {
+    let out = std::process::Command::new("/usr/bin/pbpaste")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub fn set_text(text: &str) -> bool {
+    use std::io::Write;
+    let Ok(mut child) = std::process::Command::new("/usr/bin/pbcopy")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    child.wait().map(|s| s.success()).unwrap_or(false)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[allow(dead_code)]
+pub fn sequence_number() -> u32 {
+    0
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 #[allow(dead_code)]
 pub fn get_text() -> Option<String> {
     None
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 #[allow(dead_code)]
 pub fn set_text(_text: &str) -> bool {
     false
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 #[allow(dead_code)]
 pub fn get_image_bmp() -> Option<Vec<u8>> {
     None
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub fn set_image_dib(_data: &[u8]) -> bool {
+    false
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[allow(dead_code)]
+pub fn get_image_bmp() -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 #[allow(dead_code)]
 pub fn set_image_dib(_data: &[u8]) -> bool {
     false

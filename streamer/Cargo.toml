@@ -44,6 +44,15 @@ windows = { version = "0.51", features = [
     "Win32_System_WinRT_Graphics_Capture",
 ] }
 
+# macOS native capture/encode bridge (ScreenCaptureKit + VideoToolbox)
+# is compiled via build.rs using Apple's system frameworks.
+[target.'cfg(target_os = "macos")'.dependencies]
+str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1.1"
+
 [profile.release]
 opt-level = 3
 lto = true

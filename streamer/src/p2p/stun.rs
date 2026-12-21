@@ -77,7 +77,40 @@ pub(super) fn enumerate_local_ipv4s() -> Vec<IpAddr> {
     out
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+pub(super) fn enumerate_local_ipv4s() -> Vec<IpAddr> {
+    use std::ffi::CStr;
+    let mut out = Vec::new();
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut ifap) } != 0 || ifap.is_null() {
+        return out;
+    }
+    let mut cur = ifap;
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        if !ifa.ifa_addr.is_null() && !ifa.ifa_name.is_null() {
+            let sa_family = unsafe { (*ifa.ifa_addr).sa_family } as i32;
+            if sa_family == libc::AF_INET {
+                let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
+                if !name.starts_with("lo") {
+                    let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                    let ip = Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
+                    if is_usable_host_ipv4(ip) {
+                        let addr = IpAddr::V4(ip);
+                        if !out.contains(&addr) {
+                            out.push(addr);
+                        }
+                    }
+                }
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    unsafe { libc::freeifaddrs(ifap) };
+    out
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub(super) fn enumerate_local_ipv4s() -> Vec<IpAddr> {
     Vec::new()
 }

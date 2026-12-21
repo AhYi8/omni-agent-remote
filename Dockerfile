@@ -62,6 +62,35 @@ if url:
     pathlib.Path("/app/vendor/streamer.exe").write_bytes(data)
     pathlib.Path("/app/vendor/streamer-version.txt").write_text(ver or "pinned")
 PYEOF
+# Optional native macOS streamer binaries (built via manual build-streamer-mac.yml).
+# Leave URLs empty when not yet published so image builds stay unblocked.
+ARG STREAMER_MAC_VERSION=""
+ARG STREAMER_MAC_ARM64_URL=""
+ARG STREAMER_MAC_ARM64_SHA256=""
+ARG STREAMER_MAC_X86_64_URL=""
+ARG STREAMER_MAC_X86_64_SHA256=""
+ENV STREAMER_MAC_VERSION=$STREAMER_MAC_VERSION \
+    STREAMER_MAC_ARM64_URL=$STREAMER_MAC_ARM64_URL \
+    STREAMER_MAC_ARM64_SHA256=$STREAMER_MAC_ARM64_SHA256 \
+    STREAMER_MAC_X86_64_URL=$STREAMER_MAC_X86_64_URL \
+    STREAMER_MAC_X86_64_SHA256=$STREAMER_MAC_X86_64_SHA256
+RUN python3 - <<'PYEOF'
+import hashlib, os, pathlib, urllib.request
+ver = os.environ.get("STREAMER_MAC_VERSION", "")
+items = [
+    ("arm64", os.environ.get("STREAMER_MAC_ARM64_URL", ""), os.environ.get("STREAMER_MAC_ARM64_SHA256", "")),
+    ("x86_64", os.environ.get("STREAMER_MAC_X86_64_URL", ""), os.environ.get("STREAMER_MAC_X86_64_SHA256", "")),
+]
+any_dl = False
+for arch, url, sha in items:
+    if url:
+        data = urllib.request.urlopen(url, timeout=600).read()
+        assert sha and hashlib.sha256(data).hexdigest() == sha, f"streamer-mac-{arch} sha mismatch"
+        pathlib.Path(f"/app/vendor/streamer-mac-{arch}").write_bytes(data)
+        any_dl = True
+if any_dl:
+    pathlib.Path("/app/vendor/streamer-mac-version.txt").write_text(ver or "pinned")
+PYEOF
 RUN chmod 644 /app/gateway.py /app/gateway_*.py /app/admin.html /app/remote.js /app/remote.css /app/agent.ps1 /app/install.ps1 /app/uninstall.ps1 /app/agent.py /app/install.sh /app/uninstall.sh /app/vendor/* \
     && python3 -c "import gateway"
 RUN useradd -r -u 10001 mcpgw && mkdir -p /state \

@@ -221,7 +221,7 @@ h2{font-size:16px;margin:0 0 14px}
           </div>
           <div class="cc-sec">
             <div class="cc-title"><span>系统快捷键（直发被控端）</span></div>
-            <div class="cc-grid">
+            <div class="cc-grid" id="ccShortcutsWin">
               <button type="button" class="cc-btn" onclick="remoteSendCombo(['Escape'])">Esc</button>
               <button type="button" class="cc-btn" onclick="remoteSendCombo(['Meta','e'])">Win + E</button>
               <button type="button" class="cc-btn" onclick="remoteSendCombo(['Meta','d'])">Win + D</button>
@@ -229,6 +229,15 @@ h2{font-size:16px;margin:0 0 14px}
               <button type="button" class="cc-btn" onclick="remoteSendCombo(['Alt','Tab'])">Alt + Tab</button>
               <button type="button" class="cc-btn" onclick="remoteSendCombo(['Control','Shift','Escape'])">任务管理器</button>
             </div>
+            <div class="cc-grid hidden" id="ccShortcutsMac">
+              <button type="button" class="cc-btn" onclick="remoteSendCombo(['Escape'])">Esc</button>
+              <button type="button" class="cc-btn" onclick="remoteSendCombo(['Meta',' '])">⌘ + Space</button>
+              <button type="button" class="cc-btn" onclick="remoteSendCombo(['Meta','Tab'])">⌘ + Tab</button>
+              <button type="button" class="cc-btn" onclick="remoteSendCombo(['Meta','q'])">⌘ + Q</button>
+              <button type="button" class="cc-btn" onclick="remoteSendCombo(['Meta','Alt','Escape'])">强制退出</button>
+              <button type="button" class="cc-btn" onclick="remoteSendCombo(['Control','Meta','q'])">锁屏</button>
+            </div>
+            <div class="cc-note hidden" id="ccMacKeyNote">键位映射：Win→⌘ Command · Alt→⌥ Option · Ctrl→⌃ Control</div>
           </div>
           <div class="cc-sec">
             <div class="cc-title"><span>声音传输（WASAPI）</span><span class="cc-badge off" id="ccAudioBadge">已静音</span></div>
@@ -281,7 +290,7 @@ h2{font-size:16px;margin:0 0 14px}
               <button type="button" class="cc-btn" onclick="remoteToggleHudFromCc()">显隐状态框</button>
               <button type="button" class="cc-btn" onclick="remoteSnapshot()">截图保存</button>
               <button type="button" class="cc-btn" onclick="remoteAction('lock_screen')">锁屏被控端</button>
-              <button type="button" class="cc-btn" onclick="remoteAction('restart_explorer')">重启资源管理器</button>
+              <button type="button" class="cc-btn" id="ccRestartExplorerBtn" onclick="remoteAction('restart_explorer')">重启资源管理器</button>
               <button type="button" class="cc-btn" onclick="remoteAction('force_idr')">刷新关键帧</button>
             </div>
           </div>

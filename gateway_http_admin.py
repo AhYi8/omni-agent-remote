@@ -470,9 +470,9 @@ class AdminRoutes:
             if agent is None:
                 self._send_json(409, {"error": "设备离线"})
                 return
-            if (record.get("os") or "windows") != "windows":
+            if (record.get("os") or "windows") not in ("windows", "macos"):
                 self._send_json(400, {"error":
-                    "远程桌面目前只支持 Windows 电脑"})
+                    "远程桌面目前支持 Windows / macOS 电脑"})
                 return
             rec = self.remote.create(name, record["id"])
             host_hdr = (self.headers.get("Host") or "").strip()

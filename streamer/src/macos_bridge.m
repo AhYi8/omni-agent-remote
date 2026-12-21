@@ -1,0 +1,463 @@
+#import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+#import <VideoToolbox/VideoToolbox.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <dispatch/dispatch.h>
+#import <stdint.h>
+#import <string.h>
+
+typedef struct {
+    uint32_t display_id;
+    int32_t origin_x;
+    int32_t origin_y;
+    int32_t point_w;
+    int32_t point_h;
+    int32_t pixel_w;
+    int32_t pixel_h;
+    int32_t is_primary;
+} MacDisplayInfo;
+
+@interface MacEncodedFrame : NSObject
+@property (nonatomic, strong) NSData *data;
+@property (nonatomic, assign) int64_t pts_ms;
+@property (nonatomic, assign) int32_t is_key;
+@end
+
+@implementation MacEncodedFrame
+@end
+
+@interface MacCaptureEngine : NSObject <SCStreamOutput, SCStreamDelegate>
+@property (nonatomic, strong) SCStream *stream;
+@property (nonatomic, assign) VTCompressionSessionRef encoder;
+@property (nonatomic, strong) dispatch_queue_t captureQueue;
+@property (nonatomic, strong) NSCondition *cond;
+@property (nonatomic, strong) NSMutableArray<MacEncodedFrame *> *queue;
+@property (nonatomic, assign) BOOL stopped;
+@property (nonatomic, assign) BOOL forceNextKey;
+@property (nonatomic, assign) int32_t encW;
+@property (nonatomic, assign) int32_t encH;
+@property (nonatomic, assign) int32_t fps;
+@property (nonatomic, assign) int32_t bitrateKbps;
+@property (nonatomic, assign) int64_t startMs;
+@property (nonatomic, copy) NSString *lastError;
+@end
+
+static void append_annexb(NSMutableData *out, const uint8_t *bytes, size_t len) {
+    static const uint8_t sc[4] = {0, 0, 0, 1};
+    [out appendBytes:sc length:4];
+    [out appendBytes:bytes length:len];
+}
+
+static void vt_output_callback(
+    void *outputCallbackRefCon,
+    void *sourceFrameRefCon,
+    OSStatus status,
+    VTEncodeInfoFlags infoFlags,
+    CMSampleBufferRef sampleBuffer
+) {
+    (void)sourceFrameRefCon;
+    (void)infoFlags;
+    if (status != noErr || !sampleBuffer || !CMSampleBufferDataIsReady(sampleBuffer)) {
+        return;
+    }
+    MacCaptureEngine *eng = (__bridge MacCaptureEngine *)outputCallbackRefCon;
+    if (eng.stopped) return;
+
+    BOOL isKey = YES;
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+    if (attachments && CFArrayGetCount(attachments) > 0) {
+        CFDictionaryRef dict = (CFDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
+        CFBooleanRef notSync = (CFBooleanRef)CFDictionaryGetValue(dict, kCMSampleAttachmentKey_NotSync);
+        if (notSync && CFBooleanGetValue(notSync)) {
+            isKey = NO;
+        }
+    }
+
+    NSMutableData *annexb = [NSMutableData dataWithCapacity:65536];
+    if (isKey) {
+        CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
+        if (fmt) {
+            size_t count = 0;
+            if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 0, NULL, NULL, &count, NULL) == noErr) {
+                for (size_t i = 0; i < count; i++) {
+                    const uint8_t *ps = NULL;
+                    size_t psLen = 0;
+                    if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &ps, &psLen, NULL, NULL) == noErr && ps && psLen > 0) {
+                        append_annexb(annexb, ps, psLen);
+                    }
+                }
+            }
+        }
+    }
+
+    CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sampleBuffer);
+    if (!block) return;
+    size_t totalLen = 0;
+    char *dataPtr = NULL;
+    if (CMBlockBufferGetDataPointer(block, 0, NULL, &totalLen, &dataPtr) != kCMBlockBufferNoErr || !dataPtr) {
+        return;
+    }
+
+    size_t offset = 0;
+    while (offset + 4 <= totalLen) {
+        uint32_t naluLen = 0;
+        memcpy(&naluLen, dataPtr + offset, 4);
+        naluLen = CFSwapInt32BigToHost(naluLen);
+        offset += 4;
+        if (naluLen == 0 || offset + naluLen > totalLen) break;
+        append_annexb(annexb, (const uint8_t *)(dataPtr + offset), naluLen);
+        offset += naluLen;
+    }
+    if (annexb.length == 0) return;
+
+    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+    int64_t ptsMs = (int64_t)(CMTimeGetSeconds(pts) * 1000.0);
+    if (eng.startMs == 0) eng.startMs = ptsMs;
+    ptsMs -= eng.startMs;
+    if (ptsMs < 0) ptsMs = 0;
+
+    MacEncodedFrame *frame = [MacEncodedFrame new];
+    frame.data = annexb;
+    frame.pts_ms = ptsMs;
+    frame.is_key = isKey ? 1 : 0;
+
+    [eng.cond lock];
+    if (eng.queue.count >= 8) {
+        // Drop oldest queued frame to keep latency low.
+        [eng.queue removeObjectAtIndex:0];
+    }
+    [eng.queue addObject:frame];
+    [eng.cond signal];
+    [eng.cond unlock];
+}
+
+@implementation MacCaptureEngine
+
+- (BOOL)setupEncoderWithWidth:(int32_t)w height:(int32_t)h fps:(int32_t)fps bitrateKbps:(int32_t)kbps error:(NSString **)outErr {
+    if (self.encoder) {
+        VTCompressionSessionInvalidate(self.encoder);
+        CFRelease(self.encoder);
+        self.encoder = NULL;
+    }
+    self.encW = w & ~1;
+    self.encH = h & ~1;
+    self.fps = fps > 0 ? fps : 30;
+    self.bitrateKbps = kbps > 0 ? kbps : 2000;
+
+    NSDictionary *spec = @{
+        (__bridge NSString *)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @YES
+    };
+    VTCompressionSessionRef session = NULL;
+    OSStatus st = VTCompressionSessionCreate(
+        kCFAllocatorDefault,
+        self.encW,
+        self.encH,
+        kCMVideoCodecType_H264,
+        (__bridge CFDictionaryRef)spec,
+        NULL,
+        NULL,
+        vt_output_callback,
+        (__bridge void *)self,
+        &session
+    );
+    if (st != noErr || !session) {
+        if (outErr) *outErr = [NSString stringWithFormat:@"VTCompressionSessionCreate failed: %d", (int)st];
+        return NO;
+    }
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CABAC);
+
+    int32_t maxKey = self.fps * 2;
+    int32_t bps = self.bitrateKbps * 1000;
+    CFNumberRef cfFps = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &_fps);
+    CFNumberRef cfBps = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bps);
+    CFNumberRef cfKey = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &maxKey);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_ExpectedFrameRate, cfFps);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, cfBps);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, cfKey);
+    CFRelease(cfFps);
+    CFRelease(cfBps);
+    CFRelease(cfKey);
+
+    VTCompressionSessionPrepareToEncodeFrames(session);
+    self.encoder = session;
+    self.forceNextKey = YES;
+    return YES;
+}
+
+- (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer ofType:(SCStreamOutputType)type {
+    (void)stream;
+    if (self.stopped || type != SCStreamOutputTypeScreen || !self.encoder) return;
+    CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
+    if (!pb) return;
+
+    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+    NSDictionary *frameProps = nil;
+    if (self.forceNextKey) {
+        self.forceNextKey = NO;
+        frameProps = @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES};
+    }
+    VTCompressionSessionEncodeFrame(
+        self.encoder,
+        pb,
+        pts,
+        kCMTimeInvalid,
+        (__bridge CFDictionaryRef)frameProps,
+        NULL,
+        NULL
+    );
+}
+
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    (void)stream;
+    if (error) {
+        self.lastError = error.localizedDescription ?: @"SCStream stopped with error";
+    }
+    [self.cond lock];
+    self.stopped = YES;
+    [self.cond broadcast];
+    [self.cond unlock];
+}
+
+@end
+
+// --- C ABI exported to Rust --------------------------------------------------
+
+int32_t mac_check_screen_recording(void) {
+    if (@available(macOS 10.15, *)) {
+        return CGPreflightScreenCaptureAccess() ? 1 : 0;
+    }
+    return 1;
+}
+
+int32_t mac_check_accessibility(void) {
+    return AXIsProcessTrusted() ? 1 : 0;
+}
+
+int32_t mac_list_displays(MacDisplayInfo *out_buf, int32_t max_count) {
+    if (!out_buf || max_count <= 0) return 0;
+    uint32_t ids[16];
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(16, ids, &count) != kCGErrorSuccess) return 0;
+    CGDirectDisplayID mainId = CGMainDisplayID();
+    int32_t written = 0;
+    for (uint32_t i = 0; i < count && written < max_count; i++) {
+        CGDirectDisplayID did = ids[i];
+        CGRect b = CGDisplayBounds(did);
+        size_t pw = CGDisplayPixelsWide(did);
+        size_t ph = CGDisplayPixelsHigh(did);
+        out_buf[written].display_id = did;
+        out_buf[written].origin_x = (int32_t)b.origin.x;
+        out_buf[written].origin_y = (int32_t)b.origin.y;
+        out_buf[written].point_w = (int32_t)b.size.width;
+        out_buf[written].point_h = (int32_t)b.size.height;
+        out_buf[written].pixel_w = (int32_t)pw;
+        out_buf[written].pixel_h = (int32_t)ph;
+        out_buf[written].is_primary = (did == mainId) ? 1 : 0;
+        written++;
+    }
+    return written;
+}
+
+void *mac_capture_start(
+    uint32_t display_id,
+    int32_t enc_w,
+    int32_t enc_h,
+    int32_t fps,
+    int32_t bitrate_kbps,
+    char *err_buf,
+    int32_t err_len
+) {
+    @autoreleasepool {
+        if (@available(macOS 12.3, *)) {
+            MacCaptureEngine *eng = [MacCaptureEngine new];
+            eng.cond = [NSCondition new];
+            eng.queue = [NSMutableArray array];
+            eng.captureQueue = dispatch_queue_create("com.omni.streamer.sck", DISPATCH_QUEUE_SERIAL);
+
+            NSString *encErr = nil;
+            if (![eng setupEncoderWithWidth:enc_w height:enc_h fps:fps bitrateKbps:bitrate_kbps error:&encErr]) {
+                if (err_buf && err_len > 0) {
+                    snprintf(err_buf, (size_t)err_len, "%s", encErr.UTF8String ?: "encoder init failed");
+                }
+                return NULL;
+            }
+
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block SCShareableContent *content = nil;
+            __block NSError *contentErr = nil;
+            [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                      onScreenWindowsOnly:YES
+                                                        completionHandler:^(SCShareableContent *sc, NSError *err) {
+                content = sc;
+                contentErr = err;
+                dispatch_semaphore_signal(sem);
+            }];
+            if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0 || contentErr || !content) {
+                if (err_buf && err_len > 0) {
+                    const char *msg = contentErr ? contentErr.localizedDescription.UTF8String : "SCShareableContent timeout";
+                    snprintf(err_buf, (size_t)err_len, "%s", msg ?: "SCShareableContent failed");
+                }
+                if (eng.encoder) {
+                    VTCompressionSessionInvalidate(eng.encoder);
+                    CFRelease(eng.encoder);
+                    eng.encoder = NULL;
+                }
+                return NULL;
+            }
+
+            SCDisplay *target = nil;
+            uint32_t want = display_id ? display_id : CGMainDisplayID();
+            for (SCDisplay *d in content.displays) {
+                if (d.displayID == want) { target = d; break; }
+            }
+            if (!target) target = content.displays.firstObject;
+            if (!target) {
+                if (err_buf && err_len > 0) snprintf(err_buf, (size_t)err_len, "no active SCDisplay");
+                return NULL;
+            }
+
+            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
+            SCStreamConfiguration *cfg = [SCStreamConfiguration new];
+            cfg.width = (size_t)eng.encW;
+            cfg.height = (size_t)eng.encH;
+            cfg.minimumFrameInterval = CMTimeMake(1, eng.fps > 0 ? eng.fps : 30);
+            cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+            cfg.showsCursor = YES;
+            cfg.queueDepth = 4;
+
+            SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:eng];
+            NSError *addErr = nil;
+            if (![stream addStreamOutput:eng type:SCStreamOutputTypeScreen sampleHandlerQueue:eng.captureQueue error:&addErr]) {
+                if (err_buf && err_len > 0) {
+                    snprintf(err_buf, (size_t)err_len, "%s", addErr.localizedDescription.UTF8String ?: "addStreamOutput failed");
+                }
+                return NULL;
+            }
+            eng.stream = stream;
+
+            __block NSError *startErr = nil;
+            dispatch_semaphore_t startSem = dispatch_semaphore_create(0);
+            [stream startCaptureWithCompletionHandler:^(NSError *err) {
+                startErr = err;
+                dispatch_semaphore_signal(startSem);
+            }];
+            if (dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0 || startErr) {
+                if (err_buf && err_len > 0) {
+                    const char *msg = startErr ? startErr.localizedDescription.UTF8String : "startCapture timeout";
+                    snprintf(err_buf, (size_t)err_len, "%s", msg ?: "startCapture failed");
+                }
+                return NULL;
+            }
+            return (__bridge_retained void *)eng;
+        } else {
+            if (err_buf && err_len > 0) snprintf(err_buf, (size_t)err_len, "ScreenCaptureKit requires macOS 12.3+");
+            return NULL;
+        }
+    }
+}
+
+void mac_capture_set_params(void *handle, int32_t fps, int32_t bitrate_kbps) {
+    if (!handle) return;
+    MacCaptureEngine *eng = (__bridge MacCaptureEngine *)handle;
+    if (fps > 0 && fps != eng.fps) {
+        eng.fps = fps;
+        if (@available(macOS 12.3, *)) {
+            if (eng.stream) {
+                SCStreamConfiguration *cfg = [SCStreamConfiguration new];
+                cfg.width = (size_t)eng.encW;
+                cfg.height = (size_t)eng.encH;
+                cfg.minimumFrameInterval = CMTimeMake(1, fps);
+                cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+                cfg.showsCursor = YES;
+                cfg.queueDepth = 4;
+                [eng.stream updateConfiguration:cfg completionHandler:^(NSError *err) { (void)err; }];
+            }
+        }
+    }
+    if (bitrate_kbps > 0 && bitrate_kbps != eng.bitrateKbps && eng.encoder) {
+        eng.bitrateKbps = bitrate_kbps;
+        int32_t bps = bitrate_kbps * 1000;
+        CFNumberRef cfBps = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bps);
+        VTSessionSetProperty(eng.encoder, kVTCompressionPropertyKey_AverageBitRate, cfBps);
+        CFRelease(cfBps);
+    }
+}
+
+void mac_capture_force_idr(void *handle) {
+    if (!handle) return;
+    MacCaptureEngine *eng = (__bridge MacCaptureEngine *)handle;
+    eng.forceNextKey = YES;
+}
+
+// Returns: 1 = got frame, 0 = timeout, -1 = stopped/error
+int32_t mac_capture_pop_frame(
+    void *handle,
+    uint8_t *out_buf,
+    int32_t out_cap,
+    int32_t *out_len,
+    int64_t *out_pts_ms,
+    int32_t *out_is_key,
+    int32_t timeout_ms
+) {
+    if (!handle || !out_len || !out_pts_ms || !out_is_key) return -1;
+    MacCaptureEngine *eng = (__bridge MacCaptureEngine *)handle;
+    [eng.cond lock];
+    if (eng.queue.count == 0 && !eng.stopped) {
+        NSDate *until = [NSDate dateWithTimeIntervalSinceNow:(double)timeout_ms / 1000.0];
+        [eng.cond waitUntilDate:until];
+    }
+    if (eng.queue.count == 0) {
+        int32_t rc = eng.stopped ? -1 : 0;
+        [eng.cond unlock];
+        return rc;
+    }
+    MacEncodedFrame *f = eng.queue.firstObject;
+    [eng.queue removeObjectAtIndex:0];
+    [eng.cond unlock];
+
+    int32_t len = (int32_t)f.data.length;
+    *out_len = len;
+    *out_pts_ms = f.pts_ms;
+    *out_is_key = f.is_key;
+    if (out_buf && out_cap >= len) {
+        memcpy(out_buf, f.data.bytes, (size_t)len);
+    } else if (out_buf && out_cap > 0) {
+        // Buffer too small; signal needed length via out_len and return 0 so caller retries.
+        return 0;
+    }
+    return 1;
+}
+
+void mac_capture_stop(void *handle) {
+    if (!handle) return;
+    @autoreleasepool {
+        MacCaptureEngine *eng = (__bridge_transfer MacCaptureEngine *)handle;
+        [eng.cond lock];
+        eng.stopped = YES;
+        [eng.cond broadcast];
+        [eng.cond unlock];
+        if (@available(macOS 12.3, *)) {
+            if (eng.stream) {
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                [eng.stream stopCaptureWithCompletionHandler:^(NSError *err) {
+                    (void)err;
+                    dispatch_semaphore_signal(sem);
+                }];
+                dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+                eng.stream = nil;
+            }
+        }
+        if (eng.encoder) {
+            VTCompressionSessionCompleteFrames(eng.encoder, kCMTimeInvalid);
+            VTCompressionSessionInvalidate(eng.encoder);
+            CFRelease(eng.encoder);
+            eng.encoder = NULL;
+        }
+    }
+}

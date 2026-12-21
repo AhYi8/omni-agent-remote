@@ -27,8 +27,12 @@ mod privacy;
 mod qos;
 mod rtsp;
 mod scale;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 mod p2p;
+#[cfg(target_os = "macos")]
+mod mac_input;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(target_os = "windows")]
 mod session;
 #[cfg(target_os = "windows")]
@@ -124,11 +128,13 @@ fn main() {
     spawn_stdin(tx);
     #[cfg(target_os = "windows")]
     let result = session::run(&args, rx);
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    let result = macos::run(&args, rx);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let result = {
         let _ = rx;
         Err(anyhow::anyhow!(
-            "streamer capture is Windows-only in this build"
+            "streamer capture is Windows/macOS-only in this build"
         ))
     };
     match result {

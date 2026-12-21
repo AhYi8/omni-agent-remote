@@ -22,7 +22,7 @@ import urllib.error
 from pathlib import Path
 from urllib.parse import urlparse, quote
 
-CLIENT_VERSION = "0.1.3"
+CLIENT_VERSION = "0.2.0"
 IS_LINUX = sys.platform.startswith("linux")
 OS_NAME = "linux" if IS_LINUX else "macos"
 BASE_DIR = (Path.home() / ".local" / "share" / "McpGatewayAgent") if IS_LINUX else (
@@ -102,8 +102,9 @@ class WSClient:
         out, self.buf = self.buf[:n], self.buf[n:]
         return out
 
-    def recv_text(self):
+    def recv_frame(self):
         payload = b""
+        msg_opcode = None
         while True:
             h = self._read_exact(2)
             fin, opcode = h[0] & 0x80, h[0] & 0x0F
@@ -121,11 +122,19 @@ class WSClient:
             if opcode == 0x9:  # ping -> pong
                 self._send_frame(0xA, data)
                 continue
+            if opcode == 0xA:  # pong
+                continue
             if opcode == 0x8:
                 raise ConnectionError("close frame")
+            if msg_opcode is None and opcode != 0:
+                msg_opcode = opcode
             payload += data
             if fin:
-                return payload.decode("utf-8", "replace")
+                return msg_opcode or 0x1, payload
+
+    def recv_text(self):
+        _, payload = self.recv_frame()
+        return payload.decode("utf-8", "replace")
 
     def _send_frame(self, opcode, data):
         mask = os.urandom(4)
@@ -140,6 +149,9 @@ class WSClient:
         masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
         with self.send_lock:
             self.sock.sendall(header + mask + masked)
+
+    def send_binary(self, data):
+        self._send_frame(0x2, data)
 
     def send_json(self, obj):
         self._send_frame(0x1, json.dumps(obj).encode())
@@ -329,6 +341,450 @@ def services():
     return ["dsh"] if test_dsh() else []
 
 
+# --- remote desktop streamer (macOS) ---------------------------------------
+
+_active_ws = None
+_stream_lock = threading.Lock()
+_stream = None
+_STREAMER_NAME = "streamer-mac"
+
+
+def _mac_arch():
+    m = platform.machine().lower()
+    return "arm64" if m in ("arm64", "aarch64") else "x86_64"
+
+
+def _downloads_base(override=""):
+    if override:
+        return override.rstrip("/")
+    server = CONFIG.get("server", "")
+    base = server.replace("wss://", "https://").replace("ws://", "http://")
+    return base[:-len("/agent")] if base.endswith("/agent") else base.rstrip("/")
+
+
+def _send_progress(phase, file_name="", version=""):
+    ws = _active_ws
+    if ws is None:
+        return
+    try:
+        ws.send_json({
+            "type": "stream_progress",
+            "phase": phase,
+            "file": file_name,
+            "version": version,
+        })
+    except Exception:
+        pass
+
+
+def _file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _ensure_streamer_mac(downloads_base=""):
+    if IS_LINUX:
+        raise RuntimeError("remote desktop streamer is not supported on linux")
+    base = _downloads_base(downloads_base)
+    exe = BASE_DIR / _STREAMER_NAME
+    ver_file = BASE_DIR / "streamer-mac-version.txt"
+    arch = _mac_arch()
+    asset_key = f"streamer_mac_{arch}"
+    sha_key = f"streamer_mac_{arch}_sha256"
+    manifest = None
+    try:
+        with urllib.request.urlopen(base + "/downloads/manifest.json", timeout=20) as r:
+            manifest = json.loads(r.read())
+    except Exception as e:
+        log(f"streamer manifest check failed: {e}")
+    if manifest:
+        asset_name = manifest.get(asset_key) or ""
+        remote_sha = (manifest.get(sha_key) or "").lower()
+        remote_ver = manifest.get("streamer_mac_version") or ""
+        need_dl = False
+        if asset_name:
+            if not exe.is_file():
+                need_dl = True
+            elif remote_sha and _file_sha256(exe).lower() != remote_sha:
+                need_dl = True
+        if need_dl:
+            _send_progress("downloading", asset_name, remote_ver)
+            tmp = BASE_DIR / f"{_STREAMER_NAME}.download"
+            urllib.request.urlretrieve(f"{base}/downloads/{asset_name}", str(tmp))
+            _send_progress("verifying", asset_name, remote_ver)
+            actual = _file_sha256(tmp).lower()
+            if remote_sha and actual != remote_sha:
+                tmp.unlink(missing_ok=True)
+                raise RuntimeError("streamer-mac sha256 mismatch")
+            tmp.replace(exe)
+            os.chmod(exe, 0o755)
+            subprocess.run(["xattr", "-dr", "com.apple.quarantine", str(exe)],
+                           capture_output=True)
+            if remote_ver:
+                ver_file.write_text(remote_ver)
+            log(f"streamer-mac updated ({remote_ver or arch})")
+    if not exe.is_file():
+        raise RuntimeError(
+            "未找到 macOS 推流组件 streamer-mac（请先在网关部署 streamer-mac-"
+            f"{arch}）"
+        )
+    return exe
+
+
+def _probe_tcp(host, port, timeout_sec=3.0):
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout_sec):
+            return True
+    except Exception:
+        return False
+
+
+class _RelayTunnel:
+    """Bridges local TCP RTSP/TCP connections over WSS /remote-tunnel."""
+
+    def __init__(self, tunnel_url, session_id, publish_key, path):
+        self.tunnel_url = tunnel_url
+        self.session_id = session_id
+        self.publish_key = publish_key
+        self.path = path
+        self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server.bind(("127.0.0.1", 0))
+        self.server.listen(1)
+        self.port = self.server.getsockname()[1]
+        self.closed = False
+        self.ws = None
+        self.conn = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        try:
+            self.server.settimeout(20)
+            conn, _ = self.server.accept()
+            self.conn = conn
+            ws = WSClient(self.tunnel_url)
+            ws.connect()
+            ws.send_json({
+                "type": "tunnel_hello",
+                "session_id": self.session_id,
+                "publish_key": self.publish_key,
+                "path": self.path,
+            })
+            self.ws = ws
+
+            def tcp_to_ws():
+                try:
+                    while not self.closed:
+                        data = conn.recv(16384)
+                        if not data:
+                            break
+                        ws.send_binary(data)
+                except Exception:
+                    pass
+                finally:
+                    self.close()
+
+            threading.Thread(target=tcp_to_ws, daemon=True).start()
+            while not self.closed:
+                opcode, payload = ws.recv_frame()
+                if opcode == 0x2 and payload:
+                    conn.sendall(payload)
+        except Exception as e:
+            if not self.closed:
+                log(f"relay tunnel error: {e}")
+        finally:
+            self.close()
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        for obj in (self.conn, self.ws, self.server):
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+
+
+def _write_stream_cmd(state, obj):
+    proc = state.get("proc")
+    if proc is None or proc.poll() is not None:
+        return False
+    line = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
+    with state["write_lock"]:
+        proc.stdin.write(line)
+        proc.stdin.flush()
+    return True
+
+
+def stop_stream():
+    global _stream
+    with _stream_lock:
+        state = _stream
+        _stream = None
+    if not state:
+        return {"ok": True}
+    proc = state.get("proc")
+    try:
+        if proc and proc.poll() is None:
+            _write_stream_cmd(state, {"cmd": "stop"})
+            proc.wait(timeout=3)
+    except Exception:
+        try:
+            if proc and proc.poll() is None:
+                proc.kill()
+        except Exception:
+            pass
+    tunnel = state.get("tunnel")
+    if tunnel:
+        tunnel.close()
+    return {"ok": True}
+
+
+def start_stream(params):
+    global _stream
+    if IS_LINUX:
+        raise RuntimeError("remote desktop is not supported on linux")
+    stop_stream()
+    rtsp_url = str(params.get("rtsp_url") or "")
+    if not rtsp_url.startswith("rtsp://"):
+        raise RuntimeError("bad rtsp_url")
+    exe = _ensure_streamer_mac(str(params.get("downloads_base") or ""))
+    u = urlparse(rtsp_url)
+    probe_ms = int(params.get("probe_timeout_ms") or 3000)
+    direct_ok = _probe_tcp(u.hostname or "", u.port or 8554, max(0.5, probe_ms / 1000.0))
+    tunnel = None
+    if direct_ok:
+        channel = "direct"
+        use_rtsp = rtsp_url
+        start_fps = int(params.get("fps") or 30)
+        start_kbps = int(params.get("bitrate_kbps") or 2500)
+    else:
+        tunnel_url = str(params.get("tunnel_url") or "")
+        if not tunnel_url:
+            raise RuntimeError("RTSP unreachable and no relay tunnel_url provided")
+        channel = "relay443"
+        tunnel = _RelayTunnel(
+            tunnel_url,
+            str(params.get("session_id") or ""),
+            str(params.get("publish_key") or ""),
+            str(params.get("path") or ""),
+        )
+        auth = f"{u.username}:{u.password}@" if u.username else ""
+        use_rtsp = f"rtsp://{auth}127.0.0.1:{tunnel.port}{u.path}"
+        start_fps = int(params.get("relay_fps") or 15)
+        start_kbps = int(params.get("relay_bitrate_kbps") or 600)
+
+    _send_progress("starting", _STREAMER_NAME, "")
+    width = int(params.get("width") or 1280)
+    height = int(params.get("height") or 800)
+    cmd = [
+        str(exe),
+        "--rtsp-url", use_rtsp,
+        "--width", str(width),
+        "--height", str(height),
+        "--max-width", "1920",
+        "--fps", str(start_fps),
+        "--bitrate-kbps", str(start_kbps),
+        "--max-bitrate-kbps", "12000",
+        "--max-fps", "60",
+    ]
+    if channel == "relay443":
+        cmd.append("--tcp")
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    state = {
+        "proc": proc,
+        "tunnel": tunnel,
+        "write_lock": threading.Lock(),
+        "started": False,
+        "error": "",
+        "error_code": "",
+        "encoder": "",
+        "transport": "",
+        "channel": channel,
+        "real_w": width,
+        "real_h": height,
+        "stream_w": width,
+        "stream_h": height,
+        "fps": start_fps,
+        "bitrate_kbps": start_kbps,
+        "webrtc_answer": "",
+        "webrtc_error": "",
+        "webrtc_ev": threading.Event(),
+    }
+
+    def _reader(pipe, is_err=False):
+        for raw in iter(pipe.readline, b""):
+            line = raw.decode("utf-8", "replace").strip()
+            if not line:
+                continue
+            log(f"streamer: {line}")
+            if is_err:
+                continue
+            try:
+                j = json.loads(line)
+            except Exception:
+                continue
+            ev = j.get("event")
+            if ev == "started":
+                state["encoder"] = str(j.get("encoder") or "")
+                state["transport"] = str(j.get("transport") or "")
+                if int(j.get("width") or 0) > 0:
+                    state["stream_w"] = int(j["width"])
+                if int(j.get("height") or 0) > 0:
+                    state["stream_h"] = int(j["height"])
+                if int(j.get("real_w") or 0) > 0:
+                    state["real_w"] = int(j["real_w"])
+                if int(j.get("real_h") or 0) > 0:
+                    state["real_h"] = int(j["real_h"])
+                if int(j.get("fps") or 0) > 0:
+                    state["fps"] = int(j["fps"])
+                if int(j.get("bitrate_kbps") or 0) > 0:
+                    state["bitrate_kbps"] = int(j["bitrate_kbps"])
+                state["started"] = True
+            elif ev == "error":
+                state["error"] = str(j.get("message") or "streamer error")
+                state["error_code"] = str(j.get("code") or "")
+            elif ev in ("qos", "status"):
+                if int(j.get("fps") or 0) > 0:
+                    state["fps"] = int(j["fps"])
+                if int(j.get("bitrate_kbps") or 0) > 0:
+                    state["bitrate_kbps"] = int(j["bitrate_kbps"])
+                if int(j.get("enc_w") or 0) > 0:
+                    state["stream_w"] = int(j["enc_w"])
+                if int(j.get("enc_h") or 0) > 0:
+                    state["stream_h"] = int(j["enc_h"])
+            elif ev == "webrtc_answer":
+                state["webrtc_answer"] = str(j.get("sdp") or "")
+                state["webrtc_ev"].set()
+            elif ev == "webrtc_error":
+                state["webrtc_error"] = str(j.get("error") or "webrtc failed")
+                state["webrtc_ev"].set()
+
+    threading.Thread(target=_reader, args=(proc.stdout, False), daemon=True).start()
+    threading.Thread(target=_reader, args=(proc.stderr, True), daemon=True).start()
+
+    deadline = time.time() + 15.0
+    while time.time() < deadline:
+        if state["started"]:
+            with _stream_lock:
+                _stream = state
+            return {
+                "ok": True,
+                "encoder": f"native:{state['encoder']}",
+                "channel": channel,
+                "transport": state["transport"],
+                "fps": state["fps"],
+                "bitrate_kbps": state["bitrate_kbps"],
+                "tier": 0,
+                "gpu_path": True,
+                "real_w": state["real_w"],
+                "real_h": state["real_h"],
+                "stream_w": state["stream_w"],
+                "stream_h": state["stream_h"],
+            }
+        if proc.poll() is not None or state["error"]:
+            break
+        time.sleep(0.15)
+
+    err = state["error"] or "streamer-mac exited before started"
+    if state["error_code"]:
+        err = f"[{state['error_code']}] {err}"
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except Exception:
+        pass
+    if tunnel:
+        tunnel.close()
+    raise RuntimeError(err)
+
+
+def stream_status():
+    with _stream_lock:
+        state = _stream
+    if not state:
+        return {"running": False}
+    proc = state.get("proc")
+    running = proc is not None and proc.poll() is None
+    return {
+        "running": running,
+        "channel": state["channel"],
+        "encoder": f"native:{state['encoder']}",
+        "fps": state["fps"],
+        "bitrate_kbps": state["bitrate_kbps"],
+        "stream_w": state["stream_w"],
+        "stream_h": state["stream_h"],
+        "real_w": state["real_w"],
+        "real_h": state["real_h"],
+    }
+
+
+def stream_feedback(params):
+    with _stream_lock:
+        state = _stream
+    if not state:
+        return {"ok": False, "error": "streamer not running"}
+    ms = int(params.get("lag_ms") or params.get("ms") or 0)
+    ok = _write_stream_cmd(state, {"cmd": "lag", "ms": ms})
+    return {"ok": ok, "fps": state["fps"], "bitrate_kbps": state["bitrate_kbps"]}
+
+
+def stream_set(params):
+    with _stream_lock:
+        state = _stream
+    if not state:
+        return {"ok": False, "error": "streamer not running"}
+    cmd = {"cmd": "set"}
+    for k in ("bitrate_kbps", "fps", "auto_qos", "max_width"):
+        if k in params and params[k] is not None:
+            cmd[k] = params[k]
+    ok = _write_stream_cmd(state, cmd)
+    return {"ok": ok}
+
+
+def stream_input(params):
+    with _stream_lock:
+        state = _stream
+    if not state:
+        return {"ok": False, "error": "native streamer not running"}
+    events = params.get("events") or []
+    ok = _write_stream_cmd(state, {"cmd": "input", "events": events})
+    return {"ok": ok}
+
+
+def webrtc_offer(params):
+    with _stream_lock:
+        state = _stream
+    if not state:
+        return {"ok": False, "error": "native streamer not running"}
+    sdp = str(params.get("sdp") or "")
+    if not sdp:
+        return {"ok": False, "error": "missing sdp"}
+    state["webrtc_answer"] = ""
+    state["webrtc_error"] = ""
+    state["webrtc_ev"].clear()
+    if not _write_stream_cmd(state, {"cmd": "webrtc_offer", "sdp": sdp}):
+        return {"ok": False, "error": "streamer exited"}
+    if not state["webrtc_ev"].wait(timeout=10.0):
+        return {"ok": False, "error": "webrtc answer timed out"}
+    if state["webrtc_error"]:
+        return {"ok": False, "error": state["webrtc_error"]}
+    return {"ok": True, "sdp": state["webrtc_answer"]}
+
+
 # --- update ------------------------------------------------------------------
 
 def do_update():
@@ -367,6 +823,12 @@ def do_update():
                         str(plist)], capture_output=True)
         log(f"macos-mcp updated {cur} -> {mac_ver}")
         result["macos_mcp_version"] = mac_ver
+    # macOS native streamer pre-download/update (best effort)
+    if not IS_LINUX:
+        try:
+            _ensure_streamer_mac(base)
+        except Exception as e:
+            log(f"streamer-mac predownload failed: {e}")
     # client self update
     new_ver = manifest.get("mac_client_version") or ""
     if new_ver and tuple(map(int, new_ver.split("."))) > tuple(
@@ -445,16 +907,32 @@ def handle(method, params):
         return {"ok": True, "services": services()}
     if method == "update":
         return do_update()
+    if method == "start_stream":
+        return start_stream(params)
+    if method == "stop_stream":
+        return stop_stream()
+    if method == "stream_status":
+        return stream_status()
+    if method == "stream_feedback":
+        return stream_feedback(params)
+    if method == "stream_set":
+        return stream_set(params)
+    if method == "stream_input":
+        return stream_input(params)
+    if method == "webrtc_offer":
+        return webrtc_offer(params)
     raise RuntimeError(f"unknown method {method}")
 
 
 def main():
+    global _active_ws
     load_config()
     backoff = 2
     while True:
         ws = WSClient(CONFIG["server"])
         try:
             ws.connect()
+            _active_ws = ws
             hostname = platform.node()
             username = os.environ.get("USER", "")
             if CONFIG.get("host_id") and CONFIG.get("credential"):
@@ -500,6 +978,8 @@ def main():
                                       "ok": False, "error": str(e)})
         except Exception as e:
             log(f"connection lost: {e}; retry in {backoff}s")
+            _active_ws = None
+            stop_stream()
             ws.close()
             time.sleep(backoff)
             backoff = min(60, backoff * 2)

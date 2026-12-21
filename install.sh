@@ -109,6 +109,26 @@ EOF
     launchctl bootstrap "gui/$(id -u)" "$PLIST"
   fi
 
+  # Optional native streamer-mac pre-download (remote desktop; best-effort)
+  if [ ! -x "$DIR/streamer-mac" ]; then
+    echo "Checking native streamer-mac ($ARCH)..."
+    SM_NAME="$(curl -fsSL "$BASE_URL/downloads/manifest.json" | python3 -c "import sys,json;print(json.load(sys.stdin).get('streamer_mac_${ARCH}',''))" 2>/dev/null || true)"
+    if [ -n "$SM_NAME" ] && curl -fsSL "$BASE_URL/downloads/$SM_NAME" -o "$DIR/streamer-mac.download"; then
+      SM_SHA="$(curl -fsSL "$BASE_URL/downloads/manifest.json" | python3 -c "import sys,json;print(json.load(sys.stdin).get('streamer_mac_${ARCH}_sha256',''))" 2>/dev/null || true)"
+      SM_ACTUAL="$(shasum -a 256 "$DIR/streamer-mac.download" | cut -d' ' -f1)"
+      if [ -n "$SM_SHA" ] && [ "$SM_SHA" != "$SM_ACTUAL" ]; then
+        echo "streamer-mac hash mismatch; skipping" >&2
+        rm -f "$DIR/streamer-mac.download"
+      else
+        mv "$DIR/streamer-mac.download" "$DIR/streamer-mac"
+        chmod +x "$DIR/streamer-mac"
+        xattr -dr com.apple.quarantine "$DIR/streamer-mac" 2>/dev/null || true
+      fi
+    else
+      rm -f "$DIR/streamer-mac.download"
+    fi
+  fi
+
   PLIST="$HOME/Library/LaunchAgents/com.mcp-gateway.agent.plist"
   mkdir -p "$HOME/Library/LaunchAgents"
   cat > "$PLIST" <<EOF

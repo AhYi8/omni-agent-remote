@@ -246,6 +246,20 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                         (vendor / "streamer-version.txt").read_text().strip()
                         if (vendor / "streamer-version.txt").is_file()
                         else ""),
+                    "streamer_mac_version": (
+                        (vendor / "streamer-mac-version.txt").read_text().strip()
+                        if (vendor / "streamer-mac-version.txt").is_file()
+                        else ""),
+                    "streamer_mac_arm64": (
+                        "streamer-mac-arm64"
+                        if (vendor / "streamer-mac-arm64").is_file()
+                        else ""),
+                    "streamer_mac_arm64_sha256": _sha(vendor / "streamer-mac-arm64"),
+                    "streamer_mac_x86_64": (
+                        "streamer-mac-x86_64"
+                        if (vendor / "streamer-mac-x86_64").is_file()
+                        else ""),
+                    "streamer_mac_x86_64_sha256": _sha(vendor / "streamer-mac-x86_64"),
                 })
             elif path == "/update.ps1":
                 proto = self.headers.get("X-Forwarded-Proto", "https")

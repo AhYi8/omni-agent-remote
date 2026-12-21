@@ -81,6 +81,13 @@ function remoteSyncCcUi(){
         : '实时同步被控端真实光标形状（箭头/工字/手型/拉伸）');
   }
   remoteUpdateLockBadge();
+  const selHost = $('remoteHost') ? $('remoteHost').value : '';
+  const hostObj = (status.hosts||[]).find(h=>h.name===selHost);
+  const isMac = hostObj && hostObj.os === 'macos';
+  if($('ccShortcutsWin')) $('ccShortcutsWin').classList.toggle('hidden', !!isMac);
+  if($('ccShortcutsMac')) $('ccShortcutsMac').classList.toggle('hidden', !isMac);
+  if($('ccMacKeyNote')) $('ccMacKeyNote').classList.toggle('hidden', !isMac);
+  if($('ccRestartExplorerBtn')) $('ccRestartExplorerBtn').classList.toggle('hidden', !!isMac);
 }
 function remoteToggleCc(){
   const cc = $('remoteCc'); if(!cc) return;
@@ -760,7 +767,17 @@ async function remoteStart(){
   }, 600);
   let s;
   try{ s = await api('/admin/api/remote/start', {host}); }
-  catch(e){ remoteStatus('启动失败：'+e.message); return; }
+  catch(e){
+    const msg = String(e && e.message || e);
+    if(msg.includes('tcc_screen_recording')){
+      remoteStatus('启动失败：请在被控 Mac 的「系统设置 → 隐私与安全性 → 屏幕录制」中勾选 streamer-mac 后重试');
+    } else if(msg.includes('tcc_accessibility')){
+      remoteStatus('启动失败：请在被控 Mac 的「系统设置 → 隐私与安全性 → 辅助功能」中勾选 streamer-mac 后重试');
+    } else {
+      remoteStatus('启动失败：'+msg);
+    }
+    return;
+  }
   finally{ startDone = true; clearInterval(progTimer); }
   const chanTxt = (s.channel==='relay443'
     ? '443 中继（这台电脑网络只放行 443，已自动切换）' : '直连')+
