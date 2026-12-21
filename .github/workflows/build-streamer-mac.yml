@@ -25,12 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-          - arch: x86_64
-            target: x86_64-apple-darwin
-    if: github.event.inputs.arch == 'both' || github.event.inputs.arch == matrix.arch
+        include: ${{ fromJSON(github.event.inputs.arch == 'arm64' && '[{"arch":"arm64","target":"aarch64-apple-darwin"}]' || github.event.inputs.arch == 'x86_64' && '[{"arch":"x86_64","target":"x86_64-apple-darwin"}]' || '[{"arch":"arm64","target":"aarch64-apple-darwin"},{"arch":"x86_64","target":"x86_64-apple-darwin"}]') }}
     steps:
       - uses: actions/checkout@v4
 
