@@ -228,8 +228,9 @@ LOCAL_TOOLS = [
             "delete_session: delete session (session_id). "
             "read: read a session's history (session_id, limit). "
             "questions/todos/stats: session questions, todos, stats. "
-            "prompt: send a message to a session and wait for its reply "
-            "(session_id, message). Only available on PCs with DSH."
+            "prompt: dispatch a message asynchronously to a session and return "
+            "immediately with job_id (session_id, message); check progress with "
+            "read/stats/todos. Only available on PCs with DSH."
         ),
         "inputSchema": {
             "type": "object",

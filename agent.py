@@ -18,11 +18,12 @@ import sys
 import threading
 import time
 import urllib.request
+import uuid
 import urllib.error
 from pathlib import Path
 from urllib.parse import urlparse, quote
 
-CLIENT_VERSION = "0.2.1"
+CLIENT_VERSION = "0.2.2"
 IS_LINUX = sys.platform.startswith("linux")
 OS_NAME = "linux" if IS_LINUX else "macos"
 BASE_DIR = (Path.home() / ".local" / "share" / "McpGatewayAgent") if IS_LINUX else (
@@ -259,6 +260,36 @@ def do_exec(params):
             "isError": code != 0}
 
 
+_dsh_jobs_lock = threading.Lock()
+_dsh_jobs = {}
+
+
+def _run_dsh_prompt(url, key, body_bytes, session_id, job_id):
+    # Runs in a background daemon thread; never touches _active_ws so
+    # heartbeats and concurrent RPCs stay responsive with zero interleaving.
+    log(f"dsh prompt async started job_id={job_id} session_id={session_id}")
+    req = urllib.request.Request(
+        url, data=body_bytes,
+        headers={"X-API-Key": key, "Content-Type": "application/json"},
+        method="POST")
+    status = "done"
+    err = None
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            resp.read()
+        log(f"dsh prompt async done job_id={job_id} session_id={session_id}")
+    except Exception as e:
+        status = "error"
+        err = str(e)
+        log(f"dsh prompt async failed job_id={job_id} session_id={session_id}: {e}")
+    finally:
+        with _dsh_jobs_lock:
+            _dsh_jobs[job_id] = {
+                "session_id": session_id, "status": status, "error": err,
+                "finished_at": time.time(),
+            }
+
+
 def do_dsh(params):
     action = params.get("action", "status")
     base = (CONFIG.get("dsh_url") or "http://127.0.0.1:31800").rstrip("/")
@@ -301,8 +332,42 @@ def do_dsh(params):
     elif action in ("questions", "todos", "stats"):
         path = f"/api/v1/sessions/{sid}/{action}"
     elif action == "prompt":
-        path, method = f"/api/v1/sessions/{sid}/prompt-stream", "POST"
-        body = {"prompt": params.get("message", "")}
+        if not sid:
+            raise RuntimeError("session_id required for prompt")
+        message = params.get("message")
+        if not message:
+            raise RuntimeError("message required for prompt")
+        raw_sid = str(params.get("session_id") or "")
+        job_id = uuid.uuid4().hex[:8]
+        url = f"{base}/api/v1/sessions/{sid}/prompt-stream"
+        body_bytes = json.dumps({"prompt": str(message)}).encode("utf-8")
+        with _dsh_jobs_lock:
+            # Keep only recent finished records so memory stays bounded.
+            if len(_dsh_jobs) > 200:
+                finished = sorted(
+                    (k for k, v in _dsh_jobs.items() if v.get("status") != "running"),
+                    key=lambda k: _dsh_jobs[k].get("finished_at", 0))
+                for old_k in finished[:len(_dsh_jobs) - 100]:
+                    _dsh_jobs.pop(old_k, None)
+            _dsh_jobs[job_id] = {
+                "session_id": raw_sid, "status": "running", "error": None,
+                "started_at": time.time(),
+            }
+        t = threading.Thread(
+            target=_run_dsh_prompt,
+            args=(url, key, body_bytes, raw_sid, job_id),
+            daemon=True)
+        t.start()
+        payload = {
+            "ok": True,
+            "status": "accepted",
+            "async": True,
+            "job_id": job_id,
+            "session_id": raw_sid,
+            "message": "Task dispatched to DSH asynchronously. Use dsh action=read/stats/todos to check progress.",
+        }
+        return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+                "isError": False}
     else:
         raise RuntimeError(f"unknown dsh action {action}")
     req = urllib.request.Request(

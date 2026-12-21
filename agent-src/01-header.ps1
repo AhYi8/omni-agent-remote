@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.6.16'
+$script:ClientVersion = '0.6.17'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -27,6 +27,7 @@ $script:RpcId      = 0
 $script:McpReady   = $false
 $script:McpSession = $null
 $script:Config     = $null
+$script:DshJobs    = New-Object System.Collections.Generic.List[object]
 
 function Write-Log {
     param([string]$Message)

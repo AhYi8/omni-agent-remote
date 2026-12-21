@@ -19,6 +19,74 @@ function Test-Dsh {
     } catch { return $false }
 }
 
+function Cleanup-DshJobs {
+    if (-not $script:DshJobs) { return }
+    for ($i = $script:DshJobs.Count - 1; $i -ge 0; $i--) {
+        $j = $script:DshJobs[$i]
+        if ($j.ar.IsCompleted) {
+            try { [void]$j.ps.EndInvoke($j.ar) } catch {}
+            try { $j.ps.Dispose() } catch {}
+            try { $j.rs.Dispose() } catch {}
+            $script:DshJobs.RemoveAt($i)
+        }
+    }
+}
+
+function Start-DshPromptAsync {
+    param(
+        [string]$Url,
+        [string]$ApiKey,
+        [string]$Body,
+        [string]$SessionId,
+        [string]$JobId,
+        [string]$LogPath
+    )
+    # Run in an isolated runspace with no reference to the WebSocket or
+    # $script:* state so heartbeats and concurrent RPCs are never blocked
+    # and responses can never interleave on the shared connection.
+    Cleanup-DshJobs
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    [void]$ps.AddScript({
+        param($u, $k, $b, $sid, $jid, $lp)
+        $writeLine = {
+            param([string]$msg)
+            try {
+                $line = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $msg
+                Add-Content -Path $lp -Value $line -Encoding UTF8
+            } catch {}
+        }
+        try {
+            & $writeLine "dsh prompt async started job_id=$jid session_id=$sid"
+            $req = [Net.HttpWebRequest]::Create($u)
+            $req.Method = 'POST'
+            $req.Timeout = 300000
+            $req.ReadWriteTimeout = 300000
+            $req.Headers.Add('X-API-Key', $k)
+            $bytes = [Text.Encoding]::UTF8.GetBytes($b)
+            $req.ContentType = 'application/json'
+            $req.ContentLength = $bytes.Length
+            $stream = $req.GetRequestStream()
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Close()
+            $resp = $req.GetResponse()
+            $reader = New-Object IO.StreamReader($resp.GetResponseStream())
+            [void]$reader.ReadToEnd()
+            $reader.Close()
+            $resp.Close()
+            & $writeLine "dsh prompt async done job_id=$jid session_id=$sid"
+        } catch {
+            & $writeLine "dsh prompt async failed job_id=$jid session_id=$sid err=$($_.Exception.Message)"
+        }
+    }).AddArgument($Url).AddArgument($ApiKey).AddArgument($Body).AddArgument($SessionId).AddArgument($JobId).AddArgument($LogPath)
+    $ar = $ps.BeginInvoke()
+    $script:DshJobs.Add([pscustomobject]@{
+        ps = $ps; rs = $rs; ar = $ar; job_id = $JobId
+    })
+}
+
 function Invoke-Dsh {
     param($Params)
     $cfg = $script:Config
@@ -78,9 +146,22 @@ function Invoke-Dsh {
         'prompt' {
             if (-not $sid) { throw 'session_id required for prompt' }
             if (-not $Params.message) { throw 'message required for prompt' }
-            $path = "/api/v1/sessions/$sid/prompt-stream"
-            $method = 'POST'; $timeout = 300
-            $body = @{ prompt = "$($Params.message)" } | ConvertTo-Json
+            $jobId = [guid]::NewGuid().ToString('N').Substring(0, 8)
+            $url = "$($cfg.dsh_url)/api/v1/sessions/$sid/prompt-stream"
+            $body = @{ prompt = "$($Params.message)" } | ConvertTo-Json -Compress
+            Start-DshPromptAsync -Url $url -ApiKey "$($cfg.dsh_api_key)" -Body $body -SessionId "$($Params.session_id)" -JobId $jobId -LogPath $script:LogPath
+            $reply = [ordered]@{
+                ok = $true
+                status = 'accepted'
+                async = $true
+                job_id = $jobId
+                session_id = "$($Params.session_id)"
+                message = 'Task dispatched to DSH asynchronously. Use dsh action=read/stats/todos to check progress.'
+            } | ConvertTo-Json -Compress
+            return [ordered]@{
+                content = @([ordered]@{ type = 'text'; text = $reply })
+                isError = $false
+            }
         }
         default { throw "unknown dsh action: $action" }
     }
