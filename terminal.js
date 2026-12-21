@@ -9,6 +9,9 @@
   var sessions = [];   // {id, device, term, fit, ws, el, tabEl}
   var activeId = null;
   var seq = 0;
+  var snippet = $('termSnippet');
+  var fill = $('termFill');
+  var reopen = $('termReopen');
 
   function $(id) { return document.getElementById(id); }
   function b64encode(str) {
@@ -43,48 +46,118 @@
     }
     return '中转';
   }
+  function currentSession() {
+    return sessions.find(function (s) { return s.id === activeId; });
+  }
+  function ready(s) {
+    return s && s.state === 'ready' && s.ws.readyState === WebSocket.OPEN;
+  }
+  function canReopen(s) {
+    return s && ['ended', 'failed', 'disconnected'].indexOf(s.state) !== -1;
+  }
+  function snippetText() {
+    var value = snippet.value;
+    // Do not send Enter, paste multiline commands, or send terminal control keys.
+    return value && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(value) ? value : '';
+  }
   function refreshInfo(s) {
-    if (!s || s.id !== activeId) return;
-    $('termInfo').textContent = '已连接 ' + s.device + ' · ' +
-      channelText(s) + '，直接打字就行；复制：选中即复制，粘贴：Ctrl+V';
+    if (s && s.id !== activeId) return;
+    reopen.hidden = !canReopen(s);
+    snippet.disabled = !ready(s);
+    fill.disabled = !ready(s) || !snippetText() || typeof s.term.paste !== 'function';
+    var info = $('termInfo');
+    if (!s) {
+      info.textContent = '选一台在线设备，点「打开终端」。';
+    } else if (s.state === 'connecting') {
+      info.textContent = '正在连接 ' + s.device + ' …';
+    } else if (ready(s)) {
+      info.textContent = '已连接 ' + s.device + ' · ' + channelText(s) +
+        '，直接打字就行；复制：选中即复制，粘贴：Ctrl+V';
+    } else if (s.state === 'ready') {
+      info.textContent = s.device + ' 的连接正在关闭…';
+    } else {
+      info.textContent = s.device + ' · ' + s.detail +
+        '。可新开一个终端，旧标签保留输出。';
+    }
   }
 
+  snippet.onchange = function () { refreshInfo(currentSession()); };
+  reopen.onclick = function () {
+    var s = currentSession();
+    if (canReopen(s)) openTerminal(s.device);
+  };
+  fill.onclick = function () {
+    var s = currentSession();
+    var value = snippetText();
+    if (!ready(s) || !value || typeof s.term.paste !== 'function') return;
+    s.term.paste(value);
+    s.term.focus();
+  };
+
   function activate(id) {
+    if (activeId !== id) snippet.value = '';
     activeId = id;
     sessions.forEach(function (s) {
       s.el.classList.toggle('hidden', s.id !== id);
       s.tabEl.classList.toggle('on', s.id === id);
     });
-    var s = sessions.find(function (x) { return x.id === id; });
+    var s = currentSession();
+    refreshInfo(s);
     if (s) {
-      refreshInfo(s);
       setTimeout(function () {
+        if (currentSession() !== s) return;
         try { s.fit.fit(); } catch (e) {}
         s.term.focus();
       }, 30);
     }
   }
 
-  function closeSession(s, silent) {
-    if (s.pc) { try { s.pc.close(); } catch (e) {} s.pc = null; }
-    s.p2p = false; s.dc = null;
-    if (s.ws && s.ws.readyState === WebSocket.OPEN) {
-      try { s.ws.send(JSON.stringify({ type: 'term_close' })); } catch (e) {}
+  function closePeer(s) {
+    var pc = s.pc;
+    s.pc = null;
+    s.p2p = false;
+    s.dc = null;
+    s.rttMs = null;
+    if (pc) { try { pc.close(); } catch (e) {} }
+  }
+
+  function closeSocket(s) {
+    if (s.ws.readyState === WebSocket.OPEN ||
+        s.ws.readyState === WebSocket.CONNECTING) {
       try { s.ws.close(); } catch (e) {}
     }
+  }
+
+  function finish(s, state, detail) {
+    if (s.state !== 'connecting' && s.state !== 'ready') return;
+    s.state = state;
+    s.detail = detail;
+    closePeer(s);
+    closeSocket(s);
+    s.tabEl.querySelector('span').textContent = s.device + '（' + detail + '）';
+    s.tabEl.classList.toggle('offline', true);
+    s.term.writeln('\r\n[' + detail + '。可点「新开终端」]');
+    refreshInfo(s);
+  }
+
+  function closeSession(s) {
+    var wasReady = ready(s);
+    s.state = 'closed';
+    closePeer(s);
+    if (wasReady) {
+      try { s.ws.send(JSON.stringify({ type: 'term_close' })); } catch (e) {}
+    }
+    closeSocket(s);
     s.term.dispose();
     s.el.remove();
     s.tabEl.remove();
     sessions = sessions.filter(function (x) { return x.id !== s.id; });
     if (activeId === s.id) {
-      activeId = sessions.length ? sessions[sessions.length - 1].id : null;
-      if (activeId) activate(activeId);
+      activate(sessions.length ? sessions[sessions.length - 1].id : null);
     }
-    if (!silent) $('termInfo').textContent = '终端已关闭';
   }
 
-  function openTerminal() {
-    var device = $('termHost').value;
+  function openTerminal(device) {
     if (!device) { $('termInfo').textContent = '先选一台在线设备'; return; }
     if (typeof Terminal === 'undefined') {
       $('termInfo').textContent = '终端组件没加载出来，刷新页面再试';
@@ -118,7 +191,7 @@
       '&csrf=' + encodeURIComponent(csrf || ''));
     var s = { id: id, device: device, term: term, fit: fit, ws: ws,
               el: el, tabEl: tabEl, pc: null, dc: null, p2p: false,
-              rttMs: null, sessionId: null };
+              rttMs: null, sessionId: null, state: 'connecting', detail: '' };
     sessions.push(s);
     tabEl.onclick = function (ev) {
       if (ev.target.tagName === 'I') { closeSession(s); return; }
@@ -127,53 +200,57 @@
     activate(id);
     term.writeln('正在连接 ' + device + ' …');
 
+    var openingSize;
     ws.onopen = function () {
+      if (s.state !== 'connecting') return;
+      openingSize = { cols: term.cols, rows: term.rows };
       ws.send(JSON.stringify({ type: 'term_open',
-                               cols: term.cols, rows: term.rows }));
+                               cols: openingSize.cols, rows: openingSize.rows }));
     };
     ws.onmessage = function (ev) {
+      if (s.state !== 'connecting' && s.state !== 'ready') return;
       var msg;
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
       if (msg.type === 'term_data') {
         term.write(b64decodeToBytes(msg.data));
-      } else if (msg.type === 'term_ready') {
+      } else if (msg.type === 'term_ready' && s.state === 'connecting') {
+        s.state = 'ready';
         s.sessionId = msg.session_id || null;
+        if (openingSize && (term.cols !== openingSize.cols || term.rows !== openingSize.rows)) {
+          resizeTerminal({ cols: term.cols, rows: term.rows });
+        }
         refreshInfo(s);
         tryP2p(s);
       } else if (msg.type === 'term_notice') {
         term.writeln('\r\n[提示] ' + msg.message);
       } else if (msg.type === 'term_exit') {
-        term.writeln('\r\n[终端已结束' +
-          (msg.error ? '：' + msg.error : '') + '，关掉标签重新开]');
-        $('termInfo').textContent = device + ' 的终端已结束';
+        if (msg.error) term.writeln('\r\n[提示] ' + msg.error);
+        finish(s, 'ended', '已结束');
       } else if (msg.type === 'term_error') {
-        term.writeln('\r\n[打不开] ' + msg.message);
-        $('termInfo').textContent = msg.message;
+        if (msg.message) term.writeln('\r\n[提示] ' + msg.message);
+        finish(s, 'failed', '打开失败');
       }
     };
     ws.onclose = function () {
-      if (sessions.indexOf(s) >= 0) {
-        term.writeln('\r\n[连接已断开，关掉标签重新开]');
-      }
+      finish(s, s.state === 'connecting' ? 'failed' : 'disconnected',
+        s.state === 'connecting' ? '连接失败' : '已断线');
     };
     term.onData(function (data) {
+      if (!ready(s)) return;
       if (s.p2p && s.dc && s.dc.readyState === 'open') {
         try {
           s.dc.send(new TextEncoder().encode(data));
           return;
         } catch (e) { /* fall through to relay */ }
       }
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'term_input',
-                                 data: b64encode(data) }));
-      }
+      ws.send(JSON.stringify({ type: 'term_input', data: b64encode(data) }));
     });
-    term.onResize(function (size) {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'term_resize',
-                                 cols: size.cols, rows: size.rows }));
+    function resizeTerminal(size) {
+      if (ready(s)) {
+        ws.send(JSON.stringify({ type: 'term_resize', cols: size.cols, rows: size.rows }));
       }
-    });
+    }
+    term.onResize(resizeTerminal);
     term.onSelectionChange(function () {
       var sel = term.getSelection();
       if (sel) navigator.clipboard.writeText(sel).catch(function () {});
@@ -182,10 +259,11 @@
 
   async function tryP2p(s, attempt) {
     attempt = attempt || 0;
-    if (!s.sessionId || typeof RTCPeerConnection === 'undefined' ||
-        typeof api === 'undefined') return;
+    if (!ready(s) || s.pc || !s.sessionId ||
+        typeof RTCPeerConnection === 'undefined' || typeof api === 'undefined') return;
+    var pc;
     try {
-      var pc = new RTCPeerConnection({
+      pc = new RTCPeerConnection({
         iceServers: [
           { urls: 'stun:stun.cloudflare.com:3478' },
           { urls: 'stun:stun.l.google.com:19302' }
@@ -195,13 +273,14 @@
       var dc = pc.createDataChannel('terminal', { ordered: true });
       dc.binaryType = 'arraybuffer';
       dc.onopen = function () {
-        if (sessions.indexOf(s) < 0) return;
+        if (!ready(s) || s.pc !== pc) return;
         s.dc = dc;
         s.p2p = true;
         refreshInfo(s);
         updateRtt(s);
       };
       dc.onmessage = function (ev) {
+        if (!ready(s) || s.pc !== pc || !s.p2p) return;
         if (ev.data instanceof ArrayBuffer) {
           s.term.write(new Uint8Array(ev.data));
         } else if (typeof ev.data === 'string') {
@@ -209,7 +288,7 @@
         }
       };
       var dropToRelay = function () {
-        if (s.p2p) {
+        if (s.pc === pc && s.p2p) {
           s.p2p = false;
           s.dc = null;
           s.rttMs = null;
@@ -233,41 +312,37 @@
           }
         };
       });
-      if (sessions.indexOf(s) < 0) { pc.close(); return; }
+      if (!ready(s) || s.pc !== pc) return;
       var res = await api('/admin/api/terminal/webrtc_offer', {
         session_id: s.sessionId,
         sdp: pc.localDescription.sdp
       });
+      if (!ready(s) || s.pc !== pc) return;
       if (!res.sdp) throw new Error('no answer');
       await pc.setRemoteDescription({ type: 'answer', sdp: res.sdp });
       // Give ICE a bounded window; relay keeps working meanwhile.
       setTimeout(function () {
-        if (!s.p2p && s.pc === pc) {
-          try { pc.close(); } catch (e) {}
-          if (s.pc === pc) s.pc = null;
-          if (attempt < 2 && sessions.indexOf(s) >= 0) {
-            tryP2p(s, attempt + 1);
-          }
+        if (ready(s) && !s.p2p && s.pc === pc) {
+          closePeer(s);
+          if (attempt < 2) tryP2p(s, attempt + 1);
         }
       }, 10000);
     } catch (e) {
       // Non-fatal: stay on relay, label already says 中转. Retry a few
       // times: first attempt may race the helper background download.
-      if (s.pc) { try { s.pc.close(); } catch (err) {} s.pc = null; }
-      s.p2p = false;
+      if (!ready(s) || (pc && s.pc !== pc)) return;
+      closePeer(s);
       refreshInfo(s);
-      if (attempt < 3 && sessions.indexOf(s) >= 0) {
-        setTimeout(function () {
-          if (!s.p2p && sessions.indexOf(s) >= 0) tryP2p(s, attempt + 1);
-        }, 7000);
-      }
+      if (attempt < 3) setTimeout(function () { tryP2p(s, attempt + 1); }, 7000);
     }
   }
 
   async function updateRtt(s) {
-    if (!s.pc || !s.p2p) return;
+    var pc = s.pc;
+    if (!ready(s) || !pc || !s.p2p) return;
     try {
-      var stats = await s.pc.getStats();
+      var stats = await pc.getStats();
+      if (!ready(s) || s.pc !== pc || !s.p2p) return;
       stats.forEach(function (r) {
         if (r.type === 'candidate-pair' && r.state === 'succeeded' &&
             r.currentRoundTripTime != null) {
@@ -276,10 +351,14 @@
       });
       refreshInfo(s);
     } catch (e) {}
-    if (s.p2p) setTimeout(function () { updateRtt(s); }, 5000);
+    if (ready(s) && s.pc === pc && s.p2p) {
+      setTimeout(function () {
+        if (s.pc === pc) updateRtt(s);
+      }, 5000);
+    }
   }
 
-  window.termOpen = openTerminal;
+  window.termOpen = function () { openTerminal($('termHost').value); };
   window.termRefreshDevices = refreshDevices;
   window.addEventListener('resize', function () {
     var s = sessions.find(function (x) { return x.id === activeId; });
