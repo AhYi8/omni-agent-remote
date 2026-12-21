@@ -810,7 +810,9 @@ function remoteMarkFrame(){
   remote.lastVideoTime = $('remoteVideo').currentTime;
 }
 function remoteClearSecureNotice(){
-  if(!remote || remote.noticeCode !== 'secure_desktop') return;
+  // 锁屏与屏幕睡眠两类提示都需要在画面恢复后自动消失
+  if(!remote || (remote.noticeCode !== 'secure_desktop' &&
+                 remote.noticeCode !== 'display_asleep')) return;
   remote.noticeCode = null;
   remote.noticeAt = 0;
   remote.noticeFrames = 0;
@@ -981,7 +983,8 @@ async function remoteStart(){
     const gen = remote.gen;
     const onFrame = ()=>{ remoteMarkFrame();
       if(remote && remote.gen===gen){
-        if(remote.noticeCode === 'secure_desktop' &&
+        if((remote.noticeCode === 'secure_desktop' ||
+            remote.noticeCode === 'display_asleep') &&
            Date.now() - (remote.noticeAt || 0) >= 500){
           remote.noticeFrames = (remote.noticeFrames || 0) + 1;
           if(remote.noticeFrames >= 2) remoteClearSecureNotice();
@@ -1058,7 +1061,8 @@ async function remoteTryP2p(){
         sendPing();
         cur.pingTimer = setInterval(sendPing, 2000);
         remoteHudUpdate();
-        if(cur.noticeCode !== 'secure_desktop'){
+        if(cur.noticeCode !== 'secure_desktop' &&
+           cur.noticeCode !== 'display_asleep'){
           remoteStatus('已连接 · P2P 直连（视频+键鼠低延迟直通）');
         }
       }
@@ -1129,6 +1133,10 @@ async function remoteTryP2p(){
             cur.noticeFrames = 0;
           }else{
             cur.noticeCode = msg.code || '';
+            if(cur.noticeCode === 'display_asleep'){
+              cur.noticeAt = Date.now();
+              cur.noticeFrames = 0;
+            }
           }
           toast(msg.message);
           remoteStatus(msg.message);
@@ -1141,7 +1149,8 @@ async function remoteTryP2p(){
           cur.encode_ms = msg.encode_ms;
           cur.idle = !!msg.idle;
           if(typeof msg.power_save === 'boolean') remoteSyncPowerUi(msg.power_save);
-          if(cur.noticeCode === 'secure_desktop' &&
+          if((cur.noticeCode === 'secure_desktop' ||
+              cur.noticeCode === 'display_asleep') &&
              Number(msg.actual_fps) > 0 &&
              Date.now() - (cur.noticeAt || 0) >= 2000){
             remoteClearSecureNotice();

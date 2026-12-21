@@ -2,21 +2,111 @@
 //! P2P + RTSP resilient delivery, keepalive, and telemetry reporting.
 
 use crate::capture::{
-    apply_qos, build_capture, is_transient_capture_wait, make_hwram_encoder, probe_hwcodec,
+    apply_qos, build_capture, is_transient_capture_wait, CaptureSetup, make_hwram_encoder,
+    probe_hwcodec,
 };
 use crate::control::{status, Command};
 use crate::input::InputEvent;
 use crate::scale::{compute_enc_dims, sample_frame_hash, scale_i420, scale_nv12};
+use crate::win_display;
+use crate::win_logic::{self, DisplayBlockKind};
 use crate::{audio, input, p2p, privacy, qos, rtsp, scale, wgc, Args};
 use scrap::codec::base_bitrate;
 use scrap::TraitCapturer;
+use std::collections::VecDeque;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+/// 启动构建结果：采集就绪，或唤醒等待期间收到 Stop（优雅退出）。
+enum StartupBuild {
+    Ready(CaptureSetup),
+    Stopped,
+}
+
+/// 启动阶段构建采集器：首次失败时按「锁屏 / 显示器睡眠 / 其他」分类处理。
+/// - 锁屏（安全桌面）：不唤醒、不空等，直接返回大白话错误；
+/// - 显示器睡眠/无活动输出：进入最多 10s 唤醒等待循环（每 3s 唤醒一次、
+///   每 300ms 重试，对齐 macOS 0.1.37），期间收 Stop 立即退出、
+///   其他控制命令缓冲到 pending_cmds 由主循环回放；
+/// - 其他致命错误（如无硬件编码器）：保持原错误立即返回，不空等 10s
+///   延迟 agent.ps1 的 ffmpeg 回退。
+fn startup_build_capture(
+    args: &Args,
+    probe: std::thread::JoinHandle<()>,
+    rx: &mpsc::Receiver<Command>,
+    pending_cmds: &mut VecDeque<Command>,
+) -> anyhow::Result<StartupBuild> {
+    if let Ok(setup) = build_capture(args, Some(probe), false) {
+        return Ok(StartupBuild::Ready(setup));
+    }
+    let err = match build_capture(args, None, false) {
+        Ok(setup) => return Ok(StartupBuild::Ready(setup)),
+        Err(e) => e,
+    };
+    let msg = format!("{err:#}");
+    let (secure, diag) = win_display::check_secure_desktop();
+    eprintln!(
+        "startup build_capture failed ({msg}); secure={secure} ({diag})"
+    );
+    match win_logic::classify_startup_failure(&msg, secure) {
+        DisplayBlockKind::SecureDesktop => {
+            // 锁屏时不发唤醒脉冲，直接返回大白话错误
+            return Err(anyhow::anyhow!(win_logic::SECURE_DESKTOP_STARTUP_ERROR));
+        }
+        DisplayBlockKind::Fatal => return Err(err),
+        // 显示器睡眠（含输出未就绪的过渡态）：进入唤醒等待循环
+        _ => {}
+    }
+    let begin = Instant::now();
+    let mut last_wake: Option<Instant> = None;
+    loop {
+        if let Ok(setup) = build_capture(args, None, false) {
+            eprintln!(
+                "startup: display woke up after {:.1}s; capture started",
+                begin.elapsed().as_secs_f32()
+            );
+            return Ok(StartupBuild::Ready(setup));
+        }
+        // 等待期间保持控制通道响应：Stop 立即退出，其他命令缓冲回放
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, Command::Stop) {
+                eprintln!("stop command received during startup display wait");
+                return Ok(StartupBuild::Stopped);
+            }
+            pending_cmds.push_back(cmd);
+        }
+        let since_wake = last_wake.map(|t| t.elapsed());
+        match win_logic::plan_startup_display_wait(begin.elapsed(), since_wake) {
+            win_logic::StartupDisplayAction::WakeAndRetry(dur) => {
+                let ok = win_display::wake_display();
+                last_wake = Some(Instant::now());
+                eprintln!(
+                    "startup: display likely asleep ({:.1}s elapsed), wake_display={ok}; retrying up to {}s",
+                    begin.elapsed().as_secs_f32(),
+                    win_logic::STARTUP_DISPLAY_WAIT.as_secs()
+                );
+                std::thread::sleep(dur);
+            }
+            win_logic::StartupDisplayAction::Retry(dur) => {
+                std::thread::sleep(dur);
+            }
+            win_logic::StartupDisplayAction::Fail => {
+                eprintln!(
+                    "startup: display still asleep after {:.1}s; giving up",
+                    begin.elapsed().as_secs_f32()
+                );
+                return Err(anyhow::anyhow!(win_logic::DISPLAY_ASLEEP_STARTUP_ERROR));
+            }
+        }
+    }
+}
 
 pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
     // Probe (child process, slow) in parallel with display
     // enumeration; join before encoder creation needs config.
     let probe = std::thread::spawn(probe_hwcodec);
+    // 启动唤醒等待期间收到的非 Stop 控制命令先缓冲，构建完成后由主循环回放
+    let mut pending_cmds: VecDeque<Command> = VecDeque::new();
     let (
         mut capturer,
         mut encoder,
@@ -27,7 +117,12 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
         mut w,
         mut h,
         mut base,
-    ) = build_capture(args, Some(probe), false)?;
+    ) = match startup_build_capture(args, probe, &rx, &mut pending_cmds) {
+        Ok(StartupBuild::Ready(setup)) => setup,
+        // 等待唤醒期间收到 Stop：与主循环 Stop 行为一致，优雅退出
+        Ok(StartupBuild::Stopped) => return Ok(()),
+        Err(e) => return Err(e),
+    };
     let publisher = rtsp::Publisher::connect(&args.rtsp_url, args.prefer_udp)
         .map_err(|e| anyhow::anyhow!("rtsp publish connect: {e:#}"))?;
     let mut publisher = Some(publisher);
@@ -51,6 +146,9 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
         monitors.first().map(|m| m.y).unwrap_or(0),
     ));
     let mut secure_notice_sent = false;
+    let mut asleep_notice_sent = false;
+    let mut last_rebuild_wake: Option<Instant> = None;
+    let mut last_rebuild_log: Option<Instant> = None;
     let mut power_save = true;
     let mut last_frame_hash: u64 = 0;
     let mut last_frame_change = Instant::now();
@@ -127,20 +225,34 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
 
     loop {
         // Drain control commands without blocking capture.
+        // 启动唤醒等待期间缓冲的非 Stop 命令排在最前回放。
         loop {
-            match rx.try_recv() {
-                Ok(Command::Stop) => { eprintln!("stop command received"); return Ok(()); }
-                Ok(Command::Lag { ms }) => {
+            let cmd = if let Some(c) = pending_cmds.pop_front() {
+                Some(c)
+            } else {
+                match rx.try_recv() {
+                    Ok(c) => Some(c),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        eprintln!("control channel closed");
+                        return Ok(());
+                    }
+                }
+            };
+            let Some(cmd) = cmd else { break };
+            match cmd {
+                Command::Stop => { eprintln!("stop command received"); return Ok(()); }
+                Command::Lag { ms } => {
                     if let Some(s) = qos.on_lag(ms) {
                         apply_qos(&mut encoder, base, w, h, s);
                     }
                 }
-                Ok(Command::Set {
+                Command::Set {
                     bitrate_kbps,
                     fps,
                     auto_qos,
                     max_width,
-                }) => {
+                } => {
                     let s = qos.set_manual(bitrate_kbps, fps, auto_qos);
                     if let Some(mw) = max_width {
                         cur_max_width = mw as usize;
@@ -164,12 +276,12 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     }
                     apply_qos(&mut encoder, base, w, h, s);
                 }
-                Ok(Command::Input { events }) => {
+                Command::Input { events } => {
                     if let Some(tx) = &input_guard.tx {
                         let _ = tx.send(events);
                     }
                 }
-                Ok(Command::WebrtcOffer { sdp }) => match p2p.accept_offer(sdp) {
+                Command::WebrtcOffer { sdp } => match p2p.accept_offer(sdp) {
                     Ok(answer) => status(serde_json::json!({
                         "event": "webrtc_answer",
                         "sdp": answer,
@@ -179,7 +291,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         "error": format!("{e:#}"),
                     })),
                 },
-                Ok(Command::Privacy { enabled }) => {
+                Command::Privacy { enabled } => {
                     privacy_p2p_active = false;
                     privacy.set_enabled(enabled);
                     status(serde_json::json!({
@@ -187,8 +299,6 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         "enabled": privacy.is_enabled(),
                     }));
                 }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => { eprintln!("control channel closed"); return Ok(()); }
             }
         }
         // Drain fast P2P DataChannel control updates.
@@ -309,6 +419,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
             monitors = wgc::list_monitors();
             send_monitors_dc(&p2p, &monitors, active_monitor_idx);
             secure_notice_sent = false;
+            asleep_notice_sent = false;
         }
         // Safety: auto-disable privacy screen if the P2P viewer disconnects.
         if privacy_p2p_active && !p2p.is_connected() {
@@ -348,6 +459,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     captured += 1;
                     capture_ms_total += t0.elapsed().as_millis() as u64;
                     rebuilds_without_frame = 0;
+                    // 出帧即视为显示器已唤醒，重置睡眠通知标记
+                    asleep_notice_sent = false;
                     repeat_counter = 0;
                     let ms = start.elapsed().as_millis() as i64;
                     let yf = encoder.yuvfmt();
@@ -425,6 +538,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
             match capturer.frame(frame_deadline) {
                 Ok(frame) => {
                     consecutive_capture_err = 0;
+                    // 出帧即视为显示器已唤醒，重置睡眠通知标记
+                    asleep_notice_sent = false;
                     captured += 1;
                     capture_ms_total += t0.elapsed().as_millis() as u64;
                     if frame.valid() {
@@ -507,103 +622,189 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     }
                 }
                 Err(e) => {
-                    // Capture error (e.g. DXGI_ERROR_ACCESS_LOST -> ConnectionReset,
-                    // DXGI_ERROR_INVALID_CALL -> InvalidData). Never drop the RTSP
-                    // publisher here; rebuild capturer+encoder after 3 consecutive
-                    // failures, or exit for ffmpeg fallback if rebuilds keep failing.
+                    // 采集错误（DXGI_ERROR_ACCESS_LOST -> ConnectionReset、
+                    // DXGI_ERROR_SESSION_DISCONNECTED -> ConnectionAborted）。
+                    // 此处绝不丢弃 RTSP publisher。连续 3 次后先分类：
+                    // 锁屏/安全桌面只提示不唤醒不重建；显示器睡眠走
+                    // 「节流唤醒 + 退避重建 + 日志降频」闭环不退出进程；
+                    // 其他错误保持既有节奏（>5 次重建退出走 ffmpeg 回退）。
                     consecutive_capture_err += 1;
-                    if !secure_notice_sent && consecutive_capture_err >= 3 && p2p.is_connected() {
-                        secure_notice_sent = true;
-                        p2p.send_dc_json(serde_json::json!({
-                            "type": "notice",
-                            "code": "secure_desktop",
-                            "message": "画面采集受阻（可能处于锁屏 / UAC 安全桌面），解锁后自动恢复",
-                        }).to_string());
-                    }
-                    eprintln!(
-                        "capture error ({consecutive_capture_err}): {e} kind={:?} raw_os_error={:?}",
-                        e.kind(),
-                        e.raw_os_error()
-                    );
                     ensure_connected(&mut publisher, args, &p2p, &mut next_reconnect);
-                    if consecutive_capture_err >= 3 {
-                        rebuilds_without_frame += 1;
-                        if rebuilds_without_frame > 5 {
-                            return Err(anyhow::anyhow!(
-                                "capturer failed after {rebuilds_without_frame} rebuilds ({e}); exiting for ffmpeg fallback"
-                            ));
-                        }
-                        if rebuilds_without_frame >= 2 && wgc.is_none() && !use_gdi {
-                            eprintln!("DXGI capture unstable; trying WGC + HwRamEncoder");
-                            match wgc::WgcCapturer::new_primary() {
-                                Ok(wc) => {
-                                    let rw = wc.width;
-                                    let rh = wc.height;
-                                    let (nw, nh) = compute_enc_dims(rw, rh, cur_max_width);
-                                    let nb = base_bitrate(nw as u32, nh as u32).max(1);
-                                    let ratio = qos.state.bitrate_kbps as f32 / nb as f32;
-                                    match make_hwram_encoder(nw, nh, ratio) {
-                                        Ok((enc, name)) => {
-                                            wgc = Some(wc);
-                                            encoder = enc;
-                                            encoder_name = name;
-                                            real_w = rw;
-                                            real_h = rh;
-                                            w = nw;
-                                            h = nh;
-                                            base = nb;
-                                            capture_mode = "wgc";
-                                            yuv.clear();
-                                            scaled_yuv.clear();
-                                            mid.clear();
-                                            repeat_counter = 0;
-                                            consecutive_capture_err = 0;
-                                            eprintln!(
-                                                "switched to WGC encoder={encoder_name} {real_w}x{real_h} -> {w}x{h}"
-                                            );
-                                            std::thread::sleep(Duration::from_millis(20));
-                                            continue;
-                                        }
-                                        Err(ee) => {
-                                            eprintln!("WGC encoder init failed ({ee:#}); falling back to GDI");
-                                            use_gdi = true;
-                                            capture_mode = "gdi";
-                                        }
-                                    }
-                                }
-                                Err(we) => {
-                                    eprintln!("WGC unavailable ({we:#}); falling back to GDI + HwRamEncoder");
-                                    use_gdi = true;
-                                    capture_mode = "gdi";
-                                }
-                            }
-                        }
+                    if consecutive_capture_err < 3 {
                         eprintln!(
-                            "rebuilding capturer (attempt {rebuilds_without_frame}/5, gdi={use_gdi}) after capture errors"
+                            "capture error ({consecutive_capture_err}): {e} kind={:?} raw_os_error={:?}",
+                            e.kind(),
+                            e.raw_os_error()
                         );
-                        match build_capture(args, None, use_gdi) {
-                            Ok((c, enc, name, _dn, rw, rh, nw, nh, nb)) => {
-                                capturer = c;
-                                encoder = enc;
-                                encoder_name = name;
-                                real_w = rw;
-                                real_h = rh;
-                                w = nw;
-                                h = nh;
-                                base = nb;
-                                yuv.clear();
-                                scaled_yuv.clear();
-                                mid.clear();
-                                repeat_counter = 0;
-                                consecutive_capture_err = 0;
+                    } else {
+                        let err_str = format!("{e:#}");
+                        let (secure, secure_diag) = win_display::check_secure_desktop();
+                        let kind = win_logic::classify_capture_error(e.kind(), &err_str, secure);
+                        eprintln!(
+                            "capture error ({consecutive_capture_err}): {err_str} kind={:?} raw_os_error={:?} secure={secure} ({secure_diag})",
+                            e.kind(),
+                            e.raw_os_error()
+                        );
+                        if kind == DisplayBlockKind::SecureDesktop {
+                            // 锁屏/UAC 安全桌面：只提示一次，不发唤醒脉冲、不重建
+                            // （安全桌面下重建必然失败）；解锁后按分类自然走重建恢复。
+                            if !secure_notice_sent && p2p.is_connected() {
+                                secure_notice_sent = true;
+                                p2p.send_dc_json(serde_json::json!({
+                                    "type": "notice",
+                                    "code": "secure_desktop",
+                                    "message": win_logic::SECURE_DESKTOP_NOTICE,
+                                }).to_string());
+                            }
+                            std::thread::sleep(Duration::from_millis(500));
+                        } else if kind == DisplayBlockKind::DisplayAsleep {
+                            // 显示器睡眠：10s 节流唤醒 + 退避重建 + 日志降频。
+                            // 不再因 >5 次重建退出——退出只会切到 ffmpeg，而睡眠期
+                            // ffmpeg 同样采不到画面，且丢失唤醒闭环；持续尝试直到
+                            // 出帧或收到 Stop。
+                            rebuilds_without_frame += 1;
+                            if win_logic::should_wake_on_rebuild(
+                                last_rebuild_wake.map(|t| t.elapsed()),
+                            ) {
+                                let ok = win_display::wake_display();
+                                last_rebuild_wake = Some(Instant::now());
                                 eprintln!(
-                                    "capturer rebuilt (gdi={use_gdi}) encoder={encoder_name} {real_w}x{real_h}"
+                                    "display asleep: wake_display={ok} (attempt {rebuilds_without_frame})"
                                 );
                             }
-                            Err(re) => {
+                            if win_logic::should_send_asleep_notice(
+                                rebuilds_without_frame,
+                                asleep_notice_sent,
+                            ) && p2p.is_connected()
+                            {
+                                asleep_notice_sent = true;
+                                p2p.send_dc_json(serde_json::json!({
+                                    "type": "notice",
+                                    "code": "display_asleep",
+                                    "message": win_logic::DISPLAY_ASLEEP_NOTICE,
+                                }).to_string());
+                            }
+                            let backoff = win_logic::rebuild_backoff(rebuilds_without_frame);
+                            if win_logic::should_log_rebuild_failure(
+                                rebuilds_without_frame,
+                                last_rebuild_log.map(|t| t.elapsed()),
+                            ) {
+                                eprintln!(
+                                    "display asleep rebuild (attempt {rebuilds_without_frame}, gdi={use_gdi}): {err_str} kind={:?}; retry in {backoff:?}",
+                                    e.kind()
+                                );
+                                last_rebuild_log = Some(Instant::now());
+                            }
+                            std::thread::sleep(backoff);
+                            match build_capture(args, None, use_gdi) {
+                                Ok((c, enc, name, _dn, rw, rh, nw, nh, nb)) => {
+                                    capturer = c;
+                                    encoder = enc;
+                                    encoder_name = name;
+                                    real_w = rw;
+                                    real_h = rh;
+                                    w = nw;
+                                    h = nh;
+                                    base = nb;
+                                    yuv.clear();
+                                    scaled_yuv.clear();
+                                    mid.clear();
+                                    repeat_counter = 0;
+                                    consecutive_capture_err = 0;
+                                    asleep_notice_sent = false;
+                                    last_rebuild_wake = None;
+                                    last_rebuild_log = None;
+                                    eprintln!(
+                                        "capturer rebuilt (gdi={use_gdi}) encoder={encoder_name} {real_w}x{real_h}"
+                                    );
+                                }
+                                Err(re) => {
+                                    // 重建失败继续唤醒+退避循环，不退出进程
+                                    eprintln!(
+                                        "display asleep rebuild failed ({re:#}); keep waking/retrying"
+                                    );
+                                }
+                            }
+                        } else {
+                            // TransientWait / Fatal：保持既有重建与退出节奏
+                            rebuilds_without_frame += 1;
+                            if rebuilds_without_frame > 5 {
                                 return Err(anyhow::anyhow!(
-                                    "capturer rebuild failed ({re:#}); exiting for ffmpeg fallback"
+                                    "capturer failed after {rebuilds_without_frame} rebuilds ({e}); exiting for ffmpeg fallback"
                                 ));
+                            }
+                            if rebuilds_without_frame >= 2 && wgc.is_none() && !use_gdi {
+                                eprintln!("DXGI capture unstable; trying WGC + HwRamEncoder");
+                                match wgc::WgcCapturer::new_primary() {
+                                    Ok(wc) => {
+                                        let rw = wc.width;
+                                        let rh = wc.height;
+                                        let (nw, nh) = compute_enc_dims(rw, rh, cur_max_width);
+                                        let nb = base_bitrate(nw as u32, nh as u32).max(1);
+                                        let ratio = qos.state.bitrate_kbps as f32 / nb as f32;
+                                        match make_hwram_encoder(nw, nh, ratio) {
+                                            Ok((enc, name)) => {
+                                                wgc = Some(wc);
+                                                encoder = enc;
+                                                encoder_name = name;
+                                                real_w = rw;
+                                                real_h = rh;
+                                                w = nw;
+                                                h = nh;
+                                                base = nb;
+                                                capture_mode = "wgc";
+                                                yuv.clear();
+                                                scaled_yuv.clear();
+                                                mid.clear();
+                                                repeat_counter = 0;
+                                                consecutive_capture_err = 0;
+                                                eprintln!(
+                                                    "switched to WGC encoder={encoder_name} {real_w}x{real_h} -> {w}x{h}"
+                                                );
+                                                std::thread::sleep(Duration::from_millis(20));
+                                                continue;
+                                            }
+                                            Err(ee) => {
+                                                eprintln!("WGC encoder init failed ({ee:#}); falling back to GDI");
+                                                use_gdi = true;
+                                                capture_mode = "gdi";
+                                            }
+                                        }
+                                    }
+                                    Err(we) => {
+                                        eprintln!("WGC unavailable ({we:#}); falling back to GDI + HwRamEncoder");
+                                        use_gdi = true;
+                                        capture_mode = "gdi";
+                                    }
+                                }
+                            }
+                            eprintln!(
+                                "rebuilding capturer (attempt {rebuilds_without_frame}/5, gdi={use_gdi}) after capture errors"
+                            );
+                            match build_capture(args, None, use_gdi) {
+                                Ok((c, enc, name, _dn, rw, rh, nw, nh, nb)) => {
+                                    capturer = c;
+                                    encoder = enc;
+                                    encoder_name = name;
+                                    real_w = rw;
+                                    real_h = rh;
+                                    w = nw;
+                                    h = nh;
+                                    base = nb;
+                                    yuv.clear();
+                                    scaled_yuv.clear();
+                                    mid.clear();
+                                    repeat_counter = 0;
+                                    consecutive_capture_err = 0;
+                                    eprintln!(
+                                        "capturer rebuilt (gdi={use_gdi}) encoder={encoder_name} {real_w}x{real_h}"
+                                    );
+                                }
+                                Err(re) => {
+                                    return Err(anyhow::anyhow!(
+                                        "capturer rebuild failed ({re:#}); exiting for ffmpeg fallback"
+                                    ));
+                                }
                             }
                         }
                     }

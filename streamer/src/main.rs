@@ -32,6 +32,11 @@ mod p2p;
 mod mac_input;
 // macOS 推流端纯决策逻辑，平台无关以便在任意平台跑单测
 mod macos_logic;
+// Windows 推流端纯决策逻辑，平台无关以便在任意平台跑单测
+mod win_logic;
+// Windows 显示器唤醒与安全桌面判定（仅标准系统 API）
+#[cfg(target_os = "windows")]
+mod win_display;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
