@@ -247,8 +247,6 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
     let mut last_status = Instant::now();
     let mut last_reconnect = Instant::now();
     let mut last_keepalive = Instant::now();
-    let mut last_clip = crate::clipboard::get_text().unwrap_or_default();
-    let mut last_clip_poll = Instant::now();
     let mut last_tcc_poll = Instant::now();
 
     loop {
@@ -466,24 +464,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
             }
         }
 
-        // 4. Periodic text clipboard sync when P2P DC is open
-        if p2p.is_connected() && last_clip_poll.elapsed() > Duration::from_millis(800) {
-            last_clip_poll = Instant::now();
-            if let Some(txt) = crate::clipboard::get_text() {
-                if txt != last_clip && txt.len() < 128 * 1024 {
-                    last_clip = txt.clone();
-                    p2p.send_dc_json(
-                        serde_json::json!({
-                            "type": "clipboard",
-                            "text": txt,
-                        })
-                        .to_string(),
-                    );
-                }
-            }
-        }
-
-        // 4.5. Periodically re-check macOS Accessibility permission so badge auto-recovers
+        // 4. Periodically re-check macOS Accessibility permission so badge auto-recovers
+        // (Text + image clipboard sync is handled natively inside p2p.rs via NSPasteboard changeCount.)
         if p2p.is_connected() && last_tcc_poll.elapsed() > Duration::from_secs(3) {
             last_tcc_poll = Instant::now();
             let now_ax = unsafe { mac_check_accessibility() != 0 };

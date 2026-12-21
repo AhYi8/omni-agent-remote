@@ -8,6 +8,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <dispatch/dispatch.h>
 #import <dlfcn.h>
+#import <math.h>
 #import <os/lock.h>
 #import <stdint.h>
 #import <string.h>
@@ -333,6 +334,114 @@ int32_t mac_current_cursor_shape_id(void) {
     gLastCursorId = result;
     os_unfair_lock_unlock(&gCursorLock);
     return result;
+}
+
+uint32_t mac_clipboard_change_count(void) {
+    @autoreleasepool {
+        return (uint32_t)[[NSPasteboard generalPasteboard] changeCount];
+    }
+}
+
+int32_t mac_clipboard_get_text(uint8_t *out_buf, int32_t out_cap) {
+    if (!out_buf || out_cap <= 0) return -1;
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        NSString *s = [pb stringForType:NSPasteboardTypeString];
+        if (!s || s.length == 0) return 0;
+        NSData *utf8 = [s dataUsingEncoding:NSUTF8StringEncoding];
+        if (!utf8 || utf8.length == 0 || (int32_t)utf8.length > out_cap) return 0;
+        memcpy(out_buf, utf8.bytes, utf8.length);
+        return (int32_t)utf8.length;
+    }
+}
+
+int32_t mac_clipboard_set_text(const uint8_t *utf8_ptr, int32_t utf8_len) {
+    if (!utf8_ptr || utf8_len < 0) return 0;
+    @autoreleasepool {
+        NSString *s = [[NSString alloc] initWithBytes:utf8_ptr
+                                               length:(NSUInteger)utf8_len
+                                             encoding:NSUTF8StringEncoding];
+        if (!s) return 0;
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        return [pb setString:s forType:NSPasteboardTypeString] ? 1 : 0;
+    }
+}
+
+int32_t mac_clipboard_get_image_rgba(uint32_t *out_w, uint32_t *out_h, uint8_t *out_buf, int32_t out_cap) {
+    if (!out_w || !out_h || !out_buf || out_cap <= 0) return 0;
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        NSData *data = [pb dataForType:NSPasteboardTypePNG];
+        if (!data || data.length == 0) data = [pb dataForType:NSPasteboardTypeTIFF];
+        if (!data || data.length == 0) return 0;
+        NSImage *img = [[NSImage alloc] initWithData:data];
+        if (!img) return 0;
+        CGImageRef cg = [img CGImageForProposedRect:NULL context:nil hints:nil];
+        if (!cg) return 0;
+        size_t sw = CGImageGetWidth(cg);
+        size_t sh = CGImageGetHeight(cg);
+        if (sw == 0 || sh == 0) return 0;
+        size_t dw = sw, dh = sh;
+        if (dw > 1920) {
+            dh = (sh * 1920) / sw;
+            dw = 1920;
+        }
+        size_t maxPixels = (size_t)out_cap / 4;
+        if (dw * dh > maxPixels && maxPixels > 0) {
+            double scale = sqrt((double)maxPixels / (double)(dw * dh));
+            dw = (size_t)floor((double)dw * scale);
+            dh = (size_t)floor((double)dh * scale);
+        }
+        if (dw == 0 || dh == 0 || dw * dh * 4 > (size_t)out_cap) return 0;
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!cs) return 0;
+        memset(out_buf, 0, dw * dh * 4);
+        CGContextRef ctx = CGBitmapContextCreate(
+            out_buf, dw, dh, 8, dw * 4, cs,
+            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
+        );
+        CGColorSpaceRelease(cs);
+        if (!ctx) return 0;
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)dw, (CGFloat)dh), cg);
+        CGContextRelease(ctx);
+        *out_w = (uint32_t)dw;
+        *out_h = (uint32_t)dh;
+        return (int32_t)(dw * dh * 4);
+    }
+}
+
+int32_t mac_clipboard_set_image_rgba(uint32_t w, uint32_t h, const uint8_t *rgba_ptr, int32_t rgba_len) {
+    if (w == 0 || h == 0 || !rgba_ptr) return 0;
+    size_t expected = (size_t)w * (size_t)h * 4;
+    if ((size_t)rgba_len < expected) return 0;
+    @autoreleasepool {
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!cs) return 0;
+        // Copy into mutable buffer so CGBitmapContext never mutates caller const memory.
+        NSMutableData *copy = [NSMutableData dataWithBytes:rgba_ptr length:expected];
+        CGContextRef ctx = CGBitmapContextCreate(
+            copy.mutableBytes, w, h, 8, (size_t)w * 4, cs,
+            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
+        );
+        CGColorSpaceRelease(cs);
+        if (!ctx) return 0;
+        CGImageRef img = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+        if (!img) return 0;
+        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:img];
+        CGImageRelease(img);
+        if (!rep) return 0;
+        NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        NSData *tiff = [rep TIFFRepresentation];
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        BOOL ok = NO;
+        if (png.length > 0) ok = [pb setData:png forType:NSPasteboardTypePNG] || ok;
+        if (tiff.length > 0) ok = [pb setData:tiff forType:NSPasteboardTypeTIFF] || ok;
+        return ok ? 1 : 0;
+    }
 }
 
 int32_t mac_check_screen_recording(void) {
