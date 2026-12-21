@@ -23,7 +23,7 @@ import urllib.error
 from pathlib import Path
 from urllib.parse import urlparse, quote
 
-CLIENT_VERSION = "0.2.3"
+CLIENT_VERSION = "0.2.4"
 IS_LINUX = sys.platform.startswith("linux")
 OS_NAME = "linux" if IS_LINUX else "macos"
 BASE_DIR = (Path.home() / ".local" / "share" / "McpGatewayAgent") if IS_LINUX else (
@@ -78,6 +78,11 @@ class WSClient:
             ctx = ssl.create_default_context()
             raw = ctx.wrap_socket(raw, server_hostname=self.host)
         self.sock = raw
+        try:
+            # Tiny terminal echo frames must not wait on Nagle.
+            raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
         key = base64.b64encode(os.urandom(16)).decode()
         req = (f"GET {self.path} HTTP/1.1\r\nHost: {self.host}\r\n"
                "Upgrade: websocket\r\nConnection: Upgrade\r\n"
@@ -118,8 +123,11 @@ class WSClient:
                 raise ConnectionError("message too large")
             mask = self._read_exact(4) if masked else b""
             data = self._read_exact(length) if length else b""
-            if masked:
-                data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+            if masked and data:
+                key = (mask * (len(data) // 4 + 1))[:len(data)]
+                data = (int.from_bytes(data, "big")
+                        ^ int.from_bytes(key, "big")).to_bytes(
+                            len(data), "big")
             if opcode == 0x9:  # ping -> pong
                 self._send_frame(0xA, data)
                 continue
@@ -147,7 +155,10 @@ class WSClient:
             header += bytes([0x80 | 126]) + struct.pack(">H", n)
         else:
             header += bytes([0x80 | 127]) + struct.pack(">Q", n)
-        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        key = (mask * (len(data) // 4 + 1))[:len(data)] if data else b""
+        masked = (int.from_bytes(data, "big")
+                  ^ int.from_bytes(key, "big")).to_bytes(
+                      len(data), "big") if data else b""
         with self.send_lock:
             self.sock.sendall(header + mask + masked)
 
@@ -1139,9 +1150,29 @@ def handle(method, params):
     raise RuntimeError(f"unknown method {method}")
 
 
+import queue as _queue
+_rpc_queue = _queue.Queue()
+
+
+def _rpc_worker():
+    while True:
+        ws, msg = _rpc_queue.get()
+        try:
+            result = handle(msg.get("method"), msg.get("params"))
+            ws.send_json({"type": "res", "id": msg.get("id"),
+                          "ok": True, "result": result})
+        except Exception as e:
+            try:
+                ws.send_json({"type": "res", "id": msg.get("id"),
+                              "ok": False, "error": str(e)})
+            except Exception:
+                pass
+
+
 def main():
     global _active_ws
     load_config()
+    threading.Thread(target=_rpc_worker, daemon=True).start()
     backoff = 2
     while True:
         ws = WSClient(CONFIG["server"])
@@ -1190,13 +1221,10 @@ def main():
                 elif t == "term_close":
                     term_close(msg)
                 elif t == "req":
-                    try:
-                        result = handle(msg.get("method"), msg.get("params"))
-                        ws.send_json({"type": "res", "id": msg.get("id"),
-                                      "ok": True, "result": result})
-                    except Exception as e:
-                        ws.send_json({"type": "res", "id": msg.get("id"),
-                                      "ok": False, "error": str(e)})
+                    # RPCs run on a serial worker thread: a long
+                    # ssh_exec must not queue terminal input behind it
+                    # in this receive loop (that froze the terminal).
+                    _rpc_queue.put((ws, msg))
         except Exception as e:
             log(f"connection lost: {e}; retry in {backoff}s")
             _active_ws = None

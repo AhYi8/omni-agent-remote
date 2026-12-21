@@ -842,7 +842,10 @@ class AdminRoutes:
                               "host": device})
             ws.send_json({"type": "term_ready", "device": device,
                           "os": agent.os})
-            self.connection.settimeout(60)
+            # Short poll: recv is buffered (partial frames survive a
+            # timeout) and sendall to a stuck browser fails fast
+            # instead of wedging the agent loop via the sender queue.
+            self.connection.settimeout(5)
             while not session.closed:
                 try:
                     _, payload = ws.recv_message()

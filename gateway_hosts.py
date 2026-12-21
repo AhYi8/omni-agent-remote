@@ -7,6 +7,7 @@ import hmac
 import urllib.request
 import json
 import secrets
+import socket
 import struct
 import threading
 import time
@@ -33,15 +34,24 @@ class WSConnection:
         self.sock = sock
         self.send_lock = threading.Lock()
         self.closed = False
+        self._rbuf = b""
+        try:
+            # Terminal echo is tiny frames; Nagle + delayed ACK adds
+            # 40-200ms per hop and feels like a stuck terminal.
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
 
     def _recv_exact(self, n):
-        buf = b""
-        while len(buf) < n:
-            chunk = self.sock.recv(n - len(buf))
+        # Buffered so a socket timeout mid-frame does not desync the
+        # stream: partial bytes stay in _rbuf for the next call.
+        while len(self._rbuf) < n:
+            chunk = self.sock.recv(max(65536, n - len(self._rbuf)))
             if not chunk:
                 raise ConnectionError("socket closed")
-            buf += chunk
-        return buf
+            self._rbuf += chunk
+        out, self._rbuf = self._rbuf[:n], self._rbuf[n:]
+        return out
 
     def recv_message(self):
         """Return (opcode, payload bytes). Handles fragmentation/ping."""
@@ -61,8 +71,11 @@ class WSConnection:
                 raise ConnectionError("message too large")
             mask = self._recv_exact(4) if masked else None
             data = self._recv_exact(length) if length else b""
-            if mask:
-                data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+            if mask and data:
+                key = (mask * (len(data) // 4 + 1))[:len(data)]
+                data = (int.from_bytes(data, "big")
+                        ^ int.from_bytes(key, "big")).to_bytes(
+                            len(data), "big")
             if opcode == 0x9:  # ping -> pong
                 self._send_frame(0xA, data)
                 continue

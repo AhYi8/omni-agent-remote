@@ -56,9 +56,16 @@ def test_session_caps_and_routing():
         pass
     s = opened[0]
     s.on_agent_data(base64.b64encode(b"hello").decode())
+    deadline = time.time() + 2
+    while time.time() < deadline and not s.browser_ws.sent:
+        time.sleep(0.01)
     assert s.browser_ws.sent[-1]["type"] == "term_data"
     s.on_agent_exit(code=0)
     assert s.closed
+    deadline = time.time() + 2
+    while time.time() < deadline and \
+            s.browser_ws.sent[-1]["type"] != "term_exit":
+        time.sleep(0.01)
     assert s.browser_ws.sent[-1]["type"] == "term_exit"
     assert sessions.close_for_agent(agent) == 3
 
@@ -136,6 +143,35 @@ def test_windows_conpty_fragment():
     agent = (ROOT / "agent.ps1").read_bytes()
     assert all(b < 128 for b in agent), "agent.ps1 must stay pure ASCII"
 
+
+
+
+def test_slow_browser_does_not_block_agent_loop():
+    import threading as _t
+    from gateway_terminal import TerminalSessions as _TS
+
+    class SlowWS:
+        def __init__(self):
+            self.sent = []
+            self.gate = _t.Event()
+
+        def send_json(self, obj):
+            self.gate.wait(5)
+            self.sent.append(obj)
+
+        def close(self):
+            self.gate.set()
+
+    sessions = _TS()
+    slow = SlowWS()
+    s = sessions.open("agents", object(), slow)
+    start = time.time()
+    for _ in range(50):
+        s.on_agent_data(base64.b64encode(b"x" * 100).decode())
+    # Producer (agent loop) returns immediately despite stuck browser.
+    assert time.time() - start < 1
+    slow.gate.set()
+    s.close()
 
 if __name__ == "__main__":
     for name, fn in sorted(dict(globals()).items()):

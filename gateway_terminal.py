@@ -6,6 +6,7 @@ needed on devices. This module owns the gateway-side session table
 and the safety limits; transport lives in gateway_http_admin.
 """
 import base64
+import queue
 import secrets
 import threading
 import time
@@ -14,8 +15,9 @@ MAX_SESSIONS_PER_DEVICE = 4
 MAX_SESSIONS_TOTAL = 16
 MAX_INPUT_BYTES = 64 * 1024          # one browser input frame
 MAX_OUTPUT_CHUNK = 64 * 1024         # one agent output chunk (raw)
-OUTPUT_RATE_BYTES = 2 * 1024 * 1024  # per session, sustained
-OUTPUT_BURST_BYTES = 4 * 1024 * 1024
+OUTPUT_RATE_BYTES = 8 * 1024 * 1024  # per session, sustained
+OUTPUT_BURST_BYTES = 8 * 1024 * 1024
+SEND_QUEUE_MAX = 256                 # browser-bound frames buffered
 IDLE_TIMEOUT = 30 * 60               # seconds without browser input
 
 
@@ -79,11 +81,39 @@ class TerminalSession:
         self.last_input = time.time()
         self.closed = False
         self._drop_notified = False
-        self._send_lock = threading.Lock()
+        # Agent-loop thread must never block on a slow browser: it also
+        # carries RPC responses and heartbeats for the whole device.
+        # A dedicated sender thread owns the browser socket; producers
+        # only enqueue (bounded, drop-on-full with a notice).
+        self._queue = queue.Queue(maxsize=SEND_QUEUE_MAX)
+        self._sender = threading.Thread(target=self._send_loop,
+                                        daemon=True)
+        self._sender.start()
+
+    def _send_loop(self):
+        while not self.closed:
+            try:
+                obj = self._queue.get(timeout=1)
+            except queue.Empty:
+                continue
+            if obj is None:
+                return
+            try:
+                self.browser_ws.send_json(obj)
+            except Exception:
+                self.close()
+                try:
+                    self.browser_ws.close()
+                except Exception:
+                    pass
+                return
 
     def send_browser(self, obj):
-        with self._send_lock:
-            self.browser_ws.send_json(obj)
+        try:
+            self._queue.put_nowait(obj)
+            return True
+        except queue.Full:
+            return False
 
     def on_agent_data(self, data_b64):
         if self.closed or not isinstance(data_b64, str):
@@ -91,21 +121,15 @@ class TerminalSession:
         approx = len(data_b64) * 3 // 4
         if approx > MAX_OUTPUT_CHUNK * 2:
             return
-        if not self.limiter.allow(approx):
+        if not self.limiter.allow(approx) or not self.send_browser(
+                {"type": "term_data", "data": data_b64}):
             if not self._drop_notified:
                 self._drop_notified = True
-                try:
-                    self.send_browser({
-                        "type": "term_notice",
-                        "message": "输出太快，已丢弃一部分以免卡住连接"})
-                except Exception:
-                    pass
+                self.send_browser({
+                    "type": "term_notice",
+                    "message": "输出太快，已丢弃一部分以免卡住连接"})
             return
         self._drop_notified = False
-        try:
-            self.send_browser({"type": "term_data", "data": data_b64})
-        except Exception:
-            self.close()
 
     def on_agent_exit(self, code=None, error=""):
         if self.closed:
@@ -118,7 +142,13 @@ class TerminalSession:
         self.close()
 
     def close(self):
+        if self.closed:
+            return
         self.closed = True
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
 
 
 class TerminalSessions:
