@@ -93,6 +93,23 @@ def unit_tests():
     assert (ROOT / "streamer" / "src" / "rtsp.rs").is_file()
     assert (ROOT / ".github" / "workflows" /
             "build-streamer.yml").is_file()
+    # macOS streamer: SCK backend with idle power-save (1.5s -> 2fps) and
+    # auto rebuild on display topology changes / stream stops; decision
+    # logic lives in platform-neutral macos_logic.rs so cargo test runs on
+    # any OS; dual-arch mac build is a manual workflow
+    macos_src = (ROOT / "streamer" / "src" / "macos.rs").read_text(
+        encoding="utf-8")
+    for frag in ("macos_logic::idle_throttled", "need_rebuild",
+                 "plan_display_change", "restore_stream_state",
+                 "display_rebuilt", "power_save"):
+        assert frag in macos_src, frag
+    assert (ROOT / "streamer" / "src" / "macos_logic.rs").is_file()
+    assert (ROOT / ".github" / "workflows" /
+            "build-streamer-mac.yml").is_file()
+    # protocol documents the macOS side of the DataChannel contract
+    protocol = (ROOT / "docs" / "PROTOCOL.md").read_text(encoding="utf-8")
+    for frag in ('"sck"', '"display_rebuilt"', "ScreenCaptureKit"):
+        assert frag in protocol, frag
     # gateway manifest distributes streamer.exe like ffmpeg
     gw_src = (ROOT / "gateway_http.py").read_text()
     for frag in ('"streamer_exe"', '"streamer_sha256"',
