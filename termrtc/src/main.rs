@@ -128,14 +128,14 @@ fn create_session(offer_sdp: &str) -> anyhow::Result<(Session, String)> {
             rtc.add_local_candidate(host);
         }
     }
-    eprintln!("termrtc: host candidates={added_ips:?} port={port}");
+    emit(serde_json::json!({"event":"diag","message":format!("host candidates={added_ips:?} port={port}")}));
     if let Some(srflx) = discover_stun_srflx(&socket) {
-        eprintln!("termrtc: stun srflx={srflx} base={local_addr}");
+        emit(serde_json::json!({"event":"diag","message":format!("stun srflx={srflx} base={local_addr}")}));
         if let Ok(cand) = Candidate::server_reflexive(srflx, local_addr, "udp") {
             rtc.add_local_candidate(cand);
         }
     } else {
-        eprintln!("termrtc: stun discovery failed; host candidates only");
+        emit(serde_json::json!({"event":"diag","message":"stun discovery failed; host candidates only"}));
     }
 
     let answer = rtc
