@@ -54,12 +54,18 @@ extern "C" {
 
 struct CaptureGuard(*mut c_void);
 
-impl Drop for CaptureGuard {
-    fn drop(&mut self) {
+impl CaptureGuard {
+    fn stop(&mut self) {
         if !self.0.is_null() {
             unsafe { mac_capture_stop(self.0) };
             self.0 = std::ptr::null_mut();
         }
+    }
+}
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -246,7 +252,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     if let Some(mw) = new_mw {
                         if mw != max_width {
                             max_width = mw;
-                            drop(capture);
+                            capture.stop();
                             let (c, w, h) =
                                 start_capture(&cur_disp, max_width, st.fps, st.bitrate_kbps)?;
                             capture = c;
@@ -319,7 +325,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     if let Some(mw) = new_mw {
                         if mw != max_width {
                             max_width = mw;
-                            drop(capture);
+                            capture.stop();
                             if let Ok((c, w, h)) =
                                 start_capture(&cur_disp, max_width, st.fps, st.bitrate_kbps)
                             {
@@ -338,7 +344,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     if index < displays.len() {
                         active_idx = index;
                         cur_disp = displays[index];
-                        drop(capture);
+                        capture.stop();
                         if let Ok((c, w, h)) = start_capture(
                             &cur_disp,
                             max_width,
