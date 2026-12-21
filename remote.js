@@ -1038,6 +1038,9 @@ async function remoteTryP2p(){
           remoteTcc.screen = !!msg.screen_recording;
           remoteTcc.ax = !!msg.accessibility;
           remoteRenderTccUi();
+        } else if(msg && msg.type === 'privacy' && typeof msg.enabled === 'boolean'){
+          cur.privacyOn = msg.enabled;
+          remoteSyncPrivacyUi();
         } else if(msg && msg.type === 'notice' && msg.message){
           if(msg.code === 'secure_desktop' || msg.message.includes('画面采集受阻')){
             cur.noticeCode = 'secure_desktop';

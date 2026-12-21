@@ -6,12 +6,14 @@
 #import <VideoToolbox/VideoToolbox.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <QuartzCore/QuartzCore.h>
 #import <dispatch/dispatch.h>
 #import <dlfcn.h>
 #import <math.h>
 #import <os/lock.h>
 #import <stdint.h>
 #import <string.h>
+#import <unistd.h>
 
 typedef struct {
     uint32_t display_id;
@@ -51,6 +53,9 @@ typedef struct {
 @property (nonatomic, assign) int32_t fps;
 @property (nonatomic, assign) int32_t bitrateKbps;
 @property (nonatomic, assign) int64_t startMs;
+@property (nonatomic, assign) uint32_t displayId;
+@property (nonatomic, strong) NSMutableArray<NSWindow *> *privacyWindows;
+@property (nonatomic, assign) BOOL privacyEnabled;
 @property (nonatomic, copy) NSString *lastError;
 @end
 
@@ -331,6 +336,87 @@ static void vt_output_callback(
     return (int32_t)take;
 }
 
+- (void)teardownPrivacyWindows {
+    if (self.privacyWindows.count == 0) {
+        self.privacyEnabled = NO;
+        return;
+    }
+    for (NSWindow *win in self.privacyWindows) {
+        [win setAlphaValue:0.0];
+        [win orderOut:nil];
+        [win close];
+    }
+    [self.privacyWindows removeAllObjects];
+    [CATransaction flush];
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+    self.privacyEnabled = NO;
+}
+
+- (BOOL)applyContentFilterExcludingOverlay:(BOOL)exclude API_AVAILABLE(macos(12.3)) {
+    if (!self.stream) return NO;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block SCShareableContent *content = nil;
+    __block NSError *contentErr = nil;
+    [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                              onScreenWindowsOnly:YES
+                                                completionHandler:^(SCShareableContent *sc, NSError *err) {
+        content = sc;
+        contentErr = err;
+        dispatch_semaphore_signal(sem);
+    }];
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0 || contentErr || !content) {
+        return NO;
+    }
+    SCDisplay *target = nil;
+    uint32_t want = self.displayId ? self.displayId : CGMainDisplayID();
+    for (SCDisplay *d in content.displays) {
+        if (d.displayID == want) { target = d; break; }
+    }
+    if (!target) target = content.displays.firstObject;
+    if (!target) return NO;
+
+    NSMutableArray<SCWindow *> *excluded = [NSMutableArray array];
+    if (exclude) {
+        if (self.privacyWindows.count == 0) return NO;
+        NSMutableSet<NSNumber *> *wantIds = [NSMutableSet setWithCapacity:self.privacyWindows.count];
+        for (NSWindow *w in self.privacyWindows) {
+            if (w.windowNumber > 0) {
+                [wantIds addObject:@((uint32_t)w.windowNumber)];
+            }
+        }
+        pid_t myPid = getpid();
+        NSUInteger matchedOwned = 0;
+        for (SCWindow *scw in content.windows) {
+            if ([wantIds containsObject:@(scw.windowID)]) {
+                [excluded addObject:scw];
+                matchedOwned++;
+            } else if (scw.owningApplication && scw.owningApplication.processID == myPid) {
+                [excluded addObject:scw];
+            }
+        }
+        // Safety guard: refuse to keep overlay up unless every created overlay window
+        // is verified present in the SCContentFilter exclusion list.
+        if (matchedOwned < wantIds.count || excluded.count == 0) {
+            NSLog(@"privacy: safety abort (matched %lu/%lu overlay windows in SCShareableContent)",
+                  (unsigned long)matchedOwned, (unsigned long)wantIds.count);
+            return NO;
+        }
+    }
+
+    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excluded];
+    dispatch_semaphore_t updSem = dispatch_semaphore_create(0);
+    __block NSError *updErr = nil;
+    [self.stream updateContentFilter:filter completionHandler:^(NSError *err) {
+        updErr = err;
+        dispatch_semaphore_signal(updSem);
+    }];
+    if (dispatch_semaphore_wait(updSem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0 || updErr) {
+        NSLog(@"privacy: updateContentFilter failed: %@", updErr.localizedDescription);
+        return NO;
+    }
+    return YES;
+}
+
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer ofType:(SCStreamOutputType)type {
     (void)stream;
     if (self.stopped) return;
@@ -389,6 +475,7 @@ void mac_init_app(void) {
         dispatch_once(&onceToken, ^{
             [NSApplication sharedApplication];
             [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+            [NSApp finishLaunching];
             gCursorSeedFn = (CGSSeedFn)dlsym(RTLD_DEFAULT, "CGSCurrentCursorSeed");
 
             NSMutableArray<NSArray *> *list = [NSMutableArray array];
@@ -638,6 +725,9 @@ void *mac_capture_start(
             MacCaptureEngine *eng = [MacCaptureEngine new];
             eng.cond = [NSCondition new];
             eng.queue = [NSMutableArray array];
+            eng.privacyWindows = [NSMutableArray array];
+            eng.privacyEnabled = NO;
+            eng.displayId = display_id ? display_id : CGMainDisplayID();
             eng.audioPcm = [NSMutableData dataWithCapacity:16384];
             eng.audioLock = OS_UNFAIR_LOCK_INIT;
             eng.audioEnabled = NO;
@@ -773,6 +863,63 @@ int32_t mac_capture_pop_audio(void *handle, int16_t *out_pcm, int32_t max_sample
     return [eng popAudioSamples:out_pcm max:max_samples];
 }
 
+// Enable/disable privacy overlay using SCContentFilter excludingWindows (NEVER NSWindowSharingNone).
+// Must be invoked on the main thread. Returns authoritative privacy state (1=on, 0=off).
+int32_t mac_capture_set_privacy(void *handle, int32_t enabled) {
+    if (!handle) return 0;
+    @autoreleasepool {
+        MacCaptureEngine *eng = (__bridge MacCaptureEngine *)handle;
+        if (@available(macOS 12.3, *)) {
+            if (enabled != 0) {
+                if (eng.privacyEnabled) return 1;
+                NSArray<NSScreen *> *screens = [NSScreen screens];
+                if (screens.count == 0) return 0;
+                for (NSScreen *scr in screens) {
+                    NSWindow *win = [[NSWindow alloc] initWithContentRect:scr.frame
+                                                                styleMask:NSWindowStyleMaskBorderless
+                                                                  backing:NSBackingStoreBuffered
+                                                                    defer:NO];
+                    [win setReleasedWhenClosed:NO];
+                    [win setBackgroundColor:[NSColor blackColor]];
+                    [win setOpaque:YES];
+                    [win setAlphaValue:1.0];
+                    [win setLevel:NSScreenSaverWindowLevel];
+                    [win setIgnoresMouseEvents:YES];
+                    // Keep default NSWindowSharingReadOnly so SCShareableContent lists the window
+                    // and SCContentFilter excludingWindows excludes it from remote capture.
+                    [win setCollectionBehavior:
+                        NSWindowCollectionBehaviorCanJoinAllSpaces |
+                        NSWindowCollectionBehaviorFullScreenAuxiliary |
+                        NSWindowCollectionBehaviorStationary];
+                    [win orderFrontRegardless];
+                    [eng.privacyWindows addObject:win];
+                }
+                [CATransaction flush];
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.08, false);
+                if (![eng applyContentFilterExcludingOverlay:YES]) {
+                    [eng teardownPrivacyWindows];
+                    return 0;
+                }
+                eng.privacyEnabled = YES;
+                eng.forceNextKey = YES;
+                return 1;
+            } else {
+                [eng teardownPrivacyWindows];
+                [eng applyContentFilterExcludingOverlay:NO];
+                eng.forceNextKey = YES;
+                return 0;
+            }
+        }
+        return 0;
+    }
+}
+
+void mac_pump_runloop(void) {
+    @autoreleasepool {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.001, true);
+    }
+}
+
 void mac_capture_force_idr(void *handle) {
     if (!handle) return;
     MacCaptureEngine *eng = (__bridge MacCaptureEngine *)handle;
@@ -822,6 +969,7 @@ void mac_capture_stop(void *handle) {
     if (!handle) return;
     @autoreleasepool {
         MacCaptureEngine *eng = (__bridge_transfer MacCaptureEngine *)handle;
+        [eng teardownPrivacyWindows];
         [eng.cond lock];
         eng.stopped = YES;
         [eng.cond broadcast];

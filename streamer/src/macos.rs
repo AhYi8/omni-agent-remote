@@ -42,6 +42,8 @@ extern "C" {
     fn mac_capture_set_params(handle: *mut c_void, fps: i32, bitrate_kbps: i32);
     fn mac_capture_set_audio(handle: *mut c_void, enabled: i32);
     fn mac_capture_pop_audio(handle: *mut c_void, out_pcm: *mut i16, max_samples: i32) -> i32;
+    fn mac_capture_set_privacy(handle: *mut c_void, enabled: i32) -> i32;
+    fn mac_pump_runloop();
     fn mac_capture_force_idr(handle: *mut c_void);
     fn mac_capture_pop_frame(
         handle: *mut c_void,
@@ -249,6 +251,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
     let mut audio_pcm_buf = vec![0i16; 4096];
     let mut audio_enabled = false;
     let mut audio_chunker = crate::audio::AudioChunker::new();
+    let mut privacy_enabled = false;
+    let mut privacy_p2p_active = false;
     let mut last_status = Instant::now();
     let mut last_reconnect = Instant::now();
     let mut last_keepalive = Instant::now();
@@ -292,6 +296,10 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                             if audio_enabled {
                                 unsafe { mac_capture_set_audio(capture.0, 1) };
                             }
+                            if privacy_enabled {
+                                privacy_enabled =
+                                    unsafe { mac_capture_set_privacy(capture.0, 1) != 0 };
+                            }
                         }
                     }
                     unsafe {
@@ -326,8 +334,15 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         }));
                     }
                 },
-                Command::Privacy { .. } => {
-                    // Phase 2: NSWindow privacy overlay on macOS.
+                Command::Privacy { enabled } => {
+                    privacy_p2p_active = false;
+                    privacy_enabled = unsafe {
+                        mac_capture_set_privacy(capture.0, if enabled { 1 } else { 0 }) != 0
+                    };
+                    status(serde_json::json!({
+                        "event": "privacy",
+                        "enabled": privacy_enabled,
+                    }));
                 }
             }
         }
@@ -381,6 +396,10 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                                 if audio_enabled {
                                     unsafe { mac_capture_set_audio(capture.0, 1) };
                                 }
+                                if privacy_enabled {
+                                    privacy_enabled =
+                                        unsafe { mac_capture_set_privacy(capture.0, 1) != 0 };
+                                }
                             }
                         }
                     }
@@ -405,6 +424,10 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                             enc_h = h;
                             if audio_enabled {
                                 unsafe { mac_capture_set_audio(capture.0, 1) };
+                            }
+                            if privacy_enabled {
+                                privacy_enabled =
+                                    unsafe { mac_capture_set_privacy(capture.0, 1) != 0 };
                             }
                             send_monitors_dc(&p2p, &displays, active_idx);
                         }
@@ -434,8 +457,47 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     unsafe { mac_capture_set_audio(capture.0, if enabled { 1 } else { 0 }) };
                     eprintln!("macos audio enabled={enabled}");
                 }
-                P2pControl::Privacy { .. } => {}
+                P2pControl::Privacy { enabled } => {
+                    privacy_enabled = unsafe {
+                        mac_capture_set_privacy(capture.0, if enabled { 1 } else { 0 }) != 0
+                    };
+                    privacy_p2p_active = privacy_enabled;
+                    status(serde_json::json!({
+                        "event": "privacy",
+                        "enabled": privacy_enabled,
+                    }));
+                    p2p.send_dc_json(
+                        serde_json::json!({
+                            "type": "privacy",
+                            "enabled": privacy_enabled,
+                        })
+                        .to_string(),
+                    );
+                    if enabled && !privacy_enabled {
+                        p2p.send_dc_json(
+                            serde_json::json!({
+                                "type": "notice",
+                                "code": "privacy_failed",
+                                "message": "隐私屏开启失败（无法确认遮罩窗口已被采集排除），已自动取消以防黑屏",
+                            })
+                            .to_string(),
+                        );
+                    }
+                }
             }
+        }
+
+        // Safety: auto-disable privacy screen if the P2P viewer disconnects.
+        if privacy_p2p_active && !p2p.is_connected() {
+            privacy_p2p_active = false;
+            privacy_enabled = unsafe { mac_capture_set_privacy(capture.0, 0) != 0 };
+            status(serde_json::json!({
+                "event": "privacy",
+                "enabled": privacy_enabled,
+            }));
+        }
+        if privacy_enabled {
+            unsafe { mac_pump_runloop() };
         }
 
         // 3. Pop next encoded H.264 Annex-B frame from VideoToolbox

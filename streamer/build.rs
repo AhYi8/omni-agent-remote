@@ -16,6 +16,7 @@ fn main() {
             "CoreFoundation",
             "CoreMedia",
             "CoreVideo",
+            "QuartzCore",
             "VideoToolbox",
             "ScreenCaptureKit",
             "ApplicationServices",
