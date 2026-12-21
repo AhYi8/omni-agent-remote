@@ -180,7 +180,8 @@
     });
   }
 
-  async function tryP2p(s) {
+  async function tryP2p(s, attempt) {
+    attempt = attempt || 0;
     if (!s.sessionId || typeof RTCPeerConnection === 'undefined' ||
         typeof api === 'undefined') return;
     try {
@@ -244,13 +245,22 @@
         if (!s.p2p && s.pc === pc) {
           try { pc.close(); } catch (e) {}
           if (s.pc === pc) s.pc = null;
+          if (attempt < 2 && sessions.indexOf(s) >= 0) {
+            tryP2p(s, attempt + 1);
+          }
         }
       }, 10000);
     } catch (e) {
-      // Non-fatal: stay on relay, label already says 中转.
+      // Non-fatal: stay on relay, label already says 中转. Retry a few
+      // times: first attempt may race the helper background download.
       if (s.pc) { try { s.pc.close(); } catch (err) {} s.pc = null; }
       s.p2p = false;
       refreshInfo(s);
+      if (attempt < 3 && sessions.indexOf(s) >= 0) {
+        setTimeout(function () {
+          if (!s.p2p && sessions.indexOf(s) >= 0) tryP2p(s, attempt + 1);
+        }, 7000);
+      }
     }
   }
 

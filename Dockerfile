@@ -93,17 +93,17 @@ if any_dl:
 PYEOF
 # Optional terminal P2P helper (termrtc/, str0m DataChannel bridge).
 # Per-platform release assets; empty URL = that platform stays relay.
-ARG TERM_RTC_VERSION="0.1.1"
-ARG TERM_RTC_LINUX_AMD64_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/termrtc-v0.1.1/termrtc-linux-amd64"
-ARG TERM_RTC_LINUX_AMD64_SHA256="175a263ef02e308e402230acc520675d7f21911a1f667487c0c06e6e1cae9c66"
+ARG TERM_RTC_VERSION="0.1.2"
+ARG TERM_RTC_LINUX_AMD64_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/termrtc-v0.1.2/termrtc-linux-amd64"
+ARG TERM_RTC_LINUX_AMD64_SHA256="f0f6885273a47db0986171c6648cb983a556020b61248293f1aeed43ae03ddb0"
 ARG TERM_RTC_LINUX_ARM64_URL=""
 ARG TERM_RTC_LINUX_ARM64_SHA256=""
 ARG TERM_RTC_MACOS_ARM64_URL=""
 ARG TERM_RTC_MACOS_ARM64_SHA256=""
 ARG TERM_RTC_MACOS_X86_64_URL=""
 ARG TERM_RTC_MACOS_X86_64_SHA256=""
-ARG TERM_RTC_WINDOWS_AMD64_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/termrtc-v0.1.1/termrtc-windows-amd64.exe"
-ARG TERM_RTC_WINDOWS_AMD64_SHA256="1ee7205124c9ed5fe729832dffbc5f70440bd3179f11aace18533eaf96369222"
+ARG TERM_RTC_WINDOWS_AMD64_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/termrtc-v0.1.2/termrtc-windows-amd64.exe"
+ARG TERM_RTC_WINDOWS_AMD64_SHA256="e5d9bc233906b0a1008138b7f9d54dbc2de9b12d3580c767346f52af78dc7d0f"
 ENV TERM_RTC_VERSION=$TERM_RTC_VERSION \
     TERM_RTC_LINUX_AMD64_URL=$TERM_RTC_LINUX_AMD64_URL \
     TERM_RTC_LINUX_AMD64_SHA256=$TERM_RTC_LINUX_AMD64_SHA256 \

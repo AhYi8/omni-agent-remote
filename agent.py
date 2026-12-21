@@ -23,7 +23,7 @@ import urllib.error
 from pathlib import Path
 from urllib.parse import urlparse, quote
 
-CLIENT_VERSION = "0.2.6"
+CLIENT_VERSION = "0.2.7"
 IS_LINUX = sys.platform.startswith("linux")
 OS_NAME = "linux" if IS_LINUX else "macos"
 BASE_DIR = (Path.home() / ".local" / "share" / "McpGatewayAgent") if IS_LINUX else (
@@ -1090,37 +1090,68 @@ def _termrtc_asset():
     return f"termrtc_macos_{'arm64' if arch == 'arm64' else 'x86_64'}", "termrtc"
 
 
-def _ensure_termrtc(downloads_base=""):
-    base = _downloads_base(downloads_base)
-    asset_key, exe_name = _termrtc_asset()
-    exe = BASE_DIR / exe_name
+_termrtc_dl_lock = threading.Lock()
+_termrtc_dl_at = 0.0
+
+
+def _termrtc_download(base, asset_key, exe):
+    """Blocking download; only ever run on a background thread so a
+    slow/stalled transfer can never wedge RPC/heartbeat handling."""
     manifest = None
     try:
         with urllib.request.urlopen(base + "/downloads/manifest.json",
-                                    timeout=20) as r:
+                                    timeout=15) as r:
             manifest = json.loads(r.read())
     except Exception as e:
         log(f"termrtc manifest check failed: {e}")
-    if manifest:
-        asset_name = manifest.get(asset_key) or ""
-        remote_sha = (manifest.get(asset_key + "_sha256") or "").lower()
-        if asset_name and (not exe.is_file() or
-                           (remote_sha and
-                            _file_sha256(exe).lower() != remote_sha)):
-            tmp = BASE_DIR / f"{exe_name}.download"
-            urllib.request.urlretrieve(f"{base}/downloads/{asset_name}",
-                                       str(tmp))
-            if remote_sha and _file_sha256(tmp).lower() != remote_sha:
-                tmp.unlink(missing_ok=True)
-                raise RuntimeError("termrtc sha256 mismatch")
-            tmp.replace(exe)
-            os.chmod(exe, 0o755)
-            if not IS_LINUX:
-                subprocess.run(["xattr", "-dr", "com.apple.quarantine",
-                                str(exe)], capture_output=True)
-            log(f"termrtc updated ({manifest.get('termrtc_version')})")
+        return
+    asset_name = manifest.get(asset_key) or ""
+    remote_sha = (manifest.get(asset_key + "_sha256") or "").lower()
+    if not asset_name:
+        return
+    if exe.is_file() and remote_sha and \
+            _file_sha256(exe).lower() == remote_sha:
+        return
+    tmp = BASE_DIR / f"{exe.name}.download"
+    with urllib.request.urlopen(f"{base}/downloads/{asset_name}",
+                                timeout=60) as r, open(tmp, "wb") as f:
+        while True:
+            chunk = r.read(256 * 1024)
+            if not chunk:
+                break
+            f.write(chunk)
+    if remote_sha and _file_sha256(tmp).lower() != remote_sha:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError("termrtc sha256 mismatch")
+    tmp.replace(exe)
+    os.chmod(exe, 0o755)
+    if not IS_LINUX:
+        subprocess.run(["xattr", "-dr", "com.apple.quarantine", str(exe)],
+                       capture_output=True)
+    log(f"termrtc updated ({manifest.get('termrtc_version')})")
+
+
+def _ensure_termrtc(downloads_base=""):
+    """Never blocks: existing helper is used as-is (update check runs
+    in background); a missing helper downloads in background and the
+    caller stays on relay until a later offer finds it ready."""
+    global _termrtc_dl_at
+    base = _downloads_base(downloads_base)
+    asset_key, exe_name = _termrtc_asset()
+    exe = BASE_DIR / exe_name
+    now = time.time()
+    with _termrtc_dl_lock:
+        if now - _termrtc_dl_at > 300:
+            _termrtc_dl_at = now
+
+            def bg():
+                try:
+                    _termrtc_download(base, asset_key, exe)
+                except Exception as e:
+                    log(f"termrtc download failed: {e}")
+            threading.Thread(target=bg, daemon=True).start()
     if not exe.is_file():
-        raise RuntimeError("termrtc helper not available for this platform")
+        raise RuntimeError("termrtc helper downloading, retry shortly")
     return exe
 
 
@@ -1179,7 +1210,7 @@ def term_webrtc_offer(params):
 
     def rtc_reader():
         try:
-            for raw in proc.stdout:
+            for raw in iter(proc.stdout.readline, b""):
                 try:
                     ev = json.loads(raw.decode(errors="ignore"))
                 except Exception:
