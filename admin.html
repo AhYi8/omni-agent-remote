@@ -171,7 +171,21 @@ h2{font-size:16px;margin:0 0 14px}
         <button class="ghost" onclick="remoteFullscreen()">全屏</button>
         <label class="hud-switch"><input type="checkbox" id="remoteHudToggle" checked onchange="remoteHudVisible()">状态框</label>
       </div>
-      <span class="muted" id="remoteInfo">选一台在线的 Windows 电脑，点连接后在画面上直接用鼠标键盘操控</span>
+      <span class="muted" id="remoteInfo">选一台在线的 Windows / macOS 电脑，点连接后在画面上直接用鼠标键盘操控</span>
+      <div id="remoteTccBar" class="tcc-bar hidden">
+        <span class="tcc-label">Mac 权限状态：</span>
+        <span class="tcc-pill idle" id="tccScreenBadge">屏幕录制：待检测</span>
+        <span class="tcc-pill idle" id="tccAxBadge">辅助功能：待检测</span>
+        <button type="button" class="ghost tcc-mini-btn" onclick="remoteOpenMacTcc('screen')">打开屏幕录制设置</button>
+        <button type="button" class="ghost tcc-mini-btn" onclick="remoteOpenMacTcc('accessibility')">打开辅助功能设置</button>
+      </div>
+      <div id="remoteTccGuide" class="tcc-guide hidden">
+        <div id="remoteTccGuideText"></div>
+        <div class="tcc-guide-actions">
+          <button type="button" id="remoteTccOpenBtn" onclick="remoteOpenMacTcc()">一键打开 Mac 系统设置</button>
+          <button type="button" class="ghost" id="remoteTccRetryBtn" onclick="remoteRetryMacTcc()">重新检测</button>
+        </div>
+      </div>
       <div style="height:12px"></div>
       <div id="remoteWrap">
         <video id="remoteVideo" autoplay playsinline muted tabindex="0"></video>
@@ -238,6 +252,18 @@ h2{font-size:16px;margin:0 0 14px}
               <button type="button" class="cc-btn" onclick="remoteSendCombo(['Control','Meta','q'])">锁屏</button>
             </div>
             <div class="cc-note hidden" id="ccMacKeyNote">键位映射：Win→⌘ Command · Alt→⌥ Option · Ctrl→⌃ Control</div>
+          </div>
+          <div class="cc-sec hidden" id="ccTccSec">
+            <div class="cc-title"><span>Mac 系统权限（TCC）</span></div>
+            <div class="cc-grid" style="margin-bottom:6px">
+              <span class="cc-badge off" id="ccTccScreenBadge" style="text-align:center;padding:4px 6px">屏幕录制：待检测</span>
+              <span class="cc-badge off" id="ccTccAxBadge" style="text-align:center;padding:4px 6px">辅助功能：待检测</span>
+            </div>
+            <div class="cc-grid">
+              <button type="button" class="cc-btn" onclick="remoteOpenMacTcc('screen')">打开屏幕录制</button>
+              <button type="button" class="cc-btn" onclick="remoteOpenMacTcc('accessibility')">打开辅助功能</button>
+            </div>
+            <div class="cc-note">若无法看画面请开「屏幕录制」；若鼠标键盘点不动请开「辅助功能」，勾选 streamer-mac 即可。</div>
           </div>
           <div class="cc-sec">
             <div class="cc-title"><span>声音传输（WASAPI）</span><span class="cc-badge off" id="ccAudioBadge">已静音</span></div>

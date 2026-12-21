@@ -81,13 +81,99 @@ function remoteSyncCcUi(){
         : '实时同步被控端真实光标形状（箭头/工字/手型/拉伸）');
   }
   remoteUpdateLockBadge();
-  const selHost = $('remoteHost') ? $('remoteHost').value : '';
-  const hostObj = (status.hosts||[]).find(h=>h.name===selHost);
-  const isMac = hostObj && hostObj.os === 'macos';
+  const isMac = remoteIsMacHost();
   if($('ccShortcutsWin')) $('ccShortcutsWin').classList.toggle('hidden', !!isMac);
   if($('ccShortcutsMac')) $('ccShortcutsMac').classList.toggle('hidden', !isMac);
   if($('ccMacKeyNote')) $('ccMacKeyNote').classList.toggle('hidden', !isMac);
   if($('ccRestartExplorerBtn')) $('ccRestartExplorerBtn').classList.toggle('hidden', !!isMac);
+  if($('ccTccSec')) $('ccTccSec').classList.toggle('hidden', !isMac);
+  remoteRenderTccUi();
+}
+let remoteTcc = {screen: null, ax: null};
+function remoteIsMacHost(){
+  const selHost = $('remoteHost') ? $('remoteHost').value : '';
+  const hostObj = (typeof status !== 'undefined' && status && status.hosts || []).find(h=>h.name===selHost);
+  return !!(hostObj && hostObj.os === 'macos');
+}
+function remoteRenderTccUi(){
+  const isMac = remoteIsMacHost();
+  const bar = $('remoteTccBar'), guide = $('remoteTccGuide');
+  if(bar) bar.classList.toggle('hidden', !isMac);
+  if(!isMac){
+    if(guide) guide.classList.add('hidden');
+    return;
+  }
+  const setPill = (id, label, state, ccId) => {
+    const el = $(id), cc = $(ccId);
+    const txt = state === true ? label + '：已授权'
+      : (state === false ? label + '：未授权' : label + '：待检测');
+    const cls = state === true ? 'ok' : (state === false ? (label === '屏幕录制' ? 'err' : 'warn') : 'idle');
+    if(el){ el.textContent = txt; el.className = 'tcc-pill ' + cls; }
+    if(cc){ cc.textContent = txt; cc.className = 'cc-badge ' + (state === true ? '' : (state === false ? cls : 'off')); }
+  };
+  setPill('tccScreenBadge', '屏幕录制', remoteTcc.screen, 'ccTccScreenBadge');
+  setPill('tccAxBadge', '辅助功能', remoteTcc.ax, 'ccTccAxBadge');
+  if(!guide) return;
+  const gText = $('remoteTccGuideText'), openBtn = $('remoteTccOpenBtn'), retryBtn = $('remoteTccRetryBtn');
+  if(remoteTcc.screen === false){
+    guide.classList.remove('hidden');
+    guide.classList.add('err');
+    if(gText) gText.textContent = '这台 Mac 还没允许「屏幕录制」，所以暂时看不到画面。点下面按钮会直接打开被控 Mac 的「系统设置 → 隐私与安全性 → 屏幕录制」，勾选 streamer-mac 后点「我已勾选，重新连接」。';
+    if(openBtn) openBtn.textContent = '一键打开 Mac 屏幕录制设置';
+    if(retryBtn) retryBtn.textContent = '我已勾选，重新连接';
+  } else if(remoteTcc.ax === false){
+    guide.classList.remove('hidden');
+    guide.classList.remove('err');
+    if(gText) gText.textContent = '画面能正常看，但这台 Mac 还没允许「辅助功能」，所以鼠标和键盘暂时点不动。点下面按钮会直接打开被控 Mac 的「系统设置 → 隐私与安全性 → 辅助功能」，勾选 streamer-mac 后几秒内会自动恢复操控。';
+    if(openBtn) openBtn.textContent = '一键打开 Mac 辅助功能设置';
+    if(retryBtn) retryBtn.textContent = '重新检测权限';
+  } else {
+    guide.classList.add('hidden');
+  }
+}
+async function remoteOpenMacTcc(kind){
+  const target = kind || (remoteTcc.screen === false ? 'screen' : 'accessibility');
+  const pane = target === 'screen' ? 'Privacy_ScreenCapture' : 'Privacy_Accessibility';
+  const label = target === 'screen' ? '屏幕录制' : '辅助功能';
+  const cmd = 'open "x-apple.systempreferences:com.apple.preference.security?' + pane + '"';
+  if(remote && remote.p2pDc && remote.p2pDc.readyState === 'open'){
+    try{
+      remote.p2pDc.send(JSON.stringify({
+        type: 'action',
+        name: target === 'screen' ? 'open_tcc_screen_recording' : 'open_tcc_accessibility',
+      }));
+      toast('已在被控 Mac 上打开「' + label + '」设置页，请勾选 streamer-mac');
+      return;
+    }catch(_){}
+  }
+  const host = $('remoteHost') ? $('remoteHost').value : '';
+  if(host){
+    try{
+      await api('/admin/api/tool', {
+        name: 'ssh_exec',
+        host,
+        arguments: {command: cmd, shell: 'zsh', timeout_sec: 15},
+      });
+      toast('已在被控 Mac 上打开「' + label + '」设置页，请勾选 streamer-mac');
+      return;
+    }catch(_){}
+  }
+  try{
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      await navigator.clipboard.writeText(cmd);
+      toast('已复制打开命令到剪贴板，请在 Mac 终端粘贴运行');
+      return;
+    }
+  }catch(_){}
+  toast('请在 Mac 打开：系统设置 → 隐私与安全性 → ' + label);
+}
+function remoteRetryMacTcc(){
+  if(remote && remote.p2pDc && remote.p2pDc.readyState === 'open'){
+    remote.p2pDc.send(JSON.stringify({type:'action', name:'check_tcc'}));
+    toast('正在重新检测 Mac 权限…');
+  } else {
+    remoteStart();
+  }
 }
 function remoteToggleCc(){
   const cc = $('remoteCc'); if(!cc) return;
@@ -770,8 +856,12 @@ async function remoteStart(){
   catch(e){
     const msg = String(e && e.message || e);
     if(msg.includes('tcc_screen_recording')){
+      remoteTcc.screen = false;
+      remoteRenderTccUi();
       remoteStatus('启动失败：请在被控 Mac 的「系统设置 → 隐私与安全性 → 屏幕录制」中勾选 streamer-mac 后重试');
     } else if(msg.includes('tcc_accessibility')){
+      remoteTcc.ax = false;
+      remoteRenderTccUi();
       remoteStatus('启动失败：请在被控 Mac 的「系统设置 → 隐私与安全性 → 辅助功能」中勾选 streamer-mac 后重试');
     } else {
       remoteStatus('启动失败：'+msg);
@@ -779,6 +869,10 @@ async function remoteStart(){
     return;
   }
   finally{ startDone = true; clearInterval(progTimer); }
+  if(remoteIsMacHost()){
+    remoteTcc.screen = true;
+    remoteRenderTccUi();
+  }
   const chanTxt = (s.channel==='relay443'
     ? '443 中继（这台电脑网络只放行 443，已自动切换）' : '直连')+
     ' · '+remoteTierTxt(s)+
@@ -936,6 +1030,10 @@ async function remoteTryP2p(){
           remotePlayAdpcm(msg);
         } else if(msg && msg.type === 'monitors' && Array.isArray(msg.list)){
           remoteRenderMonitors(msg.list, msg.active || 0);
+        } else if(msg && msg.type === 'tcc'){
+          remoteTcc.screen = !!msg.screen_recording;
+          remoteTcc.ax = !!msg.accessibility;
+          remoteRenderTccUi();
         } else if(msg && msg.type === 'notice' && msg.message){
           if(msg.code === 'secure_desktop' || msg.message.includes('画面采集受阻')){
             cur.noticeCode = 'secure_desktop';
@@ -1098,6 +1196,16 @@ function remoteNorm(e){
           ny: Math.min(1, Math.max(0, (e.clientY-oy)/ch))};
 }
 (function(){
+  const rh = document.getElementById('remoteHost');
+  if(rh){
+    rh.addEventListener('change', ()=>{
+      remoteTcc = {screen: null, ax: null};
+      remoteSyncCcUi();
+    });
+    if(typeof MutationObserver !== 'undefined'){
+      new MutationObserver(()=>remoteSyncCcUi()).observe(rh, {childList: true});
+    }
+  }
   const v = document.getElementById('remoteVideo');
   if(!v) return;
   let lastMove = 0;

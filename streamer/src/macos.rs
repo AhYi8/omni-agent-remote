@@ -151,14 +151,39 @@ fn send_monitors_dc(p2p: &P2pHandle, displays: &[MacDisplayInfo], active_idx: us
     );
 }
 
+fn send_tcc_dc(p2p: &P2pHandle, screen_ok: bool, ax_ok: bool) {
+    p2p.send_dc_json(
+        serde_json::json!({
+            "type": "tcc",
+            "screen_recording": screen_ok,
+            "accessibility": ax_ok,
+        })
+        .to_string(),
+    );
+}
+
+fn open_tcc_pane(pane: &str) -> bool {
+    let url = match pane {
+        "screen" => "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+        "accessibility" => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        }
+        _ => "x-apple.systempreferences:com.apple.preference.security",
+    };
+    std::process::Command::new("/usr/bin/open")
+        .arg(url)
+        .spawn()
+        .is_ok()
+}
+
 pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
     let screen_ok = unsafe { mac_check_screen_recording() != 0 };
-    let ax_ok = unsafe { mac_check_accessibility() != 0 };
+    let mut ax_ok = unsafe { mac_check_accessibility() != 0 };
     if !screen_ok {
         status(serde_json::json!({
             "event": "error",
             "code": "tcc_screen_recording",
-            "message": "需要「屏幕录制」权限：请在 系统设置 -> 隐私与安全性 -> 屏幕录制 中勾选本程序后重连"
+            "message": "需要「屏幕录制」权限：请在 系统设置 -> 隐私与安全性 -> 屏幕录制 中勾选 streamer-mac 后重连"
         }));
         anyhow::bail!("missing screen recording permission");
     }
@@ -222,6 +247,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
     let mut last_keepalive = Instant::now();
     let mut last_clip = crate::clipboard::get_text().unwrap_or_default();
     let mut last_clip_poll = Instant::now();
+    let mut last_tcc_poll = Instant::now();
 
     loop {
         // 1. Drain stdin control commands
@@ -301,6 +327,18 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
         // 2. Drain P2P input and control channels
         if p2p.take_dc_opened() {
             send_monitors_dc(&p2p, &displays, active_idx);
+            ax_ok = unsafe { mac_check_accessibility() != 0 };
+            send_tcc_dc(&p2p, true, ax_ok);
+            if !ax_ok {
+                p2p.send_dc_json(
+                    serde_json::json!({
+                        "type": "notice",
+                        "code": "tcc_accessibility",
+                        "message": "提示：被控 Mac 尚未开启「辅助功能」权限，目前只能看画面，鼠标键盘点不动。请点上方按钮一键打开系统设置并勾选 streamer-mac。",
+                    })
+                    .to_string(),
+                );
+            }
         }
         if p2p.take_keyframe_request() {
             unsafe { mac_capture_force_idr(capture.0) };
@@ -361,6 +399,17 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                 P2pControl::Action { name } => match name.as_str() {
                     "lock_screen" => mac_input.lock_workstation(),
                     "release_mods" => mac_input.release_modifiers(),
+                    "open_tcc_accessibility" => {
+                        let _ = open_tcc_pane("accessibility");
+                    }
+                    "open_tcc_screen_recording" => {
+                        let _ = open_tcc_pane("screen");
+                    }
+                    "check_tcc" => {
+                        let scr = unsafe { mac_check_screen_recording() != 0 };
+                        ax_ok = unsafe { mac_check_accessibility() != 0 };
+                        send_tcc_dc(&p2p, scr, ax_ok);
+                    }
                     _ => {}
                 },
                 P2pControl::Privacy { .. } | P2pControl::Audio { .. } => {}
@@ -425,6 +474,26 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         serde_json::json!({
                             "type": "clipboard",
                             "text": txt,
+                        })
+                        .to_string(),
+                    );
+                }
+            }
+        }
+
+        // 4.5. Periodically re-check macOS Accessibility permission so badge auto-recovers
+        if p2p.is_connected() && last_tcc_poll.elapsed() > Duration::from_secs(3) {
+            last_tcc_poll = Instant::now();
+            let now_ax = unsafe { mac_check_accessibility() != 0 };
+            if now_ax != ax_ok {
+                ax_ok = now_ax;
+                send_tcc_dc(&p2p, true, ax_ok);
+                if ax_ok {
+                    p2p.send_dc_json(
+                        serde_json::json!({
+                            "type": "notice",
+                            "code": "tcc_ok",
+                            "message": "「辅助功能」权限已生效，现在可以直接用鼠标键盘操控了！",
                         })
                         .to_string(),
                     );

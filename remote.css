@@ -47,3 +47,17 @@ background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);color:#e
 #remoteCc .cc-note{margin-top:6px;font-size:11px;line-height:1.45;color:#9aa6be}
 #remoteCc .cc-badge{font-size:10px;padding:1px 6px;border-radius:999px;background:rgba(94,227,154,.16);color:#5ee39a}
 #remoteCc .cc-badge.off{background:rgba(255,255,255,.1);color:#aeb8cc}
+#remoteCc .cc-badge.warn{background:rgba(255,196,94,.18);color:#ffc45e}
+#remoteCc .cc-badge.err{background:rgba(255,122,114,.2);color:#ff7a72}
+.tcc-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px;font-size:12px}
+.tcc-label{color:var(--muted);font-weight:600}
+.tcc-pill{display:inline-flex;align-items:center;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:600}
+.tcc-pill.ok{background:rgba(94,227,154,.16);color:#5ee39a}
+.tcc-pill.warn{background:rgba(255,196,94,.18);color:#ffc45e}
+.tcc-pill.err{background:rgba(255,122,114,.2);color:#ff7a72}
+.tcc-pill.idle{background:rgba(255,255,255,.08);color:var(--muted)}
+.tcc-mini-btn{padding:3px 9px;font-size:11px}
+.tcc-guide{margin-top:8px;padding:10px 12px;border-radius:10px;border:1px solid rgba(255,196,94,.38);
+background:rgba(255,196,94,.08);color:#f3e6c8;font-size:12.5px;line-height:1.55}
+.tcc-guide.err{border-color:rgba(255,122,114,.45);background:rgba(255,122,114,.1);color:#ffd8d5}
+.tcc-guide-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
