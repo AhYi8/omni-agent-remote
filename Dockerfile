@@ -47,9 +47,9 @@ PYEOF
 # Optional native streamer.exe (built by build-streamer.yml from
 # streamer/; scrap/hwcodec reused from RustDesk). Supply a pinned
 # release asset at image build; without it clients use ffmpeg.
-ARG STREAMER_EXE_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-v0.1.34/streamer.exe"
-ARG STREAMER_EXE_SHA256="054b04c5a8d6c48c3e3a5dbfebb91a8b0696a001b987806e6cfbd4b5ed72f8db"
-ARG STREAMER_VERSION="0.1.34"
+ARG STREAMER_EXE_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-v0.1.38/streamer.exe"
+ARG STREAMER_EXE_SHA256="5ff5c5a36affaa6ad25cdaa2eda9b09a38db136d1f1c25f427178c7d1f091641"
+ARG STREAMER_VERSION="0.1.38"
 ENV STREAMER_EXE_URL=$STREAMER_EXE_URL STREAMER_EXE_SHA256=$STREAMER_EXE_SHA256 STREAMER_VERSION=$STREAMER_VERSION
 RUN python3 - <<'PYEOF'
 import hashlib, os, pathlib, urllib.request
