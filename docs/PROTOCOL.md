@@ -153,3 +153,35 @@ JumpServer 思路；前端 xterm.js 本地打包（`vendor/xterm.js`，不走 CD
 - 静态文件：`GET /static/terminal.js`、`/static/xterm.js`、
   `/static/xterm.css`、`/static/xterm-addon-fit.js` 白名单伺服，
   `admin.html` 以 `?v=<gateway_version>` 引用。
+
+### 6.1 终端 P2P 直连（浏览器 ↔ 客户端 DataChannel，网关只信令）
+
+回显延迟优化：终端字节流可绕过网关中转，浏览器与设备 agent 建
+WebRTC DataChannel 直连（同远控 P2P 的 Vanilla ICE：浏览器 STUN
+收集后一次性 Offer，设备侧 host + STUN srflx 候选内嵌 Answer，
+无 Trickle）。打洞失败/断开自动回退 6 节中转，界面标明直连/中转。
+
+- 信令：`term_ready` 带 `session_id`；浏览器
+  `POST /admin/api/terminal/webrtc_offer`（管理员 Cookie +
+  `X-Admin-CSRF`，体 `{"session_id","sdp"}`，sdp ≤65536）→ 网关校验
+  会话存活后以设备 WS `req` 方法 `term_webrtc_offer`
+  （`session_id`/`sdp`，超时 20s）转发 → 客户端 `res`
+  `{"ok":true,"sdp":answer}` 或 `{"ok":false,"error":...}`。
+  审计记 `terminal_p2p`（设备/IP/通道结果），`terminal_close`
+  带最终通道，不记内容。终端权限位不变。
+- DataChannel：名称固定 `"terminal"`，有序可靠，**二进制帧即终端
+  原始字节**（浏览器→设备为输入，设备→浏览器为 PTY 输出，单帧
+  ≤16KiB 分片）。resize/关闭仍走中转 WS。切换规则：DC 打开后
+  输入输出切直连，DC 关闭后切回中转；同一时刻输出只走一条路
+  （agent 侧原子切换），不重复不丢序（切换瞬间在途帧除外）。
+- 设备侧实现：`termrtc` 小型 Rust 组件（`termrtc/`，str0m 0.26
+  与 streamer P2P 同栈同版本，ICE 收集逻辑同源），一进程一会话，
+  agent 以 stdin/stdout JSON 行驱动（`offer`/`data`/`close` →
+  `answer`/`open`/`data`/`state`/`closed`/`error`，data 为 base64）。
+  agent 仍独占 PTY，helper 只搬字节。组件像 streamer 一样经
+  manifest 预下载+sha256 校验（`termrtc_version`、
+  `termrtc_<os>_<arch>`/`_sha256` 字段，只增不改名）；无对应平台
+  组件时信令直接失败、保持中转。
+- 平台进度：一期 Linux amd64（agents 容器）+ agent.py 通用接线
+  （macOS 组件待构建发布后自动生效）；Windows agent.ps1 接线与
+  组件为二期。

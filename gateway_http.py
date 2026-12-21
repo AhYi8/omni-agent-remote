@@ -262,6 +262,42 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                         if (vendor / "streamer-mac-x86_64").is_file()
                         else ""),
                     "streamer_mac_x86_64_sha256": _sha(vendor / "streamer-mac-x86_64"),
+                    # Terminal P2P helper (termrtc): agent pre-downloads
+                    # like streamer-mac; absent asset = relay only.
+                    "termrtc_version": (
+                        (vendor / "termrtc-version.txt").read_text().strip()
+                        if (vendor / "termrtc-version.txt").is_file()
+                        else ""),
+                    "termrtc_linux_amd64": (
+                        "termrtc-linux-amd64"
+                        if (vendor / "termrtc-linux-amd64").is_file()
+                        else ""),
+                    "termrtc_linux_amd64_sha256": _sha(
+                        vendor / "termrtc-linux-amd64"),
+                    "termrtc_linux_arm64": (
+                        "termrtc-linux-arm64"
+                        if (vendor / "termrtc-linux-arm64").is_file()
+                        else ""),
+                    "termrtc_linux_arm64_sha256": _sha(
+                        vendor / "termrtc-linux-arm64"),
+                    "termrtc_macos_arm64": (
+                        "termrtc-macos-arm64"
+                        if (vendor / "termrtc-macos-arm64").is_file()
+                        else ""),
+                    "termrtc_macos_arm64_sha256": _sha(
+                        vendor / "termrtc-macos-arm64"),
+                    "termrtc_macos_x86_64": (
+                        "termrtc-macos-x86_64"
+                        if (vendor / "termrtc-macos-x86_64").is_file()
+                        else ""),
+                    "termrtc_macos_x86_64_sha256": _sha(
+                        vendor / "termrtc-macos-x86_64"),
+                    "termrtc_windows_amd64": (
+                        "termrtc-windows-amd64.exe"
+                        if (vendor / "termrtc-windows-amd64.exe").is_file()
+                        else ""),
+                    "termrtc_windows_amd64_sha256": _sha(
+                        vendor / "termrtc-windows-amd64.exe"),
                 })
             elif path == "/update.ps1":
                 proto = self.headers.get("X-Forwarded-Proto", "https")

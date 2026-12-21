@@ -23,7 +23,7 @@ import urllib.error
 from pathlib import Path
 from urllib.parse import urlparse, quote
 
-CLIENT_VERSION = "0.2.4"
+CLIENT_VERSION = "0.2.5"
 IS_LINUX = sys.platform.startswith("linux")
 OS_NAME = "linux" if IS_LINUX else "macos"
 BASE_DIR = (Path.home() / ".local" / "share" / "McpGatewayAgent") if IS_LINUX else (
@@ -972,7 +972,8 @@ def term_open(params):
         [shell, "-l"], stdin=slave, stdout=slave, stderr=slave,
         start_new_session=True, env=env, cwd=str(Path.home()))
     os.close(slave)
-    sess = {"proc": proc, "master": master}
+    sess = {"proc": proc, "master": master, "rtc": None,
+            "rtc_open": False, "rtc_lock": threading.Lock()}
     with _term_lock:
         _term_sessions[session_id] = sess
     log(f"terminal opened {session_id} shell={shell}")
@@ -986,9 +987,10 @@ def term_open(params):
                     break
                 if not data:
                     break
-                _term_send({"type": "term_data",
-                            "session_id": session_id,
-                            "data": base64.b64encode(data).decode()})
+                if not _term_rtc_send(sess, data):
+                    _term_send({"type": "term_data",
+                                "session_id": session_id,
+                                "data": base64.b64encode(data).decode()})
         finally:
             code = None
             try:
@@ -1001,6 +1003,7 @@ def term_open(params):
                 os.close(master)
             except Exception:
                 pass
+            _term_rtc_stop(sess)
             _term_send({"type": "term_exit", "session_id": session_id,
                         "code": code})
             log(f"terminal closed {session_id} code={code}")
@@ -1045,10 +1048,11 @@ def term_close(msg):
     sess = _term_sessions.get(str(msg.get("session_id") or ""))
     if not sess:
         return
-    try:
-        os.close(sess["master"])
-    except OSError:
-        pass
+    _term_rtc_stop(sess)
+    # Do not close master here: the reader thread owns it and closes
+    # it in its finally; a double close can hit a reused fd (helper
+    # pipes) and break unrelated I/O. SIGHUP ends the shell, the
+    # reader then sees EOF and cleans up.
     try:
         os.killpg(os.getpgid(sess["proc"].pid), 1)  # SIGHUP: interactive shells ignore SIGTERM
     except Exception:
@@ -1062,6 +1066,7 @@ def term_close_all():
     with _term_lock:
         sessions = list(_term_sessions.values())
     for sess in sessions:
+        _term_rtc_stop(sess)
         try:
             os.killpg(os.getpgid(sess["proc"].pid), 1)  # SIGHUP: interactive shells ignore SIGTERM
         except Exception:
@@ -1069,6 +1074,169 @@ def term_close_all():
                 sess["proc"].terminate()
             except Exception:
                 pass
+
+
+# --- web terminal P2P (termrtc helper) -------------------------------------
+# Browser <-> this agent direct WebRTC DataChannel for terminal bytes,
+# so keystroke echo skips the gateway round trips. The helper binary
+# (termrtc, str0m like streamer P2P) is pre-downloaded from the gateway
+# like streamer-mac; any failure leaves the relay path untouched.
+
+def _termrtc_asset():
+    m = platform.machine().lower()
+    arch = "arm64" if m in ("arm64", "aarch64") else "amd64"
+    if IS_LINUX:
+        return f"termrtc_linux_{arch}", "termrtc"
+    return f"termrtc_macos_{'arm64' if arch == 'arm64' else 'x86_64'}", "termrtc"
+
+
+def _ensure_termrtc(downloads_base=""):
+    base = _downloads_base(downloads_base)
+    asset_key, exe_name = _termrtc_asset()
+    exe = BASE_DIR / exe_name
+    manifest = None
+    try:
+        with urllib.request.urlopen(base + "/downloads/manifest.json",
+                                    timeout=20) as r:
+            manifest = json.loads(r.read())
+    except Exception as e:
+        log(f"termrtc manifest check failed: {e}")
+    if manifest:
+        asset_name = manifest.get(asset_key) or ""
+        remote_sha = (manifest.get(asset_key + "_sha256") or "").lower()
+        if asset_name and (not exe.is_file() or
+                           (remote_sha and
+                            _file_sha256(exe).lower() != remote_sha)):
+            tmp = BASE_DIR / f"{exe_name}.download"
+            urllib.request.urlretrieve(f"{base}/downloads/{asset_name}",
+                                       str(tmp))
+            if remote_sha and _file_sha256(tmp).lower() != remote_sha:
+                tmp.unlink(missing_ok=True)
+                raise RuntimeError("termrtc sha256 mismatch")
+            tmp.replace(exe)
+            os.chmod(exe, 0o755)
+            if not IS_LINUX:
+                subprocess.run(["xattr", "-dr", "com.apple.quarantine",
+                                str(exe)], capture_output=True)
+            log(f"termrtc updated ({manifest.get('termrtc_version')})")
+    if not exe.is_file():
+        raise RuntimeError("termrtc helper not available for this platform")
+    return exe
+
+
+def _term_rtc_send(sess, data):
+    """PTY output via DataChannel if open; False -> caller uses relay."""
+    with sess["rtc_lock"]:
+        proc = sess.get("rtc")
+        if not proc or not sess.get("rtc_open"):
+            return False
+        try:
+            line = json.dumps({
+                "cmd": "data",
+                "data": base64.b64encode(data).decode()}) + "\n"
+            proc.stdin.write(line.encode())
+            proc.stdin.flush()
+            return True
+        except Exception:
+            sess["rtc_open"] = False
+            return False
+
+
+def _term_rtc_stop(sess):
+    with sess["rtc_lock"]:
+        proc = sess.pop("rtc", None)
+        sess["rtc_open"] = False
+    if proc:
+        try:
+            proc.stdin.write(b'{"cmd":"close"}\n')
+            proc.stdin.flush()
+        except Exception:
+            pass
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+
+def term_webrtc_offer(params):
+    session_id = str(params.get("session_id") or "")
+    sdp = str(params.get("sdp") or "")
+    sess = _term_sessions.get(session_id)
+    if not sess:
+        return {"ok": False, "error": "terminal session not found"}
+    if not sdp or len(sdp) > 65536:
+        return {"ok": False, "error": "bad sdp"}
+    try:
+        exe = _ensure_termrtc(str(params.get("downloads_base") or ""))
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+    _term_rtc_stop(sess)
+    proc = subprocess.Popen(
+        [str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL)
+    answer = {}
+    answered = threading.Event()
+
+    def rtc_reader():
+        try:
+            for raw in proc.stdout:
+                try:
+                    ev = json.loads(raw.decode(errors="ignore"))
+                except Exception:
+                    continue
+                kind = ev.get("event")
+                if kind == "answer":
+                    answer["sdp"] = ev.get("sdp") or ""
+                    answered.set()
+                elif kind == "error":
+                    answer["error"] = ev.get("error") or "termrtc error"
+                    answered.set()
+                elif kind == "open":
+                    with sess["rtc_lock"]:
+                        if sess.get("rtc") is proc:
+                            sess["rtc_open"] = True
+                    log(f"terminal p2p open {session_id}")
+                elif kind == "data":
+                    try:
+                        data = base64.b64decode(ev.get("data") or "")
+                    except Exception:
+                        continue
+                    if 0 < len(data) <= 64 * 1024:
+                        try:
+                            os.write(sess["master"], data)
+                        except OSError:
+                            pass
+                elif kind in ("state", "closed"):
+                    if ev.get("state") == "disconnected" or kind == "closed":
+                        with sess["rtc_lock"]:
+                            if sess.get("rtc") is proc:
+                                sess["rtc_open"] = False
+                        log(f"terminal p2p closed {session_id}")
+        except Exception:
+            pass
+        finally:
+            answered.set()
+            with sess["rtc_lock"]:
+                if sess.get("rtc") is proc:
+                    sess["rtc_open"] = False
+
+    with sess["rtc_lock"]:
+        sess["rtc"] = proc
+        sess["rtc_open"] = False
+    threading.Thread(target=rtc_reader, daemon=True).start()
+    try:
+        proc.stdin.write((json.dumps({"cmd": "offer", "sdp": sdp})
+                          + "\n").encode())
+        proc.stdin.flush()
+    except Exception as e:
+        _term_rtc_stop(sess)
+        return {"ok": False, "error": f"termrtc write failed: {e}"}
+    if not answered.wait(timeout=12) or not answer.get("sdp"):
+        _term_rtc_stop(sess)
+        return {"ok": False,
+                "error": answer.get("error") or "termrtc answer timed out"}
+    return {"ok": True, "sdp": answer["sdp"]}
+
 
 # --- RPC dispatch --------------------------------------------------------------
 
@@ -1147,6 +1315,8 @@ def handle(method, params):
         return webrtc_offer(params)
     if method == "term_open":
         return term_open(params)
+    if method == "term_webrtc_offer":
+        return term_webrtc_offer(params)
     raise RuntimeError(f"unknown method {method}")
 
 

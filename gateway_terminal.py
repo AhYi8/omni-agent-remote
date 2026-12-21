@@ -80,6 +80,7 @@ class TerminalSession:
         self.created = time.time()
         self.last_input = time.time()
         self.closed = False
+        self.channel = "relay"  # relay | p2p-signaled
         self._drop_notified = False
         # Agent-loop thread must never block on a slow browser: it also
         # carries RPC responses and heartbeats for the whole device.

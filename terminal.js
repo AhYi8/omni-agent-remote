@@ -1,5 +1,7 @@
-/* Web terminal page: xterm.js (vendored, no CDN) over the admin
-   WebSocket to the gateway, which forwards to the agent PTY.
+/* Web terminal page: xterm.js (vendored, no CDN). Bytes start on the
+   admin WebSocket relay via the gateway, then upgrade in place to a
+   direct WebRTC DataChannel to the agent (termrtc helper) when NAT
+   allows; any failure keeps the relay. Gateway only signals.
    Session-management shape inspired by Termix: device picker on top,
    one tab per live terminal. */
 (function () {
@@ -34,6 +36,19 @@
     if (cur && hosts.some(function (h) { return h.name === cur; })) sel.value = cur;
   }
 
+  function channelText(s) {
+    if (s.p2p) {
+      return '直连' + (s.rttMs != null
+        ? '（延迟约 ' + Math.round(s.rttMs) + ' 毫秒）' : '');
+    }
+    return '中转';
+  }
+  function refreshInfo(s) {
+    if (!s || s.id !== activeId) return;
+    $('termInfo').textContent = '已连接 ' + s.device + ' · ' +
+      channelText(s) + '，直接打字就行；复制：选中即复制，粘贴：Ctrl+V';
+  }
+
   function activate(id) {
     activeId = id;
     sessions.forEach(function (s) {
@@ -42,6 +57,7 @@
     });
     var s = sessions.find(function (x) { return x.id === id; });
     if (s) {
+      refreshInfo(s);
       setTimeout(function () {
         try { s.fit.fit(); } catch (e) {}
         s.term.focus();
@@ -50,6 +66,8 @@
   }
 
   function closeSession(s, silent) {
+    if (s.pc) { try { s.pc.close(); } catch (e) {} s.pc = null; }
+    s.p2p = false; s.dc = null;
     if (s.ws && s.ws.readyState === WebSocket.OPEN) {
       try { s.ws.send(JSON.stringify({ type: 'term_close' })); } catch (e) {}
       try { s.ws.close(); } catch (e) {}
@@ -99,7 +117,8 @@
       '/admin/api/terminal/ws?device=' + encodeURIComponent(device) +
       '&csrf=' + encodeURIComponent(csrf || ''));
     var s = { id: id, device: device, term: term, fit: fit, ws: ws,
-              el: el, tabEl: tabEl };
+              el: el, tabEl: tabEl, pc: null, dc: null, p2p: false,
+              rttMs: null, sessionId: null };
     sessions.push(s);
     tabEl.onclick = function (ev) {
       if (ev.target.tagName === 'I') { closeSession(s); return; }
@@ -118,8 +137,9 @@
       if (msg.type === 'term_data') {
         term.write(b64decodeToBytes(msg.data));
       } else if (msg.type === 'term_ready') {
-        $('termInfo').textContent = '已连接 ' + device +
-          '，直接打字就行；复制：选中即复制，粘贴：Ctrl+V';
+        s.sessionId = msg.session_id || null;
+        refreshInfo(s);
+        tryP2p(s);
       } else if (msg.type === 'term_notice') {
         term.writeln('\r\n[提示] ' + msg.message);
       } else if (msg.type === 'term_exit') {
@@ -137,6 +157,12 @@
       }
     };
     term.onData(function (data) {
+      if (s.p2p && s.dc && s.dc.readyState === 'open') {
+        try {
+          s.dc.send(new TextEncoder().encode(data));
+          return;
+        } catch (e) { /* fall through to relay */ }
+      }
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'term_input',
                                  data: b64encode(data) }));
@@ -152,6 +178,95 @@
       var sel = term.getSelection();
       if (sel) navigator.clipboard.writeText(sel).catch(function () {});
     });
+  }
+
+  async function tryP2p(s) {
+    if (!s.sessionId || typeof RTCPeerConnection === 'undefined' ||
+        typeof api === 'undefined') return;
+    try {
+      var pc = new RTCPeerConnection({
+        iceServers: [
+          { urls: 'stun:stun.cloudflare.com:3478' },
+          { urls: 'stun:stun.l.google.com:19302' }
+        ]
+      });
+      s.pc = pc;
+      var dc = pc.createDataChannel('terminal', { ordered: true });
+      dc.binaryType = 'arraybuffer';
+      dc.onopen = function () {
+        if (sessions.indexOf(s) < 0) return;
+        s.dc = dc;
+        s.p2p = true;
+        refreshInfo(s);
+        updateRtt(s);
+      };
+      dc.onmessage = function (ev) {
+        if (ev.data instanceof ArrayBuffer) {
+          s.term.write(new Uint8Array(ev.data));
+        } else if (typeof ev.data === 'string') {
+          s.term.write(ev.data);
+        }
+      };
+      var dropToRelay = function () {
+        if (s.p2p) {
+          s.p2p = false;
+          s.dc = null;
+          s.rttMs = null;
+          refreshInfo(s);
+        }
+      };
+      dc.onclose = dropToRelay;
+      pc.onconnectionstatechange = function () {
+        if (pc.connectionState === 'failed' ||
+            pc.connectionState === 'disconnected' ||
+            pc.connectionState === 'closed') dropToRelay();
+      };
+      var offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await new Promise(function (resolve) {
+        if (pc.iceGatheringState === 'complete') return resolve();
+        var t = setTimeout(resolve, 2500);
+        pc.onicegatheringstatechange = function () {
+          if (pc.iceGatheringState === 'complete') {
+            clearTimeout(t); resolve();
+          }
+        };
+      });
+      if (sessions.indexOf(s) < 0) { pc.close(); return; }
+      var res = await api('/admin/api/terminal/webrtc_offer', {
+        session_id: s.sessionId,
+        sdp: pc.localDescription.sdp
+      });
+      if (!res.sdp) throw new Error('no answer');
+      await pc.setRemoteDescription({ type: 'answer', sdp: res.sdp });
+      // Give ICE a bounded window; relay keeps working meanwhile.
+      setTimeout(function () {
+        if (!s.p2p && s.pc === pc) {
+          try { pc.close(); } catch (e) {}
+          if (s.pc === pc) s.pc = null;
+        }
+      }, 10000);
+    } catch (e) {
+      // Non-fatal: stay on relay, label already says 中转.
+      if (s.pc) { try { s.pc.close(); } catch (err) {} s.pc = null; }
+      s.p2p = false;
+      refreshInfo(s);
+    }
+  }
+
+  async function updateRtt(s) {
+    if (!s.pc || !s.p2p) return;
+    try {
+      var stats = await s.pc.getStats();
+      stats.forEach(function (r) {
+        if (r.type === 'candidate-pair' && r.state === 'succeeded' &&
+            r.currentRoundTripTime != null) {
+          s.rttMs = r.currentRoundTripTime * 1000;
+        }
+      });
+      refreshInfo(s);
+    } catch (e) {}
+    if (s.p2p) setTimeout(function () { updateRtt(s); }, 5000);
   }
 
   window.termOpen = openTerminal;
