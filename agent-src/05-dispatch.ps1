@@ -213,6 +213,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32.SafeHandles;
 
 namespace McpGw {
 public class ConPtySession {
@@ -320,8 +321,8 @@ public class ConPtySession {
         } finally {
             Marshal.FreeHGlobal(attrList);
         }
-        inputStream = new FileStream(inputWrite, FileAccess.Write);
-        FileStream outputStream = new FileStream(outputRead, FileAccess.Read);
+        inputStream = new FileStream(new SafeFileHandle(inputWrite, true), FileAccess.Write);
+        FileStream outputStream = new FileStream(new SafeFileHandle(outputRead, true), FileAccess.Read);
         Thread reader = new Thread(() => {
             byte[] buf = new byte[32768];
             try {
