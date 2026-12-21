@@ -238,10 +238,15 @@ class HostRegistry:
             self._save(self.cfg.enroll_file, kept)
             return found
 
-    def register_host(self, name, hostname, username):
+    @staticmethod
+    def clean_name(name):
+        """Same sanitization register_host applies to device names."""
         base = "".join(c if c.isalnum() or c in "-_" else "-"
-                       for c in (name or hostname or "pc").strip().lower())
-        base = base.strip("-") or "pc"
+                       for c in (name or "").strip().lower())
+        return base.strip("-")
+
+    def register_host(self, name, hostname, username):
+        base = self.clean_name(name or hostname) or "pc"
         with self.lock:
             records = self.hosts()
             taken = {h["name"] for h in records}
@@ -376,6 +381,46 @@ class HostRegistry:
             except Exception as e:
                 log(f"webhook failed: {e}")
         threading.Thread(target=send, daemon=True).start()
+
+    def rename(self, old_name, new_name):
+        """Rename a device, updating every name-based reference.
+
+        Returns (ok, cleaned_new_name, error). References updated:
+        hosts record, default_device setting, token "host" bindings.
+        The live connection (keyed by host_id) is untouched; its
+        in-memory record name is refreshed so logs/errors use the
+        new name immediately.
+        """
+        cleaned = self.clean_name(new_name)
+        if not cleaned:
+            return False, "", "新名字不合法：只能用字母、数字、- 和 _"
+        with self.lock:
+            records = self.hosts()
+            target = next((h for h in records
+                           if h["name"] == old_name), None)
+            if target is None:
+                return False, "", "未知设备"
+            if cleaned == old_name:
+                return True, cleaned, ""
+            if any(h["name"] == cleaned for h in records):
+                return False, "", f"已经有设备叫「{cleaned}」了"
+            target["name"] = cleaned
+            self._save(self.cfg.hosts_file, records)
+            agent = self.online.get(target["id"])
+            if agent is not None:
+                agent.record["name"] = cleaned
+        if self.default_device() == old_name:
+            self.set_default_device(cleaned)
+        with STATE_LOCK:
+            tokens = self.cfg.tokens()
+            changed = False
+            for t in tokens:
+                if t.get("host") == old_name:
+                    t["host"] = cleaned
+                    changed = True
+            if changed:
+                atomic_write_json(self.cfg.tokens_file, tokens)
+        return True, cleaned, ""
 
     def set_disabled(self, name, disabled):
         with self.lock:

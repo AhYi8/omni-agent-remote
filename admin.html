@@ -690,7 +690,8 @@ function renderHosts(){
       <td>${h.disabled?'<span class="dot bad"></span>已停用':(h.online?'<span class="dot ok"></span>在线':'<span class="dot bad"></span>离线')}</td>
       <td>${esc(h.hostname)}<br><span class="muted">${esc(h.username)}</span></td>
       <td>${esc(fmtTime(h.created))}</td>
-      <td><button class="ghost" onclick="openHostCfg(${esc(JSON.stringify(h.name))})">配置</button>
+      <td><button class="ghost" onclick="renameHost(${esc(JSON.stringify(h.name))})">改名</button>
+      <button class="ghost" onclick="openHostCfg(${esc(JSON.stringify(h.name))})">配置</button>
       <button class="ghost" onclick="updateHost(${esc(JSON.stringify(h.name))})">更新</button>
       <button class="ghost" onclick="toggleHost(${esc(JSON.stringify(h.name))},${h.disabled?'false':'true'})">${h.disabled?'启用':'停用'}</button>
       <button class="danger" onclick="revokeHost(${esc(JSON.stringify(h.name))})">吊销</button></td></tr>`).join('')+'</table>';
@@ -739,6 +740,17 @@ async function updateHost(name){
     const r = await api('/admin/api/hosts/update',{name});
     toast('更新结果：'+JSON.stringify(r.result||{}));
     setTimeout(loadStatus, 3000);
+  }catch(e){ toast(e.message); }
+}
+async function renameHost(name){
+  const input = prompt('给电脑「'+name+'」改个新名字（只能用字母、数字、- 和 _）：', name);
+  if(input===null) return;
+  const newName = input.trim();
+  if(!newName || newName===name) return;
+  try{
+    const r = await api('/admin/api/hosts/rename',{name, new_name:newName});
+    toast('已改名为 '+r.name+'，默认设备和钥匙绑定都跟着更新了');
+    loadStatus();
   }catch(e){ toast(e.message); }
 }
 async function toggleHost(name, disabled){
