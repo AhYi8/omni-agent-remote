@@ -26,6 +26,7 @@ struct MacDisplayInfo {
 }
 
 extern "C" {
+    fn mac_init_app();
     fn mac_check_screen_recording() -> i32;
     fn mac_check_accessibility() -> i32;
     fn mac_list_displays(out_buf: *mut MacDisplayInfo, max_count: i32) -> i32;
@@ -177,6 +178,7 @@ fn open_tcc_pane(pane: &str) -> bool {
 }
 
 pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
+    unsafe { mac_init_app() };
     let screen_ok = unsafe { mac_check_screen_recording() != 0 };
     let mut ax_ok = unsafe { mac_check_accessibility() != 0 };
     if !screen_ok {

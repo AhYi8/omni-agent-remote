@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -6,6 +7,8 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <dispatch/dispatch.h>
+#import <dlfcn.h>
+#import <os/lock.h>
 #import <stdint.h>
 #import <string.h>
 
@@ -227,6 +230,110 @@ static void vt_output_callback(
 @end
 
 // --- C ABI exported to Rust --------------------------------------------------
+
+typedef int (*CGSSeedFn)(void);
+static NSArray<NSArray *> *gCursorTable = nil;
+static CGSSeedFn gCursorSeedFn = NULL;
+static os_unfair_lock gCursorLock = OS_UNFAIR_LOCK_INIT;
+static int gLastCursorSeed = -1;
+static int32_t gLastCursorId = 0;
+
+void mac_init_app(void) {
+    @autoreleasepool {
+        static dispatch_once_t onceToken;
+        dispatch_once(&onceToken, ^{
+            [NSApplication sharedApplication];
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+            gCursorSeedFn = (CGSSeedFn)dlsym(RTLD_DEFAULT, "CGSCurrentCursorSeed");
+
+            NSMutableArray<NSArray *> *list = [NSMutableArray array];
+            void (^add)(int32_t, NSCursor *) = ^(int32_t code, NSCursor *c) {
+                if (!c) return;
+                NSData *d = c.image.TIFFRepresentation;
+                if (d.length > 0) {
+                    [list addObject:@[@(code), d]];
+                }
+            };
+            add(0, [NSCursor arrowCursor]);
+            add(1, [NSCursor IBeamCursor]);
+            add(2, [NSCursor pointingHandCursor]);
+            add(3, [NSCursor crosshairCursor]);
+            add(4, [NSCursor resizeLeftRightCursor]);
+            add(4, [NSCursor resizeLeftCursor]);
+            add(4, [NSCursor resizeRightCursor]);
+            add(5, [NSCursor resizeUpDownCursor]);
+            add(5, [NSCursor resizeUpCursor]);
+            add(5, [NSCursor resizeDownCursor]);
+            add(8, [NSCursor operationNotAllowedCursor]);
+            add(9, [NSCursor openHandCursor]);
+            add(10, [NSCursor closedHandCursor]);
+            add(11, [NSCursor dragCopyCursor]);
+            add(17, [NSCursor IBeamCursorForVerticalLayout]);
+            add(18, [NSCursor contextualMenuCursor]);
+            add(19, [NSCursor dragLinkCursor]);
+            if (@available(macOS 15.0, *)) {
+                add(6, [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionTopLeft
+                                                  inDirections:NSCursorFrameResizeDirectionsAll]);
+                add(6, [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionBottomRight
+                                                  inDirections:NSCursorFrameResizeDirectionsAll]);
+                add(7, [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionTopRight
+                                                  inDirections:NSCursorFrameResizeDirectionsAll]);
+                add(7, [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionBottomLeft
+                                                  inDirections:NSCursorFrameResizeDirectionsAll]);
+                add(4, [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionLeft
+                                                  inDirections:NSCursorFrameResizeDirectionsAll]);
+                add(4, [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionRight
+                                                  inDirections:NSCursorFrameResizeDirectionsAll]);
+                add(5, [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionTop
+                                                  inDirections:NSCursorFrameResizeDirectionsAll]);
+                add(5, [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionBottom
+                                                  inDirections:NSCursorFrameResizeDirectionsAll]);
+                add(13, [NSCursor columnResizeCursor]);
+                add(14, [NSCursor rowResizeCursor]);
+                add(15, [NSCursor zoomInCursor]);
+                add(16, [NSCursor zoomOutCursor]);
+            }
+            gCursorTable = [list copy];
+        });
+    }
+}
+
+int32_t mac_current_cursor_shape_id(void) {
+    os_unfair_lock_lock(&gCursorLock);
+    if (gCursorSeedFn) {
+        int seed = gCursorSeedFn();
+        if (seed == gLastCursorSeed) {
+            int32_t cached = gLastCursorId;
+            os_unfair_lock_unlock(&gCursorLock);
+            return cached;
+        }
+        gLastCursorSeed = seed;
+    }
+    os_unfair_lock_unlock(&gCursorLock);
+
+    int32_t result = 0;
+    @autoreleasepool {
+        NSArray<NSArray *> *table = gCursorTable;
+        if (table.count > 0) {
+            NSCursor *cur = [NSCursor currentSystemCursor];
+            NSData *curData = cur ? cur.image.TIFFRepresentation : nil;
+            if (curData.length > 0) {
+                for (NSArray *row in table) {
+                    NSData *refData = row[1];
+                    if (refData.length == curData.length && [curData isEqualToData:refData]) {
+                        result = [row[0] intValue];
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    os_unfair_lock_lock(&gCursorLock);
+    gLastCursorId = result;
+    os_unfair_lock_unlock(&gCursorLock);
+    return result;
+}
 
 int32_t mac_check_screen_recording(void) {
     if (@available(macOS 10.15, *)) {

@@ -84,8 +84,63 @@ mod imp {
 #[cfg(target_os = "windows")]
 pub use imp::current_cursor_shape;
 
-#[cfg(not(target_os = "windows"))]
+/// Map macOS bridge cursor shape IDs to CSS cursor names.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn cursor_shape_from_id(id: i32) -> &'static str {
+    match id {
+        1 => "text",
+        2 => "pointer",
+        3 => "crosshair",
+        4 => "ew-resize",
+        5 => "ns-resize",
+        6 => "nwse-resize",
+        7 => "nesw-resize",
+        8 => "not-allowed",
+        9 => "grab",
+        10 => "grabbing",
+        11 => "copy",
+        12 => "wait",
+        13 => "col-resize",
+        14 => "row-resize",
+        15 => "zoom-in",
+        16 => "zoom-out",
+        17 => "vertical-text",
+        18 => "context-menu",
+        19 => "alias",
+        _ => "default",
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn current_cursor_shape() -> &'static str {
+    extern "C" {
+        fn mac_current_cursor_shape_id() -> i32;
+    }
+    cursor_shape_from_id(unsafe { mac_current_cursor_shape_id() })
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 #[allow(dead_code)]
 pub fn current_cursor_shape() -> &'static str {
     "default"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_shape_id_mapping_covers_common_shapes() {
+        assert_eq!(cursor_shape_from_id(0), "default");
+        assert_eq!(cursor_shape_from_id(1), "text");
+        assert_eq!(cursor_shape_from_id(2), "pointer");
+        assert_eq!(cursor_shape_from_id(3), "crosshair");
+        assert_eq!(cursor_shape_from_id(4), "ew-resize");
+        assert_eq!(cursor_shape_from_id(5), "ns-resize");
+        assert_eq!(cursor_shape_from_id(6), "nwse-resize");
+        assert_eq!(cursor_shape_from_id(7), "nesw-resize");
+        assert_eq!(cursor_shape_from_id(8), "not-allowed");
+        assert_eq!(cursor_shape_from_id(9), "grab");
+        assert_eq!(cursor_shape_from_id(999), "default");
+    }
 }
