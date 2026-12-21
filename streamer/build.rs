@@ -23,5 +23,23 @@ fn main() {
         ] {
             println!("cargo:rustc-link-lib=framework={fw}");
         }
+
+        // Link Apple's clang_rt.osx for ___isPlatformVersionAtLeast emitted by @available().
+        if let Ok(out) = std::process::Command::new("clang")
+            .arg("--print-resource-dir")
+            .output()
+        {
+            if out.status.success() {
+                let res_dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let lib_dir = format!("{res_dir}/lib/darwin");
+                if std::path::Path::new(&lib_dir)
+                    .join("libclang_rt.osx.a")
+                    .exists()
+                {
+                    println!("cargo:rustc-link-search=native={lib_dir}");
+                    println!("cargo:rustc-link-lib=static=clang_rt.osx");
+                }
+            }
+        }
     }
 }
