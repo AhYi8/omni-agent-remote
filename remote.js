@@ -1119,8 +1119,9 @@ function remoteNorm(e){
   v.addEventListener('contextmenu', e=>e.preventDefault());
   v.addEventListener('wheel', e=>{
     e.preventDefault();
-    remoteQueue({type:'wheel', delta_y: Math.round(-e.deltaY),
-      delta_x: Math.round(e.deltaX), ...remoteNorm(e)});
+    const mult = e.deltaMode === 1 ? 32 : (e.deltaMode === 2 ? 320 : 1);
+    remoteQueue({type:'wheel', delta_y: Math.round(-e.deltaY * mult),
+      delta_x: Math.round(e.deltaX * mult), ...remoteNorm(e)});
   }, {passive:false});
   const ime = document.getElementById('remoteIme');
   if(ime){

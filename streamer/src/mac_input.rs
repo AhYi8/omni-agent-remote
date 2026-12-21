@@ -6,331 +6,90 @@
 //!   - Control    -> Control (kVK_Control = 0x3B)
 //!   - Shift      -> Shift   (kVK_Shift   = 0x38)
 
-use crate::InputEvent;
-use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
-type CGEventRef = *mut c_void;
-type CGEventSourceRef = *mut c_void;
-type CGEventType = u32;
-type CGMouseButton = u32;
-type CGKeyCode = u16;
-type CGEventFlags = u64;
-type CGEventTapLocation = u32;
-type CGScrollEventUnit = u32;
+use std::time::{Duration, Instant};
 
-#[repr(C)]
-#[derive(Copy, Clone, Debug)]
-struct CGPoint {
-    x: f64,
-    y: f64,
+pub type CGKeyCode = u16;
+pub type CGEventFlags = u64;
+
+pub const K_CG_EVENT_FLAG_MASK_SHIFT: CGEventFlags = 0x0002_0000;
+pub const K_CG_EVENT_FLAG_MASK_CONTROL: CGEventFlags = 0x0004_0000;
+pub const K_CG_EVENT_FLAG_MASK_ALTERNATE: CGEventFlags = 0x0008_0000;
+pub const K_CG_EVENT_FLAG_MASK_COMMAND: CGEventFlags = 0x0010_0000;
+
+/// Smooth pixel-unit wheel accumulator for macOS CGEvent scroll injection.
+///
+/// Browser wheel events arrive as:
+///   - `delta_y`: already negated by `remote.js` (`< 0` = scroll down, `> 0` = scroll up)
+///   - `delta_x`: raw browser `e.deltaX` (`> 0` = scroll right, `< 0` = scroll left)
+///
+/// macOS `CGEventCreateScrollWheelEvent2(..., kCGScrollEventUnitPixel, 2, wheel1, wheel2, 0)`
+/// expects:
+///   - `wheel1 < 0` to scroll down, `wheel1 > 0` to scroll up
+///   - `wheel2 < 0` to scroll right, `wheel2 > 0` to scroll left
+///
+/// Scaling by `PIXEL_SCALE` (0.5) turns a standard 100px browser wheel notch into
+/// ~50pt (~5 lines) instead of 1000pt, while fractional accumulation preserves small
+/// trackpad deltas cleanly without dropping sub-pixel increments.
+pub struct ScrollSmoother {
+    acc_x: f64,
+    acc_y: f64,
+    last_at: Option<Instant>,
 }
 
-const K_CG_EVENT_LEFT_MOUSE_DOWN: CGEventType = 1;
-const K_CG_EVENT_LEFT_MOUSE_UP: CGEventType = 2;
-const K_CG_EVENT_RIGHT_MOUSE_DOWN: CGEventType = 3;
-const K_CG_EVENT_RIGHT_MOUSE_UP: CGEventType = 4;
-const K_CG_EVENT_MOUSE_MOVED: CGEventType = 5;
-const K_CG_EVENT_LEFT_MOUSE_DRAGGED: CGEventType = 6;
-const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: CGEventType = 7;
-const K_CG_EVENT_OTHER_MOUSE_DOWN: CGEventType = 25;
-const K_CG_EVENT_OTHER_MOUSE_UP: CGEventType = 26;
-const K_CG_EVENT_OTHER_MOUSE_DRAGGED: CGEventType = 27;
+impl ScrollSmoother {
+    pub const PIXEL_SCALE: f64 = 0.5;
+    pub const MAX_STEP_PX: i32 = 240;
+    const IDLE_RESET: Duration = Duration::from_millis(250);
 
-const K_CG_MOUSE_BUTTON_LEFT: CGMouseButton = 0;
-const K_CG_MOUSE_BUTTON_RIGHT: CGMouseButton = 1;
-const K_CG_MOUSE_BUTTON_CENTER: CGMouseButton = 2;
-
-const K_CG_HID_EVENT_TAP: CGEventTapLocation = 0;
-const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
-const K_CG_SCROLL_EVENT_UNIT_PIXEL: CGScrollEventUnit = 0;
-
-const K_CG_EVENT_FLAG_MASK_SHIFT: CGEventFlags = 0x0002_0000;
-const K_CG_EVENT_FLAG_MASK_CONTROL: CGEventFlags = 0x0004_0000;
-const K_CG_EVENT_FLAG_MASK_ALTERNATE: CGEventFlags = 0x0008_0000;
-const K_CG_EVENT_FLAG_MASK_COMMAND: CGEventFlags = 0x0010_0000;
-
-extern "C" {
-    fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
-    fn CGEventCreateMouseEvent(
-        source: CGEventSourceRef,
-        mouse_type: CGEventType,
-        mouse_cursor_position: CGPoint,
-        mouse_button: CGMouseButton,
-    ) -> CGEventRef;
-    fn CGEventCreateKeyboardEvent(
-        source: CGEventSourceRef,
-        virtual_key: CGKeyCode,
-        key_down: bool,
-    ) -> CGEventRef;
-    fn CGEventCreateScrollWheelEvent(
-        source: CGEventSourceRef,
-        units: CGScrollEventUnit,
-        wheel_count: u32,
-        wheel1: i32,
-        wheel2: i32,
-    ) -> CGEventRef;
-    fn CGEventKeyboardSetUnicodeString(
-        event: CGEventRef,
-        string_length: usize,
-        unicode_string: *const u16,
-    );
-    fn CGEventSetFlags(event: CGEventRef, flags: CGEventFlags);
-    fn CGEventPost(tap: CGEventTapLocation, event: CGEventRef);
-    fn CFRelease(cf: *const c_void);
-}
-
-static LEFT_DOWN: AtomicBool = AtomicBool::new(false);
-static RIGHT_DOWN: AtomicBool = AtomicBool::new(false);
-static MIDDLE_DOWN: AtomicBool = AtomicBool::new(false);
-
-pub struct MacInput {
-    source: CGEventSourceRef,
-    flags: CGEventFlags,
-    last_x: f64,
-    last_y: f64,
-}
-
-unsafe impl Send for MacInput {}
-
-impl Drop for MacInput {
-    fn drop(&mut self) {
-        self.release_modifiers();
-        if !self.source.is_null() {
-            unsafe { CFRelease(self.source) };
-            self.source = std::ptr::null_mut();
-        }
-    }
-}
-
-impl MacInput {
     pub fn new() -> Self {
-        let source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
         Self {
-            source,
-            flags: 0,
-            last_x: 0.0,
-            last_y: 0.0,
+            acc_x: 0.0,
+            acc_y: 0.0,
+            last_at: None,
         }
     }
 
-    pub fn release_modifiers(&mut self) {
-        for (vk, mask) in [
-            (0x3B, K_CG_EVENT_FLAG_MASK_CONTROL),
-            (0x38, K_CG_EVENT_FLAG_MASK_SHIFT),
-            (0x3A, K_CG_EVENT_FLAG_MASK_ALTERNATE),
-            (0x37, K_CG_EVENT_FLAG_MASK_COMMAND),
-        ] {
-            self.flags &= !mask;
-            self.post_key(vk, false);
-        }
-        LEFT_DOWN.store(false, Ordering::Relaxed);
-        RIGHT_DOWN.store(false, Ordering::Relaxed);
-        MIDDLE_DOWN.store(false, Ordering::Relaxed);
-    }
-
-    /// Lock macOS screen via Control + Command + Q.
-    pub fn lock_workstation(&mut self) {
-        self.post_key_with_flags(
-            0x0C,
-            true,
-            K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_COMMAND,
-        );
-        self.post_key_with_flags(
-            0x0C,
-            false,
-            K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_COMMAND,
-        );
-    }
-
-    pub fn apply_with_offset(&mut self, events: &[InputEvent], ox: f64, oy: f64) {
-        for ev in events {
-            match ev.kind.as_str() {
-                "move" => {
-                    if let (Some(x), Some(y)) = (ev.x, ev.y) {
-                        self.last_x = ox + x as f64;
-                        self.last_y = oy + y as f64;
-                        let (ev_type, btn) = if LEFT_DOWN.load(Ordering::Relaxed) {
-                            (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
-                        } else if RIGHT_DOWN.load(Ordering::Relaxed) {
-                            (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_RIGHT)
-                        } else if MIDDLE_DOWN.load(Ordering::Relaxed) {
-                            (K_CG_EVENT_OTHER_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_CENTER)
-                        } else {
-                            (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
-                        };
-                        self.post_mouse(ev_type, btn, self.last_x, self.last_y);
-                    }
-                }
-                "down" | "up" => {
-                    if let (Some(x), Some(y)) = (ev.x, ev.y) {
-                        self.last_x = ox + x as f64;
-                        self.last_y = oy + y as f64;
-                    }
-                    let is_down = ev.kind == "down";
-                    let (ev_type, btn) = match ev.button.as_deref() {
-                        Some("right") => {
-                            RIGHT_DOWN.store(is_down, Ordering::Relaxed);
-                            (
-                                if is_down {
-                                    K_CG_EVENT_RIGHT_MOUSE_DOWN
-                                } else {
-                                    K_CG_EVENT_RIGHT_MOUSE_UP
-                                },
-                                K_CG_MOUSE_BUTTON_RIGHT,
-                            )
-                        }
-                        Some("middle") => {
-                            MIDDLE_DOWN.store(is_down, Ordering::Relaxed);
-                            (
-                                if is_down {
-                                    K_CG_EVENT_OTHER_MOUSE_DOWN
-                                } else {
-                                    K_CG_EVENT_OTHER_MOUSE_UP
-                                },
-                                K_CG_MOUSE_BUTTON_CENTER,
-                            )
-                        }
-                        _ => {
-                            LEFT_DOWN.store(is_down, Ordering::Relaxed);
-                            (
-                                if is_down {
-                                    K_CG_EVENT_LEFT_MOUSE_DOWN
-                                } else {
-                                    K_CG_EVENT_LEFT_MOUSE_UP
-                                },
-                                K_CG_MOUSE_BUTTON_LEFT,
-                            )
-                        }
-                    };
-                    self.post_mouse(ev_type, btn, self.last_x, self.last_y);
-                }
-                "wheel" => {
-                    if let (Some(x), Some(y)) = (ev.x, ev.y) {
-                        self.last_x = ox + x as f64;
-                        self.last_y = oy + y as f64;
-                        self.post_mouse(
-                            K_CG_EVENT_MOUSE_MOVED,
-                            K_CG_MOUSE_BUTTON_LEFT,
-                            self.last_x,
-                            self.last_y,
-                        );
-                    }
-                    // Web delta_y > 0 means scroll down; macOS wheel1 < 0 scrolls down.
-                    let dy = -ev.delta_y.unwrap_or(0);
-                    let dx = -ev.delta_x.unwrap_or(0);
-                    if dy != 0 || dx != 0 {
-                        let ev_ref = unsafe {
-                            CGEventCreateScrollWheelEvent(
-                                self.source,
-                                K_CG_SCROLL_EVENT_UNIT_PIXEL,
-                                2,
-                                dy * 10,
-                                dx * 10,
-                            )
-                        };
-                        if !ev_ref.is_null() {
-                            unsafe {
-                                CGEventSetFlags(ev_ref, self.flags);
-                                CGEventPost(K_CG_HID_EVENT_TAP, ev_ref);
-                                CFRelease(ev_ref);
-                            }
-                        }
-                    }
-                }
-                "key_down" | "key_up" => {
-                    let is_down = ev.kind == "key_down";
-                    if let Some(name) = ev.key.as_deref() {
-                        if let Some(mask) = modifier_flag(name) {
-                            if is_down {
-                                self.flags |= mask;
-                            } else {
-                                self.flags &= !mask;
-                            }
-                        }
-                        if let Some(vk) = map_key_code(name) {
-                            self.post_key(vk, is_down);
-                        } else if name.chars().count() == 1 && is_down {
-                            self.post_unicode(name);
-                        }
-                    }
-                }
-                "text" => {
-                    if let Some(t) = &ev.text {
-                        let filtered: String = t.chars().filter(|&c| c != '\r').collect();
-                        for (i, part) in filtered.split('\n').enumerate() {
-                            if i > 0 {
-                                self.post_key(0x24, true);
-                                self.post_key(0x24, false);
-                            }
-                            if !part.is_empty() {
-                                self.post_unicode(part);
-                            }
-                        }
-                    }
-                }
-                _ => {}
+    /// Feed a browser wheel delta `(delta_x, delta_y)` and return `(wheel1_y, wheel2_x)`
+    /// in macOS pixel units ready for `CGEventCreateScrollWheelEvent2`.
+    pub fn push(&mut self, delta_x: i32, delta_y: i32, now: Instant) -> (i32, i32) {
+        if let Some(prev) = self.last_at {
+            if now.saturating_duration_since(prev) > Self::IDLE_RESET {
+                self.acc_x = 0.0;
+                self.acc_y = 0.0;
             }
         }
-    }
+        self.last_at = Some(now);
 
-    fn post_mouse(&self, ev_type: CGEventType, btn: CGMouseButton, x: f64, y: f64) {
-        let pt = CGPoint { x, y };
-        let ev = unsafe { CGEventCreateMouseEvent(self.source, ev_type, pt, btn) };
-        if !ev.is_null() {
-            unsafe {
-                CGEventSetFlags(ev, self.flags);
-                CGEventPost(K_CG_HID_EVENT_TAP, ev);
-                CFRelease(ev);
-            }
-        }
-    }
+        // `delta_y` from remote.js already has macOS wheel1 sign (<0 down, >0 up).
+        // `delta_x` from remote.js has >0 = right, while macOS wheel2 expects <0 = right.
+        let sy = (delta_y as f64) * Self::PIXEL_SCALE;
+        let sx = (-delta_x as f64) * Self::PIXEL_SCALE;
 
-    fn post_key(&self, vk: CGKeyCode, key_down: bool) {
-        self.post_key_with_flags(vk, key_down, self.flags);
-    }
+        // Instant direction reversal: discard leftover opposite-sign residue.
+        if (sy > 0.0 && self.acc_y < 0.0) || (sy < 0.0 && self.acc_y > 0.0) {
+            self.acc_y = 0.0;
+        }
+        if (sx > 0.0 && self.acc_x < 0.0) || (sx < 0.0 && self.acc_x > 0.0) {
+            self.acc_x = 0.0;
+        }
 
-    fn post_key_with_flags(&self, vk: CGKeyCode, key_down: bool, flags: CGEventFlags) {
-        let ev = unsafe { CGEventCreateKeyboardEvent(self.source, vk, key_down) };
-        if !ev.is_null() {
-            unsafe {
-                CGEventSetFlags(ev, flags);
-                CGEventPost(K_CG_HID_EVENT_TAP, ev);
-                CFRelease(ev);
-            }
-        }
-    }
+        self.acc_y += sy;
+        self.acc_x += sx;
 
-    fn post_unicode(&self, s: &str) {
-        let utf16: Vec<u16> = s.encode_utf16().collect();
-        if utf16.is_empty() {
-            return;
-        }
-        // Chunk at 20 UTF-16 code units (safe limit for CGEventKeyboardSetUnicodeString).
-        for chunk in utf16.chunks(20) {
-            let down = unsafe { CGEventCreateKeyboardEvent(self.source, 0, true) };
-            if !down.is_null() {
-                unsafe {
-                    CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
-                    CGEventPost(K_CG_HID_EVENT_TAP, down);
-                    CFRelease(down);
-                }
-            }
-            let up = unsafe { CGEventCreateKeyboardEvent(self.source, 0, false) };
-            if !up.is_null() {
-                unsafe {
-                    CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
-                    CGEventPost(K_CG_HID_EVENT_TAP, up);
-                    CFRelease(up);
-                }
-            }
-        }
+        let out_y = (self.acc_y.trunc() as i32).clamp(-Self::MAX_STEP_PX, Self::MAX_STEP_PX);
+        let out_x = (self.acc_x.trunc() as i32).clamp(-Self::MAX_STEP_PX, Self::MAX_STEP_PX);
+        self.acc_y -= self.acc_y.trunc();
+        self.acc_x -= self.acc_x.trunc();
+
+        (out_y, out_x)
     }
 }
 
-/// Confirmed modifier mapping:
+/// Confirmed default modifier mapping:
 ///   Meta/Win -> Command, Alt -> Option, Control -> Control, Shift -> Shift.
-fn modifier_flag(name: &str) -> Option<CGEventFlags> {
+pub fn modifier_flag(name: &str) -> Option<CGEventFlags> {
     Some(match name {
         "Shift" => K_CG_EVENT_FLAG_MASK_SHIFT,
         "Control" => K_CG_EVENT_FLAG_MASK_CONTROL,
@@ -425,6 +184,335 @@ pub fn map_key_code(name: &str) -> Option<CGKeyCode> {
     })
 }
 
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::*;
+    use crate::InputEvent;
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    type CGEventRef = *mut c_void;
+    type CGEventSourceRef = *mut c_void;
+    type CGEventType = u32;
+    type CGMouseButton = u32;
+    type CGEventTapLocation = u32;
+    type CGScrollEventUnit = u32;
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Debug)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    const K_CG_EVENT_LEFT_MOUSE_DOWN: CGEventType = 1;
+    const K_CG_EVENT_LEFT_MOUSE_UP: CGEventType = 2;
+    const K_CG_EVENT_RIGHT_MOUSE_DOWN: CGEventType = 3;
+    const K_CG_EVENT_RIGHT_MOUSE_UP: CGEventType = 4;
+    const K_CG_EVENT_MOUSE_MOVED: CGEventType = 5;
+    const K_CG_EVENT_LEFT_MOUSE_DRAGGED: CGEventType = 6;
+    const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: CGEventType = 7;
+    const K_CG_EVENT_OTHER_MOUSE_DOWN: CGEventType = 25;
+    const K_CG_EVENT_OTHER_MOUSE_UP: CGEventType = 26;
+    const K_CG_EVENT_OTHER_MOUSE_DRAGGED: CGEventType = 27;
+
+    const K_CG_MOUSE_BUTTON_LEFT: CGMouseButton = 0;
+    const K_CG_MOUSE_BUTTON_RIGHT: CGMouseButton = 1;
+    const K_CG_MOUSE_BUTTON_CENTER: CGMouseButton = 2;
+
+    const K_CG_HID_EVENT_TAP: CGEventTapLocation = 0;
+    const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
+    const K_CG_SCROLL_EVENT_UNIT_PIXEL: CGScrollEventUnit = 0;
+
+    extern "C" {
+        fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
+        fn CGEventCreateMouseEvent(
+            source: CGEventSourceRef,
+            mouse_type: CGEventType,
+            mouse_cursor_position: CGPoint,
+            mouse_button: CGMouseButton,
+        ) -> CGEventRef;
+        fn CGEventCreateKeyboardEvent(
+            source: CGEventSourceRef,
+            virtual_key: CGKeyCode,
+            key_down: bool,
+        ) -> CGEventRef;
+        // Non-variadic macOS 10.13+ API (safe under arm64 calling convention).
+        fn CGEventCreateScrollWheelEvent2(
+            source: CGEventSourceRef,
+            units: CGScrollEventUnit,
+            wheel_count: u32,
+            wheel1: i32,
+            wheel2: i32,
+            wheel3: i32,
+        ) -> CGEventRef;
+        fn CGEventKeyboardSetUnicodeString(
+            event: CGEventRef,
+            string_length: usize,
+            unicode_string: *const u16,
+        );
+        fn CGEventSetFlags(event: CGEventRef, flags: CGEventFlags);
+        fn CGEventPost(tap: CGEventTapLocation, event: CGEventRef);
+        fn CFRelease(cf: *const c_void);
+    }
+
+    static LEFT_DOWN: AtomicBool = AtomicBool::new(false);
+    static RIGHT_DOWN: AtomicBool = AtomicBool::new(false);
+    static MIDDLE_DOWN: AtomicBool = AtomicBool::new(false);
+
+    pub struct MacInput {
+        source: CGEventSourceRef,
+        flags: CGEventFlags,
+        last_x: f64,
+        last_y: f64,
+        scroll: ScrollSmoother,
+    }
+
+    unsafe impl Send for MacInput {}
+
+    impl Drop for MacInput {
+        fn drop(&mut self) {
+            self.release_modifiers();
+            if !self.source.is_null() {
+                unsafe { CFRelease(self.source) };
+                self.source = std::ptr::null_mut();
+            }
+        }
+    }
+
+    impl MacInput {
+        pub fn new() -> Self {
+            let source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
+            Self {
+                source,
+                flags: 0,
+                last_x: 0.0,
+                last_y: 0.0,
+                scroll: ScrollSmoother::new(),
+            }
+        }
+
+        pub fn release_modifiers(&mut self) {
+            for (vk, mask) in [
+                (0x3B, K_CG_EVENT_FLAG_MASK_CONTROL),
+                (0x38, K_CG_EVENT_FLAG_MASK_SHIFT),
+                (0x3A, K_CG_EVENT_FLAG_MASK_ALTERNATE),
+                (0x37, K_CG_EVENT_FLAG_MASK_COMMAND),
+            ] {
+                self.flags &= !mask;
+                self.post_key(vk, false);
+            }
+            LEFT_DOWN.store(false, Ordering::Relaxed);
+            RIGHT_DOWN.store(false, Ordering::Relaxed);
+            MIDDLE_DOWN.store(false, Ordering::Relaxed);
+        }
+
+        /// Lock macOS screen via Control + Command + Q.
+        pub fn lock_workstation(&mut self) {
+            self.post_key_with_flags(
+                0x0C,
+                true,
+                K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_COMMAND,
+            );
+            self.post_key_with_flags(
+                0x0C,
+                false,
+                K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_COMMAND,
+            );
+        }
+
+        pub fn apply_with_offset(&mut self, events: &[InputEvent], ox: f64, oy: f64) {
+            for ev in events {
+                match ev.kind.as_str() {
+                    "move" => {
+                        if let (Some(x), Some(y)) = (ev.x, ev.y) {
+                            self.last_x = ox + x as f64;
+                            self.last_y = oy + y as f64;
+                            let (ev_type, btn) = if LEFT_DOWN.load(Ordering::Relaxed) {
+                                (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
+                            } else if RIGHT_DOWN.load(Ordering::Relaxed) {
+                                (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_RIGHT)
+                            } else if MIDDLE_DOWN.load(Ordering::Relaxed) {
+                                (K_CG_EVENT_OTHER_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_CENTER)
+                            } else {
+                                (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
+                            };
+                            self.post_mouse(ev_type, btn, self.last_x, self.last_y);
+                        }
+                    }
+                    "down" | "up" => {
+                        if let (Some(x), Some(y)) = (ev.x, ev.y) {
+                            self.last_x = ox + x as f64;
+                            self.last_y = oy + y as f64;
+                        }
+                        let is_down = ev.kind == "down";
+                        let (ev_type, btn) = match ev.button.as_deref() {
+                            Some("right") => {
+                                RIGHT_DOWN.store(is_down, Ordering::Relaxed);
+                                (
+                                    if is_down {
+                                        K_CG_EVENT_RIGHT_MOUSE_DOWN
+                                    } else {
+                                        K_CG_EVENT_RIGHT_MOUSE_UP
+                                    },
+                                    K_CG_MOUSE_BUTTON_RIGHT,
+                                )
+                            }
+                            Some("middle") => {
+                                MIDDLE_DOWN.store(is_down, Ordering::Relaxed);
+                                (
+                                    if is_down {
+                                        K_CG_EVENT_OTHER_MOUSE_DOWN
+                                    } else {
+                                        K_CG_EVENT_OTHER_MOUSE_UP
+                                    },
+                                    K_CG_MOUSE_BUTTON_CENTER,
+                                )
+                            }
+                            _ => {
+                                LEFT_DOWN.store(is_down, Ordering::Relaxed);
+                                (
+                                    if is_down {
+                                        K_CG_EVENT_LEFT_MOUSE_DOWN
+                                    } else {
+                                        K_CG_EVENT_LEFT_MOUSE_UP
+                                    },
+                                    K_CG_MOUSE_BUTTON_LEFT,
+                                )
+                            }
+                        };
+                        self.post_mouse(ev_type, btn, self.last_x, self.last_y);
+                    }
+                    "wheel" => {
+                        if let (Some(x), Some(y)) = (ev.x, ev.y) {
+                            self.last_x = ox + x as f64;
+                            self.last_y = oy + y as f64;
+                            self.post_mouse(
+                                K_CG_EVENT_MOUSE_MOVED,
+                                K_CG_MOUSE_BUTTON_LEFT,
+                                self.last_x,
+                                self.last_y,
+                            );
+                        }
+                        let (wheel1, wheel2) = self.scroll.push(
+                            ev.delta_x.unwrap_or(0),
+                            ev.delta_y.unwrap_or(0),
+                            Instant::now(),
+                        );
+                        if wheel1 != 0 || wheel2 != 0 {
+                            let ev_ref = unsafe {
+                                CGEventCreateScrollWheelEvent2(
+                                    self.source,
+                                    K_CG_SCROLL_EVENT_UNIT_PIXEL,
+                                    2,
+                                    wheel1,
+                                    wheel2,
+                                    0,
+                                )
+                            };
+                            if !ev_ref.is_null() {
+                                unsafe {
+                                    CGEventSetFlags(ev_ref, self.flags);
+                                    CGEventPost(K_CG_HID_EVENT_TAP, ev_ref);
+                                    CFRelease(ev_ref);
+                                }
+                            }
+                        }
+                    }
+                    "key_down" | "key_up" => {
+                        let is_down = ev.kind == "key_down";
+                        if let Some(name) = ev.key.as_deref() {
+                            if let Some(mask) = modifier_flag(name) {
+                                if is_down {
+                                    self.flags |= mask;
+                                } else {
+                                    self.flags &= !mask;
+                                }
+                            }
+                            if let Some(vk) = map_key_code(name) {
+                                self.post_key(vk, is_down);
+                            } else if name.chars().count() == 1 && is_down {
+                                self.post_unicode(name);
+                            }
+                        }
+                    }
+                    "text" => {
+                        if let Some(t) = &ev.text {
+                            let filtered: String = t.chars().filter(|&c| c != '\r').collect();
+                            for (i, part) in filtered.split('\n').enumerate() {
+                                if i > 0 {
+                                    self.post_key(0x24, true);
+                                    self.post_key(0x24, false);
+                                }
+                                if !part.is_empty() {
+                                    self.post_unicode(part);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        fn post_mouse(&self, ev_type: CGEventType, btn: CGMouseButton, x: f64, y: f64) {
+            let pt = CGPoint { x, y };
+            let ev = unsafe { CGEventCreateMouseEvent(self.source, ev_type, pt, btn) };
+            if !ev.is_null() {
+                unsafe {
+                    CGEventSetFlags(ev, self.flags);
+                    CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                    CFRelease(ev);
+                }
+            }
+        }
+
+        fn post_key(&self, vk: CGKeyCode, key_down: bool) {
+            self.post_key_with_flags(vk, key_down, self.flags);
+        }
+
+        fn post_key_with_flags(&self, vk: CGKeyCode, key_down: bool, flags: CGEventFlags) {
+            let ev = unsafe { CGEventCreateKeyboardEvent(self.source, vk, key_down) };
+            if !ev.is_null() {
+                unsafe {
+                    CGEventSetFlags(ev, flags);
+                    CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                    CFRelease(ev);
+                }
+            }
+        }
+
+        fn post_unicode(&self, s: &str) {
+            let utf16: Vec<u16> = s.encode_utf16().collect();
+            if utf16.is_empty() {
+                return;
+            }
+            // Chunk at 20 UTF-16 code units (safe limit for CGEventKeyboardSetUnicodeString).
+            for chunk in utf16.chunks(20) {
+                let down = unsafe { CGEventCreateKeyboardEvent(self.source, 0, true) };
+                if !down.is_null() {
+                    unsafe {
+                        CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
+                        CGEventPost(K_CG_HID_EVENT_TAP, down);
+                        CFRelease(down);
+                    }
+                }
+                let up = unsafe { CGEventCreateKeyboardEvent(self.source, 0, false) };
+                if !up.is_null() {
+                    unsafe {
+                        CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
+                        CGEventPost(K_CG_HID_EVENT_TAP, up);
+                        CFRelease(up);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use imp::MacInput;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,5 +526,26 @@ mod tests {
         assert_eq!(modifier_flag("Meta"), Some(K_CG_EVENT_FLAG_MASK_COMMAND));
         assert_eq!(modifier_flag("Alt"), Some(K_CG_EVENT_FLAG_MASK_ALTERNATE));
         assert_eq!(modifier_flag("Control"), Some(K_CG_EVENT_FLAG_MASK_CONTROL));
+    }
+
+    #[test]
+    fn scroll_smoother_scales_accumulates_and_preserves_direction() {
+        let mut s = ScrollSmoother::new();
+        let t0 = Instant::now();
+        // Browser scroll down: e.deltaY=+100 -> remote.js delta_y=-100 -> wheel1=-50 (scroll down)
+        assert_eq!(s.push(0, -100, t0), (-50, 0));
+        // Trackpad micro-deltas: 1px * 0.5 = 0.5 -> first tick 0, second tick -1
+        assert_eq!(s.push(0, -1, t0 + Duration::from_millis(16)), (0, 0));
+        assert_eq!(s.push(0, -1, t0 + Duration::from_millis(32)), (-1, 0));
+        // Horizontal scroll right: e.deltaX=+40 -> remote.js delta_x=+40 -> wheel2=-20
+        assert_eq!(s.push(40, 0, t0 + Duration::from_millis(48)), (0, -20));
+        // Direction reversal clears opposite residue immediately
+        assert_eq!(s.push(0, -1, t0 + Duration::from_millis(64)), (0, 0));
+        assert_eq!(s.push(0, 2, t0 + Duration::from_millis(80)), (1, 0));
+        // Idle gap resets leftover fractional accumulator
+        assert_eq!(s.push(0, -1, t0 + Duration::from_millis(96)), (0, 0));
+        assert_eq!(s.push(0, -1, t0 + Duration::from_millis(500)), (0, 0));
+        // Extreme burst is clamped to MAX_STEP_PX
+        assert_eq!(s.push(0, -2000, t0 + Duration::from_millis(516)), (-240, 0));
     }
 }

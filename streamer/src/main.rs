@@ -29,7 +29,6 @@ mod rtsp;
 mod scale;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 mod p2p;
-#[cfg(target_os = "macos")]
 mod mac_input;
 #[cfg(target_os = "macos")]
 mod macos;
