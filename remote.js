@@ -322,6 +322,14 @@ function remoteToggleCc(){
 }
 async function remoteApplyConfig(bitrate_kbps, fps, auto_qos=false, max_width=undefined){
   if(!remote){ toast('请先连接远程桌面'); return; }
+  const cur = remote;
+  cur.feedbackEpoch = (cur.feedbackEpoch || 0) + 1;
+  cur.autoQos = auto_qos;
+  cur.manualTarget = auto_qos ? null : {
+    fps: fps ?? cur.manualTarget?.fps ?? cur.fps,
+    bitrate_kbps: bitrate_kbps ?? cur.manualTarget?.bitrate_kbps ?? cur.bitrate_kbps,
+  };
+  if(cur.videoMetrics) cur.videoMetrics.lagBad = 0;
   if(bitrate_kbps != null) remote.bitrate_kbps = bitrate_kbps;
   if(fps != null) remote.fps = fps;
   remoteHudUpdate();
@@ -767,25 +775,34 @@ function remoteHudVisible(){
 }
 function remoteHudUpdate(){
   const hud = $('remoteHud'); if(!hud || !remote) return;
-  const chan = remote.p2pActive ? 'P2P 直连' :
-    ((remote.chanTxt||'').includes('443') ? '443 中继' : '直连');
-  const lag = Math.round(remote.p2pActive && remote.rttMs != null ?
-    remote.rttMs : (remote.lagMs||0));
-  const lagLabel = remote.p2pActive && remote.rttMs != null ? 'RTT' : '延迟';
-  const lagCls = lag < 60 ? 'lag-ok' : (lag < 120 ? 'lag-warn' : 'lag-bad');
+  const m = remote.videoMetrics;
+  const chan = m?.route === 'p2p' ? 'P2P 直连' :
+    (m?.route === 'whep' ? '中继播放（WHEP）' : '等待画面');
+  const format = (value, digits=0) => Number.isFinite(value) ? value.toFixed(digits) : '未知';
+  const unit = (value, suffix, digits=0) =>
+    Number.isFinite(value) ? format(value, digits)+suffix : '未知';
+  const lag = m?.sample?.lagMs;
+  const lagCls = lag == null ? '' : (lag < 60 ? 'lag-ok' : (lag < 120 ? 'lag-warn' : 'lag-bad'));
   const row = (k,v,cls)=>'<div class="hud-row"><span class="hud-k">'+k+
     '</span><span'+(cls?' class="'+cls+'"':'')+'>'+v+'</span></div>';
-  const fpsVal = (remote.actual_fps != null ? remote.actual_fps : (remote.fps||'?'));
-  const capEnc = (remote.capture_ms != null && remote.encode_ms != null)
-    ? row('采/编', remote.capture_ms+' / '+remote.encode_ms+' ms') : '';
-  const idleBadge = remote.idle ? ' · 节能' : '';
+  const sample = m?.sample;
+  const target = remote.manualTarget || remote;
+  const idleBadge = m?.route === 'p2p' && remote.idle ? ' · 节能' : '';
+  const rtt = m?.route === 'p2p' && remote.rttMs != null
+    ? row('往返 RTT', unit(remote.rttMs, ' ms')) : '';
+  const capEnc = m?.route === 'p2p' && remote.capture_ms != null && remote.encode_ms != null
+    ? row('采/编', format(remote.capture_ms)+' / '+unit(remote.encode_ms, ' ms')) : '';
   hud.innerHTML =
     '<div class="hud-chan"><span class="hud-dot"></span>'+chan+idleBadge+'</div>'+
-    row('帧率', fpsVal+' fps')+
-    row('码率', Math.round(remote.bitrate_kbps||0)+' Kbps')+
-    row(lagLabel, lag+' ms', lagCls)+
-    capEnc+
-    row('分辨率', (remote.stream_w||'?')+'×'+(remote.stream_h||'?'));
+    row(remote.autoQos === false ? '锁档请求' : '目标',
+        unit(target.fps, ' fps')+' / '+unit(Number.isFinite(target.bitrate_kbps) ?
+        target.bitrate_kbps / 1000 : null, ' Mbps', 2))+
+    row('实收', unit(sample?.mbps, ' Mbps', 2))+
+    row('解码 / 呈现 FPS', format(sample?.decodeFps, 1)+' / '+format(sample?.renderFps, 1))+
+    row('播放缓冲', unit(lag, ' ms'), lagCls)+
+    row('卡顿（本窗）', unit(sample?.freezes, ' 次')+' / '+unit(sample?.freezeMs, ' ms'))+
+    rtt+capEnc+
+    row('分辨率', format(remote.stream_w)+'×'+format(remote.stream_h));
   hud.classList.remove('hidden');
   remoteHudVisible();
 }
@@ -808,13 +825,17 @@ async function remoteConnectWhep(reason){
   const old = remote.pc;
   const pc = new RTCPeerConnection();
   remote.pc = pc;
+  remoteVideoMetrics(remote);
   pc.addTransceiver('video', {direction:'recvonly'});
   pc.ontrack = ev=>{ try{ ev.receiver.jitterBufferTarget = 0; }catch(e){}
     try{ ev.receiver.playoutDelayHint = 0; }catch(e){}
-    remote.whepStream = ev.streams[0];
+    if(!remote || remote.gen !== gen || remote.pc !== pc) return;
+    remote.whepStream = ev.streams[0] || new MediaStream([ev.track]);
+    remote.whepPeer = pc;
     if(remote.p2pActive) return;
     const v = $('remoteVideo');
-    v.srcObject = ev.streams[0];
+    v.srcObject = remote.whepStream;
+    remoteVideoMetrics(remote);
     v.play().catch(()=>{});
     remoteMarkFrame();
   };
@@ -881,6 +902,24 @@ function remoteMarkFrame(){
   remote.lastFrameAt = Date.now();
   remote.lastVideoTime = $('remoteVideo').currentTime;
 }
+function remoteWatchVideoFrames(cur, video){
+  if(!video?.requestVideoFrameCallback) return;
+  const binding = remoteVideoMetrics(cur);
+  cur.videoFrameCallback = video.requestVideoFrameCallback((_, frame)=>{
+    if(remote !== cur) return;
+    // The first callback across a track swap may still describe the old stream.
+    if(binding && remoteVideoMetrics(cur) === binding){
+      if(Number.isFinite(frame?.presentedFrames)) binding.render = {presented:frame.presentedFrames};
+      remoteMarkFrame();
+      if((cur.noticeCode === 'secure_desktop' || cur.noticeCode === 'display_asleep') &&
+         Date.now() - (cur.noticeAt || 0) >= 500){
+        cur.noticeFrames = (cur.noticeFrames || 0) + 1;
+        if(cur.noticeFrames >= 2) remoteClearSecureNotice();
+      }
+    }
+    remoteWatchVideoFrames(cur, video);
+  });
+}
 function remoteClearSecureNotice(){
   // 锁屏与屏幕睡眠两类提示都需要在画面恢复后自动消失
   if(!remote || (remote.noticeCode !== 'secure_desktop' &&
@@ -898,8 +937,11 @@ function remoteClearSecureNotice(){
 // Stall watchdog: if no new frame arrives for a few seconds while we
 // believe we are connected, the decoder is frozen -- reconnect WHEP.
 function remoteWatchStall(){
-  if(!remote || remote.reconnecting || remote.p2pActive) return;
+  if(!remote || remote.reconnecting || remoteVideoMetrics(remote)?.route !== 'whep') return;
+  if(document.hidden || remote.noticeCode === 'secure_desktop' ||
+     remote.noticeCode === 'display_asleep') return;
   const v = $('remoteVideo');
+  if(v.paused || v.ended) return;
   if(v.currentTime !== remote.lastVideoTime) remoteMarkFrame();
   else if(remote.lastFrameAt &&
           Date.now()-remote.lastFrameAt > 2500){
@@ -907,67 +949,132 @@ function remoteWatchStall(){
     remoteReconnectSoon('画面卡住了');
   }
 }
-// End-to-end lag signal: the browser measures its own jitter-buffer
-// delay (inbound-rtp stats); sustained >150ms asks the client (via
-// gateway) to step the tier down -- bitrate first, then fps, the
-// RustDesk QoS order. A frozen picture reports 'stall' so a blocked
-// UDP publish can fall back to TCP. Cooldown keeps it from flapping.
-async function remoteFeedback(action, lagMs){
-  if(!remote) return;
+// Bind measurements to the stream actually assigned to the video element.
+function remoteVideoMetrics(cur){
+  const video = $('remoteVideo');
+  const stream = video?.srcObject;
+  const route = stream && stream === cur.p2pStream && cur.p2pPeer === cur.p2pPc ? 'p2p' :
+    (stream && stream === cur.whepStream && cur.whepPeer === cur.pc ? 'whep' : null);
+  const peer = route === 'p2p' ? cur.p2pPc : route === 'whep' ? cur.pc : null;
+  const track = stream?.getVideoTracks?.()[0];
+  const old = cur.videoMetrics;
+  if(!peer || !track || track.readyState === 'ended' ||
+     peer.connectionState === 'failed' || peer.connectionState === 'closed'){
+    if(old){ cur.videoMetrics = null; remoteHudUpdate(); }
+    return null;
+  }
+  if(old?.peer === peer && old.video === video && old.stream === stream && old.track === track)
+    return old;
+  cur.videoMetrics = {peer, video, stream, track, route, lagBad:0};
+  remoteHudUpdate();
+  return cur.videoMetrics;
+}
+function remoteInboundVideo(stats, track, receiverScoped){
+  const rows = [];
+  stats.forEach(r=>{
+    if(r.type === 'inbound-rtp' && (r.kind || r.mediaType) === 'video') rows.push(r);
+  });
+  const matches = rows.filter(r=>r.trackIdentifier && r.trackIdentifier === track.id);
+  if(matches.length === 1) return matches[0];
+  if(matches.length || rows.length !== 1) return null;
+  return receiverScoped || !rows[0].trackIdentifier ? rows[0] : null;
+}
+function remoteCounterDelta(next, prev, key){
+  const a = next?.[key], b = prev?.[key];
+  return Number.isFinite(a) && Number.isFinite(b) && a >= b && b >= 0 ? a-b : null;
+}
+function remoteVideoSample(m, report, now){
+  const curr = report ? { id:report.id, ssrc:report.ssrc,
+    at:Number.isFinite(report.timestamp) ? report.timestamp : now,
+    bytesReceived:report.bytesReceived, framesDecoded:report.framesDecoded,
+    jitterBufferDelay:report.jitterBufferDelay, jitterBufferEmittedCount:report.jitterBufferEmittedCount,
+    freezeCount:report.freezeCount, totalFreezesDuration:report.totalFreezesDuration } : null;
+  const prev = m.rtp;
+  m.rtp = curr;
+  const render = m.render;
+  const renderPrev = m.renderBaseline;
+  m.renderBaseline = render ? {at:now, presented:render.presented} : null;
+  const shown = remoteCounterDelta(render, renderPrev, 'presented');
+  const renderFps = shown != null && now > renderPrev.at ? shown*1000/(now-renderPrev.at) : null;
+  const sample = {renderFps};
+  if(!curr || !prev || curr.id !== prev.id || curr.ssrc !== prev.ssrc || curr.at <= prev.at) return sample;
+  const delta = key=>remoteCounterDelta(curr, prev, key);
+  // A reset in any supported cumulative counter invalidates this whole RTP window.
+  if(['bytesReceived','framesDecoded','jitterBufferDelay','jitterBufferEmittedCount',
+      'freezeCount','totalFreezesDuration'].some(k=>
+        Number.isFinite(curr[k]) && Number.isFinite(prev[k]) && curr[k] < prev[k])) return sample;
+  const elapsed = curr.at-prev.at, bytes = delta('bytesReceived'), decoded = delta('framesDecoded');
+  const delay = delta('jitterBufferDelay'), emitted = delta('jitterBufferEmittedCount');
+  const freezeDuration = delta('totalFreezesDuration');
+  sample.mbps = bytes != null ? bytes*8/(elapsed*1000) : null;
+  sample.decodeFps = decoded != null ? decoded*1000/elapsed : null;
+  sample.lagMs = delay != null && emitted > 0 ? delay*1000/emitted : null;
+  sample.freezes = delta('freezeCount');
+  sample.freezeMs = freezeDuration != null ? freezeDuration*1000 : null;
+  return sample;
+}
+async function remoteFeedback(action, lagMs, m=remote?.videoMetrics){
+  const cur = remote;
+  if(!cur || !m || cur.autoQos === false || remoteVideoMetrics(cur) !== m) return;
   const now = Date.now();
-  const cooldown = action==='downgrade' ? 3000 : 15000;
-  if(now-(remote.lastFeedback||0) < cooldown) return;
-  remote.lastFeedback = now;
+  if(action === 'sample'){
+    if(m.lastSample != null && now-m.lastSample < 1000) return;
+    m.lastSample = now;
+  }else{
+    const cooldown = action==='downgrade' ? 3000 : 15000;
+    if(m.lastFeedback != null && now-m.lastFeedback < cooldown) return;
+    m.lastFeedback = now;
+  }
   try{ await api('/admin/api/remote/feedback',
-    {session_id:remote.session_id, action, lag_ms:Math.round(lagMs||0)});
+    {session_id:cur.session_id, action, lag_ms:Math.round(lagMs)});
   }catch(e){}
 }
 async function remoteCheckLag(){
-  if(!remote || !remote.pc || remote.reconnecting) return;
+  const cur = remote;
+  if(!cur) return;
+  const m = remoteVideoMetrics(cur);
+  if(!m) return;
+  const now = performance.now();
+  if(m.poll && now-m.poll.started < 3000) return;
+  if(m.poll){ m.sample = null; m.rtp = null; m.renderBaseline = null; m.lagBad = 0; remoteHudUpdate(); }
+  const epoch = cur.feedbackEpoch;
+  const poll = {started:now};
+  m.poll = poll;
   try{
-    const stats = await remote.pc.getStats();
-    // jitterBufferDelay/EmittedCount are lifetime totals, so the
-    // plain ratio is a since-connect average that hides current
-    // lag (and startup spikes). Diff against the last sample for
-    // the current window's average instead.
-    let lagMs = 0;
-    let updated = false;
-    stats.forEach(r=>{
-      if(r.type==='inbound-rtp' && r.kind==='video' &&
-         r.jitterBufferEmittedCount > 0){
-        const prev = remote.lagPrev;
-        if(prev && r.jitterBufferEmittedCount > prev.count){
-          lagMs = 1000 * (r.jitterBufferDelay - prev.delay) /
-                  (r.jitterBufferEmittedCount - prev.count);
-          updated = true;
-        }
-        remote.lagPrev = {delay:r.jitterBufferDelay,
-                          count:r.jitterBufferEmittedCount};
-      }
-    });
-    if(!updated) return;
-    remote.lagMs = lagMs; remoteHudUpdate();
+    const receiver = m.peer.getReceivers?.().find(r=>r.track === m.track);
+    const receiverScoped = typeof receiver?.getStats === 'function';
+    const stats = await (receiverScoped ? receiver.getStats() : m.peer.getStats());
+    if(remote !== cur || remoteVideoMetrics(cur) !== m || m.poll !== poll) return;
+    const report = remoteInboundVideo(stats, m.track, receiverScoped);
+    const sample = remoteVideoSample(m, report, performance.now());
+    m.sample = sample;
+    remoteHudUpdate();
+    const lagMs = sample.lagMs;
+    if(!Number.isFinite(lagMs) || cur.autoQos === false || cur.feedbackEpoch !== epoch ||
+       document.hidden || m.video.paused || m.video.ended ||
+       cur.noticeCode === 'secure_desktop' || cur.noticeCode === 'display_asleep'){
+      m.lagBad = 0;
+      return;
+    }
     if(lagMs > 80){
-      remote.lagBad = (remote.lagBad||0)+1;
-      if(lagMs > 120 || remote.lagBad >= 2){
-        remote.lagBad = 0;
-        remoteStatus('画面延迟偏高（约 '+Math.round(lagMs)+
-          ' 毫秒），正在自动降低码率保流畅…');
-        remoteFeedback('downgrade', lagMs);
+      m.lagBad++;
+      if(lagMs > 120 || m.lagBad >= 2){
+        m.lagBad = 0;
+        remoteFeedback('downgrade', lagMs, m);
       }
     }else{
-      remote.lagBad = 0;
-      // Feed periodic low-lag samples so native QoS can step quality back up.
-      const now = Date.now();
-      if(remote.lastFrameAt && now - (remote.lastSample||0) >= 1000){
-        remote.lastSample = now;
-        api('/admin/api/remote/feedback', {
-          session_id:remote.session_id, action:'sample',
-          lag_ms:Math.round(lagMs)
-        }).catch(()=>{});
-      }
+      m.lagBad = 0;
+      remoteFeedback('sample', lagMs, m);
     }
-  }catch(e){}
+  }catch(e){
+    if(remote === cur && remoteVideoMetrics(cur) === m && m.poll === poll){
+      m.sample = remoteVideoSample(m, null, performance.now());
+      m.lagBad = 0;
+      remoteHudUpdate();
+    }
+  }finally{
+    if(m.poll === poll) m.poll = null;
+  }
 }
 function remoteEncoderTxt(enc){
   if(!enc) return '';
@@ -1041,7 +1148,7 @@ async function remoteStart(){
             stream_w:s.stream_w, stream_h:s.stream_h,
             whep_url:s.whep_url, view_user:s.view_user,
             view_key:s.view_key, chanTxt, gen:Date.now(),
-            reconnecting:false, lastReconnect:0,
+            reconnecting:false, lastReconnect:0, autoQos:true,
             lastFrameAt:0, lastVideoTime:-1,
             p2pPc:null, p2pDc:null, p2pActive:false, p2pStream:null,
             statusTimer:null, stallTimer:null, reconnectTimer:null};
@@ -1051,28 +1158,17 @@ async function remoteStart(){
   const v = $('remoteVideo');
   if(v) v.focus();
   remoteHudUpdate();
-  if(v.requestVideoFrameCallback){
-    const gen = remote.gen;
-    const onFrame = ()=>{ remoteMarkFrame();
-      if(remote && remote.gen===gen){
-        if((remote.noticeCode === 'secure_desktop' ||
-            remote.noticeCode === 'display_asleep') &&
-           Date.now() - (remote.noticeAt || 0) >= 500){
-          remote.noticeFrames = (remote.noticeFrames || 0) + 1;
-          if(remote.noticeFrames >= 2) remoteClearSecureNotice();
-        }
-        v.requestVideoFrameCallback(onFrame);
-      }
-    };
-    v.requestVideoFrameCallback(onFrame);
-  }
+  remoteWatchVideoFrames(remote, v);
   remote.stallTimer = setInterval(()=>{ remoteWatchStall();
     remoteCheckLag(); }, 1000);
   remote.statusTimer = setInterval(async ()=>{
-    if(!remote) return;
+    const cur = remote;
+    if(!cur) return;
+    const epoch = cur.feedbackEpoch;
     try{
       const t = await api('/admin/api/remote/status',
-        {session_id:remote.session_id});
+        {session_id:cur.session_id});
+      if(remote !== cur || cur.feedbackEpoch !== epoch) return;
       const changed = t.tier !== remote.tier ||
         (t.fps && t.fps !== remote.fps) ||
         (t.bitrate_kbps && t.bitrate_kbps !== remote.bitrate_kbps) ||
@@ -1109,6 +1205,7 @@ async function remoteTryP2p(){
       ],
     });
     cur.p2pPc = pc;
+    remoteVideoMetrics(cur);
     pc.addTransceiver('video', {direction:'recvonly'});
     const dc = pc.createDataChannel('input', {ordered:true});
     let videoReady = false, dcReady = false;
@@ -1122,6 +1219,7 @@ async function remoteTryP2p(){
         }
         cur.p2pDc = dc;
         cur.p2pActive = true;
+        remoteVideoMetrics(cur);
         try{ dc.send(JSON.stringify({type:'force_idr'})); }catch(_){}
         remoteSendMacModMap(true);
         clearInterval(cur.pingTimer);
@@ -1140,7 +1238,7 @@ async function remoteTryP2p(){
       }
     };
     dc.onmessage = ev=>{
-      if(!remote || remote.gen !== gen) return;
+      if(remote !== cur || cur.p2pPc !== pc) return;
       try{
         const msg = JSON.parse(ev.data);
         if(msg && msg.type === 'pong' && typeof msg.t === 'number'){
@@ -1213,6 +1311,8 @@ async function remoteTryP2p(){
           toast(msg.message);
           remoteStatus(msg.message);
         } else if(msg && msg.type === 'stats'){
+          if(remoteVideoMetrics(cur)?.peer !== pc) return;
+          if(Number.isFinite(msg.target_fps)) cur.fps = msg.target_fps;
           cur.actual_fps = msg.actual_fps;
           if(msg.enc_w) cur.stream_w = msg.enc_w;
           if(msg.enc_h) cur.stream_h = msg.enc_h;
@@ -1239,13 +1339,14 @@ async function remoteTryP2p(){
       remoteHudUpdate();
     };
     pc.ontrack = ev=>{
-      if(!remote || remote.gen !== gen) return;
+      if(remote !== cur || cur.p2pPc !== pc) return;
       cur.p2pStream = ev.streams && ev.streams[0] ?
         ev.streams[0] : new MediaStream([ev.track]);
+      cur.p2pPeer = pc;
       videoReady = true; activate();
     };
     pc.onconnectionstatechange = ()=>{
-      if(!remote || remote.gen !== gen) return;
+      if(remote !== cur || cur.p2pPc !== pc) return;
       if(pc.connectionState === 'failed' || pc.connectionState === 'closed'){
         clearInterval(cur.pingTimer); cur.pingTimer = null;
         cur.p2pActive = false; cur.p2pDc = null; cur.rttMs = null;
@@ -1253,6 +1354,7 @@ async function remoteTryP2p(){
           const v = $('remoteVideo');
           if(v && v.srcObject !== cur.whepStream) v.srcObject = cur.whepStream;
         }
+        remoteVideoMetrics(cur);
         remoteHudUpdate();
       }
     };
@@ -1305,7 +1407,9 @@ async function remoteStop(notify=true){
   clearTimeout(remote.reconnectTimer);
   try{ if(remote.pc) remote.pc.close(); }catch(e){}
   try{ if(remote.p2pPc) remote.p2pPc.close(); }catch(e){}
-  $('remoteVideo').srcObject = null;
+  const video = $('remoteVideo');
+  if(remote.videoFrameCallback != null) video.cancelVideoFrameCallback?.(remote.videoFrameCallback);
+  video.srcObject = null;
   $('remoteHud').classList.add('hidden');
   remote = null;
   if(notify){
