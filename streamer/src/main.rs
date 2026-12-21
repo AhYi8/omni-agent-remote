@@ -30,6 +30,8 @@ mod scale;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 mod p2p;
 mod mac_input;
+// macOS 推流端纯决策逻辑，平台无关以便在任意平台跑单测
+mod macos_logic;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]

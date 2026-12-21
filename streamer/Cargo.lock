@@ -4872,7 +4872,7 @@ checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
 
 [[package]]
 name = "win-agent-streamer"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "anyhow",
  "base64",

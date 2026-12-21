@@ -45,6 +45,36 @@ ScreenCaptureKit 采集 + VideoToolbox 硬编码 + CGEvent 键鼠注入 + 文本
 - 可选：macOS 12.2 及以下 ffmpeg avfoundation 兜底。
 - 可选：Apple Developer ID 签名 + 公证。
 
+### Phase 3 完成记录（2026-12-21，DSH，分支 dsh/macos-phase3，streamer 0.1.36）
+
+- **智能节能（已完成）**：对齐 Windows `session.rs` 语义——P2P 已连接且
+  1.5s 内无键鼠输入、无画面变化即降到 2fps，任一条件恢复瞬间回到目标
+  帧率并补一个关键帧。判定逻辑抽在平台无关的 `streamer/src/macos_logic.rs`
+  （单测覆盖），执行在 `macos.rs`（SCStream `minimumFrameInterval` 热更新，
+  复用既有 `mac_capture_set_params`）；`stats` 的 `idle`/`power_save` 字段
+  由常量改为真实状态。
+- **分辨率热切与异常重建（已完成）**：`pop_frame` 返回停止不再退出进程，
+  改为自动重建 SCStream + VTCompressionSession（指数退避 200ms→3.2s，
+  不退出进程）；新增每 2s 显示器拓扑巡检（插拔外接屏→切主屏、分辨率
+  变化→重建、列表为空的合盖/睡眠过渡态→保留现有流等待唤醒）；重建成功
+  恢复音频/隐私屏并推 `monitors` + `notice(display_rebuilt)`；`max_width`
+  热切与切显示器失败不再留下死引擎（统一进重建恢复），原 `Command::Set`
+  的 `?` 直接退出进程也已移除。
+- **单测与文档（已完成）**：新增 `macos_logic.rs` 7 个单测（节能判定阈值/
+  开关/连接条件、目标帧率下限、拓扑决策 Keep/Rebuild/SwitchTo/WaitEmpty），
+  `tests/test_remote.py` 补 macOS streamer 与 workflow 存在性断言；
+  `docs/PROTOCOL.md` 更新 `config`/`stats`/`notice` 三行 macOS 语义；
+  README 补「macOS 被控端说明与权限排查」大白话 FAQ。
+- **可选评估：macOS 12.2 及以下 ffmpeg avfoundation 兜底——结论：不值得做**。
+  依据：ScreenCaptureKit 要求 macOS 12.3+；Homebrew 安装统计（365 天窗口，
+  样本约 2.8 亿，2026-12 查询）macOS 12 Monterey 仅占 1.63%（12.2 及以下
+  更少）、Big Sur 11 仅 0.28%，且 Monterey/Big Sur 已停止安全更新；
+  avfoundation 屏幕采集只支持
+  主显示器、无 per-display 选择与缩放控制，且同样要屏幕录制 TCC 授权
+  （权限引导收益为零）；引入 ffmpeg 会让 mac 推流组件体积暴涨并增加
+  一条几乎无人命中的维护路径。维持最低支持 macOS 12.3，如未来确有
+  用户反馈再评估。
+
 ## Phase 4：macOS 专属增强（低优先级 / 长期）
 
 - 双指手势与自然滚动开关、Mission Control 等手势快捷按钮。

@@ -3,6 +3,7 @@
 
 use crate::control::{status, Command};
 use crate::mac_input::MacInput;
+use crate::macos_logic::{self, DisplayChange, DisplaySnapshot};
 use crate::p2p::{P2pControl, P2pHandle};
 use crate::qos::Qos;
 use crate::rtsp::Publisher;
@@ -183,6 +184,59 @@ fn open_tcc_pane(pane: &str) -> bool {
         .is_ok()
 }
 
+fn snapshot(d: &MacDisplayInfo) -> DisplaySnapshot {
+    DisplaySnapshot {
+        display_id: d.display_id,
+        pixel_w: d.pixel_w,
+        pixel_h: d.pixel_h,
+        is_primary: d.is_primary != 0,
+    }
+}
+
+/// 在新采集引擎上恢复音频与隐私屏状态（热切显示器/重建后的统一恢复入口）。
+fn restore_stream_state(handle: *mut c_void, audio_enabled: bool, privacy_enabled: &mut bool) {
+    if audio_enabled {
+        unsafe { mac_capture_set_audio(handle, 1) };
+    }
+    if *privacy_enabled {
+        *privacy_enabled = unsafe { mac_capture_set_privacy(handle, 1) != 0 };
+    }
+}
+
+/// 应用采集/编码参数；节能降帧期间以 IDLE_FPS 为准，避免 QoS 调整把帧率改回目标值。
+/// 重建成功后的新引擎同样走这里，保证降帧状态在重建后不丢失。
+unsafe fn apply_stream_params(capture: &CaptureGuard, qos: &Qos, idle_throttled: bool) {
+    let fps = macos_logic::effective_fps(qos.state.fps, idle_throttled);
+    mac_capture_set_params(capture.0, fps as i32, qos.state.bitrate_kbps as i32);
+}
+
+/// 重建采集引擎（SCStream 停止 / 显示器拓扑变化后的自动恢复入口）。
+/// 调用前调用方须已停止旧引擎。当前显示器仍在则沿用；已消失则退回主显示器。
+/// 成功时恢复音频/隐私屏并刷新显示器列表；失败返回 Err 由调用方退避重试。
+fn rebuild_capture(
+    cur_disp: &mut MacDisplayInfo,
+    displays: &mut Vec<MacDisplayInfo>,
+    max_width: u32,
+    qos: &Qos,
+    audio_enabled: bool,
+    privacy_enabled: &mut bool,
+) -> anyhow::Result<(CaptureGuard, u32, u32)> {
+    let now_displays = list_displays();
+    if now_displays.is_empty() {
+        // 合盖/睡眠过渡态没有任何活动显示器：稍后重试，不误报
+        anyhow::bail!("no active displays (可能处于合盖/睡眠过渡态)");
+    }
+    let next = now_displays
+        .iter()
+        .find(|d| d.display_id == cur_disp.display_id)
+        .unwrap_or_else(|| now_displays.first().expect("checked non-empty"));
+    let (capture, w, h) = start_capture(next, max_width, qos.state.fps, qos.state.bitrate_kbps)?;
+    restore_stream_state(capture.0, audio_enabled, privacy_enabled);
+    *cur_disp = *next;
+    *displays = now_displays;
+    Ok((capture, w, h))
+}
+
 pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
     unsafe { mac_init_app() };
     let screen_ok = unsafe { mac_check_screen_recording() != 0 };
@@ -262,6 +316,13 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
     let mut last_reconnect = Instant::now();
     let mut last_keepalive = Instant::now();
     let mut last_tcc_poll = Instant::now();
+    let mut power_save = true;
+    let mut last_input = Instant::now();
+    let mut last_frame_change = Instant::now();
+    let mut idle_throttled = false;
+    let mut need_rebuild = false;
+    let mut rebuild_attempt: u32 = 0;
+    let mut last_topology_poll = Instant::now();
 
     loop {
         // 1. Drain stdin control commands
@@ -270,9 +331,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                 Command::Stop => return Ok(()),
                 Command::Lag { ms } => {
                     if let Some(st) = qos.on_lag(ms) {
-                        unsafe {
-                            mac_capture_set_params(capture.0, st.fps as i32, st.bitrate_kbps as i32);
-                        }
+                        unsafe { apply_stream_params(&capture, &qos, idle_throttled) };
                         status(serde_json::json!({
                             "event": "qos",
                             "fps": st.fps,
@@ -293,23 +352,26 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         if mw != max_width {
                             max_width = mw;
                             capture.stop();
-                            let (c, w, h) =
-                                start_capture(&cur_disp, max_width, st.fps, st.bitrate_kbps)?;
-                            capture = c;
-                            enc_w = w;
-                            enc_h = h;
-                            if audio_enabled {
-                                unsafe { mac_capture_set_audio(capture.0, 1) };
-                            }
-                            if privacy_enabled {
-                                privacy_enabled =
-                                    unsafe { mac_capture_set_privacy(capture.0, 1) != 0 };
+                            match start_capture(&cur_disp, max_width, st.fps, st.bitrate_kbps) {
+                                Ok((c, w, h)) => {
+                                    capture = c;
+                                    enc_w = w;
+                                    enc_h = h;
+                                    restore_stream_state(
+                                        capture.0,
+                                        audio_enabled,
+                                        &mut privacy_enabled,
+                                    );
+                                }
+                                Err(e) => {
+                                    // 重建失败不退出进程：置位后由主循环退避重试恢复
+                                    eprintln!("max_width={max_width} rebuild failed: {e:#}");
+                                    need_rebuild = true;
+                                }
                             }
                         }
                     }
-                    unsafe {
-                        mac_capture_set_params(capture.0, st.fps as i32, st.bitrate_kbps as i32);
-                    }
+                    unsafe { apply_stream_params(&capture, &qos, idle_throttled) };
                     status(serde_json::json!({
                         "event": "status",
                         "fps": st.fps,
@@ -324,6 +386,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         cur_disp.origin_x as f64,
                         cur_disp.origin_y as f64,
                     );
+                    last_input = Instant::now();
                 }
                 Command::WebrtcOffer { sdp } => match p2p.accept_offer(sdp) {
                     Ok(answer) => {
@@ -377,6 +440,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                 cur_disp.origin_x as f64,
                 cur_disp.origin_y as f64,
             );
+            last_input = Instant::now();
         }
         while let Ok(ctrl) = ctrl_rx.try_recv() {
             match ctrl {
@@ -385,32 +449,37 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     fps,
                     auto_qos,
                     max_width: new_mw,
-                    ..
+                    power_save: ps_opt,
                 } => {
+                    if let Some(ps) = ps_opt {
+                        // 开关只改状态；降帧/恢复的瞬时切换由主循环按静止判定统一处理
+                        power_save = ps;
+                        eprintln!("macos power_save={power_save}");
+                    }
                     let st = qos.set_manual(bitrate_kbps, fps, auto_qos);
                     if let Some(mw) = new_mw {
                         if mw != max_width {
                             max_width = mw;
                             capture.stop();
-                            if let Ok((c, w, h)) =
-                                start_capture(&cur_disp, max_width, st.fps, st.bitrate_kbps)
-                            {
-                                capture = c;
-                                enc_w = w;
-                                enc_h = h;
-                                if audio_enabled {
-                                    unsafe { mac_capture_set_audio(capture.0, 1) };
+                            match start_capture(&cur_disp, max_width, st.fps, st.bitrate_kbps) {
+                                Ok((c, w, h)) => {
+                                    capture = c;
+                                    enc_w = w;
+                                    enc_h = h;
+                                    restore_stream_state(
+                                        capture.0,
+                                        audio_enabled,
+                                        &mut privacy_enabled,
+                                    );
                                 }
-                                if privacy_enabled {
-                                    privacy_enabled =
-                                        unsafe { mac_capture_set_privacy(capture.0, 1) != 0 };
+                                Err(e) => {
+                                    eprintln!("max_width={max_width} rebuild failed: {e:#}");
+                                    need_rebuild = true;
                                 }
                             }
                         }
                     }
-                    unsafe {
-                        mac_capture_set_params(capture.0, st.fps as i32, st.bitrate_kbps as i32);
-                    }
+                    unsafe { apply_stream_params(&capture, &qos, idle_throttled) };
                 }
                 P2pControl::Monitor { index } => {
                     displays = list_displays();
@@ -430,13 +499,11 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                                 capture = c;
                                 enc_w = w;
                                 enc_h = h;
-                                if audio_enabled {
-                                    unsafe { mac_capture_set_audio(capture.0, 1) };
-                                }
-                                if privacy_enabled {
-                                    privacy_enabled =
-                                        unsafe { mac_capture_set_privacy(capture.0, 1) != 0 };
-                                }
+                                restore_stream_state(
+                                    capture.0,
+                                    audio_enabled,
+                                    &mut privacy_enabled,
+                                );
                                 send_monitors_dc(&p2p, &displays, active_idx);
                                 eprintln!(
                                     "macos switched to monitor #{index} id={} origin=({},{}) {}x{} -> {}x{}",
@@ -455,16 +522,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                                     })
                                     .to_string(),
                                 );
-                                if let Ok((c, w, h)) = start_capture(
-                                    &cur_disp,
-                                    max_width,
-                                    qos.state.fps,
-                                    qos.state.bitrate_kbps,
-                                ) {
-                                    capture = c;
-                                    enc_w = w;
-                                    enc_h = h;
-                                }
+                                // 旧引擎已停且新引擎启动失败：交给主循环退避重建
+                                need_rebuild = true;
                             }
                         }
                     }
@@ -541,6 +600,90 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
             unsafe { mac_pump_runloop() };
         }
 
+        // 采集引擎停止（显示器重配/插拔/驱动重置等）或拓扑巡检判定需要重建时，
+        // 自动重建 SCStream + VTCompressionSession；失败按指数退避重试，
+        // 不退出进程（被控端无人值守，退出即彻底断远控）。
+        if need_rebuild {
+            // 拓扑变化路径下旧流可能仍在：先停再建；rc<0 路径为无害空操作
+            capture.stop();
+            match rebuild_capture(
+                &mut cur_disp,
+                &mut displays,
+                max_width,
+                &qos,
+                audio_enabled,
+                &mut privacy_enabled,
+            ) {
+                Ok((c, w, h)) => {
+                    capture = c;
+                    enc_w = w;
+                    enc_h = h;
+                    rebuild_attempt = 0;
+                    need_rebuild = false;
+                    active_idx = displays
+                        .iter()
+                        .position(|d| d.display_id == cur_disp.display_id)
+                        .unwrap_or(0);
+                    // 新引擎按当前节能状态应用帧率，避免重建后丢降帧状态
+                    unsafe { apply_stream_params(&capture, &qos, idle_throttled) };
+                    send_monitors_dc(&p2p, &displays, active_idx);
+                    if p2p.is_connected() {
+                        p2p.send_dc_json(
+                            serde_json::json!({
+                                "type": "notice",
+                                "code": "display_rebuilt",
+                                "message": "显示器配置变化，画面已自动恢复推流",
+                            })
+                            .to_string(),
+                        );
+                    }
+                    status(serde_json::json!({
+                        "event": "status",
+                        "fps": qos.state.fps,
+                        "bitrate_kbps": qos.state.bitrate_kbps,
+                        "enc_w": enc_w,
+                        "enc_h": enc_h,
+                        "p2p": p2p.is_connected(),
+                    }));
+                    eprintln!(
+                        "macos capture rebuilt: display id={} {}x{} -> {}x{}",
+                        cur_disp.display_id, cur_disp.pixel_w, cur_disp.pixel_h, enc_w, enc_h
+                    );
+                }
+                Err(e) => {
+                    rebuild_attempt += 1;
+                    let backoff = Duration::from_millis(
+                        200u64.saturating_mul(1u64 << rebuild_attempt.min(4)),
+                    );
+                    eprintln!(
+                        "macos capture rebuild failed (attempt {rebuild_attempt}): {e:#}; retry in {backoff:?}"
+                    );
+                    std::thread::sleep(backoff);
+                }
+            }
+        }
+
+        // 静止节能（对齐 Windows 端）：P2P 已连接且 1.5s 内无键鼠输入、无画面变化
+        // 即降到 2fps；任一恢复条件成立瞬间回到目标帧率并补一个关键帧。
+        let now_idle = macos_logic::idle_throttled(
+            power_save,
+            p2p.is_connected(),
+            last_input.elapsed(),
+            last_frame_change.elapsed(),
+        );
+        if now_idle != idle_throttled {
+            idle_throttled = now_idle;
+            let fps = macos_logic::effective_fps(qos.state.fps, idle_throttled);
+            eprintln!("macos idle_throttled={idle_throttled} fps={fps}");
+            unsafe {
+                mac_capture_set_params(capture.0, fps as i32, qos.state.bitrate_kbps as i32);
+                if !idle_throttled {
+                    // 长时间无帧后恢复推流，补关键帧让浏览器解码器立即重同步
+                    mac_capture_force_idr(capture.0);
+                }
+            }
+        }
+
         // 3. Pop next encoded H.264 Annex-B frame from VideoToolbox
         let mut out_len: i32 = 0;
         let mut pts_ms: i64 = 0;
@@ -560,10 +703,14 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
             frame_buf.resize(out_len as usize + 65536, 0);
             continue;
         }
-        if rc < 0 {
-            anyhow::bail!("macOS capture stream stopped");
+        if rc < 0 && !need_rebuild {
+            // SCStream 已停止（显示器重配/插拔/驱动重置等）：不退出进程，自动重建
+            eprintln!("macOS capture stream stopped; scheduling rebuild");
+            need_rebuild = true;
         }
         if rc == 1 && out_len > 0 {
+            // SCStream 仅在画面内容变化时派发帧：帧到达即视为画面变化（节能恢复依据）
+            last_frame_change = Instant::now();
             let nal = &frame_buf[..out_len as usize];
             frames_sent += 1;
             if p2p.is_connected() {
@@ -634,6 +781,21 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
             }
         }
 
+        // 显示器拓扑巡检（每 2s，CG 查询开销可忽略）：插拔外接屏、分辨率变化、
+        // 合盖唤醒后自动对齐采集目标；列表为空的过渡态保留现有流。
+        if last_topology_poll.elapsed() >= Duration::from_secs(2) {
+            last_topology_poll = Instant::now();
+            let displays_now = list_displays();
+            let snaps: Vec<DisplaySnapshot> = displays_now.iter().map(snapshot).collect();
+            match macos_logic::plan_display_change(snapshot(&cur_disp), &snaps) {
+                DisplayChange::Keep | DisplayChange::WaitEmpty => {}
+                DisplayChange::Rebuild | DisplayChange::SwitchTo(_) => {
+                    eprintln!("macos display topology changed; scheduling rebuild");
+                    need_rebuild = true;
+                }
+            }
+        }
+
         if p2p.is_connected() && last_dc_stats.elapsed() >= Duration::from_secs(2) {
             let dt = last_dc_stats.elapsed().as_secs_f64();
             last_dc_stats = Instant::now();
@@ -649,8 +811,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     "enc_h": enc_h,
                     "capture": "sck",
                     "encoder": "videotoolbox_h264",
-                    "idle": false,
-                    "power_save": false,
+                    "idle": idle_throttled,
+                    "power_save": power_save,
                 })
                 .to_string(),
             );
