@@ -38,7 +38,7 @@
 |---|---|---|---|
 | Muse | `claude/*` | 网关/客户端/部署发版（见上表） | Antigravity |
 | Antigravity | `antigravity/*` | `streamer/`、远控前端 | Muse |
-| （预留）DSH | `dsh/*` | 待定，登记时划定 | 任一已登记 Agent |
+| DSH | `dsh/*` | `streamer/`、远控前端（与 Antigravity 同区，同一时间只派一家） | Muse |
 | （预留）新 Agent | `<名字>/*` | 待定，登记时划定 | 任一已登记 Agent |
 
 - **区域所有权**：每个文件/目录同一时间只有一个负责人；新 Agent 加入时先划
