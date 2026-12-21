@@ -100,8 +100,24 @@ impl ActiveUpload {
         }
         let name = sanitize_filename(raw_name).ok_or_else(|| "非法文件名".to_string())?;
         let dir = resolve_safe_dir("downloads").ok_or_else(|| "找不到 Downloads 目录".to_string())?;
-        let path = unique_dest_path(&dir, &name);
-        let file = File::create(&path).map_err(|e| format!("创建文件失败: {e}"))?;
+        let mut path = unique_dest_path(&dir, &name);
+        let file = match File::create(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                // On macOS, ~/Downloads is TCC-protected; fall back to ~/Public when denied.
+                let fallback = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .map(|h| h.join("Public"))
+                    .filter(|p| p.is_dir());
+                if let Some(pub_dir) = fallback {
+                    path = unique_dest_path(&pub_dir, &name);
+                    File::create(&path).map_err(|fe| format!("创建文件失败: {fe}"))?
+                } else {
+                    return Err(format!("没有权限写入 Downloads 目录: {e}"));
+                }
+            }
+            Err(e) => return Err(format!("创建文件失败: {e}")),
+        };
         let final_name = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -141,13 +157,18 @@ impl ActiveUpload {
     }
 }
 
-pub fn list_dir_entries(kind: &str) -> Vec<serde_json::Value> {
-    let Some(dir) = resolve_safe_dir(kind) else {
-        return Vec::new();
-    };
-    let Ok(rd) = fs::read_dir(&dir) else {
-        return Vec::new();
-    };
+pub fn list_dir_entries_checked(kind: &str) -> Result<Vec<serde_json::Value>, String> {
+    let dir = resolve_safe_dir(kind).ok_or_else(|| "找不到目标目录".to_string())?;
+    let rd = fs::read_dir(&dir).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            format!(
+                "没有权限读取 {}（请在系统设置 → 隐私与安全性 → 文件与文件夹 中允许本程序）",
+                dir.display()
+            )
+        } else {
+            format!("读取目录失败: {e}")
+        }
+    })?;
     let mut rows: Vec<(u64, String, u64)> = Vec::new();
     for entry in rd.flatten() {
         let Ok(meta) = entry.metadata() else {
@@ -157,6 +178,9 @@ pub fn list_dir_entries(kind: &str) -> Vec<serde_json::Value> {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
         let mtime = meta
             .modified()
             .ok()
@@ -166,7 +190,8 @@ pub fn list_dir_entries(kind: &str) -> Vec<serde_json::Value> {
         rows.push((mtime, name, meta.len()));
     }
     rows.sort_by(|a, b| b.0.cmp(&a.0));
-    rows.into_iter()
+    Ok(rows
+        .into_iter()
         .take(40)
         .map(|(mtime, name, size)| {
             serde_json::json!({
@@ -175,7 +200,12 @@ pub fn list_dir_entries(kind: &str) -> Vec<serde_json::Value> {
                 "mtime": mtime,
             })
         })
-        .collect()
+        .collect())
+}
+
+#[allow(dead_code)]
+pub fn list_dir_entries(kind: &str) -> Vec<serde_json::Value> {
+    list_dir_entries_checked(kind).unwrap_or_default()
 }
 
 pub fn read_file_chunks(kind: &str, raw_name: &str) -> Result<(String, u64, Vec<String>), String> {
@@ -214,5 +244,39 @@ mod tests {
         assert_eq!(sanitize_filename("hello world.pdf").as_deref(), Some("hello world.pdf"));
         assert_eq!(sanitize_filename("a/b/c.png").as_deref(), Some("c.png"));
         assert_eq!(sanitize_filename("   "), None);
+    }
+
+    #[test]
+    fn unique_dest_avoids_overwrite_and_chunks_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("omni_ft_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        let p1 = unique_dest_path(&tmp, "demo.bin");
+        assert_eq!(p1.file_name().unwrap(), "demo.bin");
+        fs::write(&p1, b"first").unwrap();
+        let p2 = unique_dest_path(&tmp, "demo.bin");
+        assert_eq!(p2.file_name().unwrap(), "demo (1).bin");
+
+        // Multi-chunk write/read test (> CHUNK_RAW_BYTES)
+        let payload: Vec<u8> = (0..(CHUNK_RAW_BYTES * 2 + 123))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let f = File::create(&p2).unwrap();
+        let mut up = ActiveUpload {
+            id: 7,
+            name: "demo (1).bin".into(),
+            path: p2.clone(),
+            file: f,
+            written: 0,
+            expected: payload.len() as u64,
+        };
+        for c in payload.chunks(CHUNK_RAW_BYTES) {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(c);
+            up.write_b64(&b64).unwrap();
+        }
+        let (_, saved_path, written) = up.finish().unwrap();
+        assert_eq!(written, payload.len() as u64);
+        assert_eq!(fs::read(&saved_path).unwrap(), payload);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

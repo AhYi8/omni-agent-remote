@@ -408,15 +408,26 @@ fn run_loop(
                             let _ = ctrl_tx.send(P2pControl::ModifierMap { meta, alt, control });
                         }
                         DcAction::FileList(dir) => {
-                            let files = crate::file_transfer::list_dir_entries(&dir);
                             if let Some(id) = sess.dc_id.or(Some(cd.id)) {
                                 if let Some(mut ch) = sess.rtc.channel(id) {
-                                    let msg = serde_json::json!({
-                                        "type": "file_list_res",
-                                        "dir": dir,
-                                        "files": files,
-                                    }).to_string();
-                                    let _ = ch.write(false, msg.as_bytes());
+                                    match crate::file_transfer::list_dir_entries_checked(&dir) {
+                                        Ok(files) => {
+                                            let msg = serde_json::json!({
+                                                "type": "file_list_res",
+                                                "dir": dir,
+                                                "files": files,
+                                            }).to_string();
+                                            let _ = ch.write(false, msg.as_bytes());
+                                        }
+                                        Err(e) => {
+                                            let msg = serde_json::json!({
+                                                "type": "notice",
+                                                "code": "file_list_err",
+                                                "message": e,
+                                            }).to_string();
+                                            let _ = ch.write(false, msg.as_bytes());
+                                        }
+                                    }
                                 }
                             }
                         }

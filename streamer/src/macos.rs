@@ -138,6 +138,8 @@ fn send_monitors_dc(p2p: &P2pHandle, displays: &[MacDisplayInfo], active_idx: us
             serde_json::json!({
                 "index": idx,
                 "name": format!("Display {}", d.display_id),
+                "x": d.origin_x,
+                "y": d.origin_y,
                 "width": d.point_w,
                 "height": d.point_h,
                 "pixel_width": d.pixel_w,
@@ -254,6 +256,9 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
     let mut privacy_enabled = false;
     let mut privacy_p2p_active = false;
     let mut last_status = Instant::now();
+    let mut last_dc_stats = Instant::now();
+    let mut frames_sent: u64 = 0;
+    let mut last_dc_frames: u64 = 0;
     let mut last_reconnect = Instant::now();
     let mut last_keepalive = Instant::now();
     let mut last_tcc_poll = Instant::now();
@@ -410,26 +415,57 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                 P2pControl::Monitor { index } => {
                     displays = list_displays();
                     if index < displays.len() {
+                        let prev_idx = active_idx;
+                        let prev_disp = cur_disp;
                         active_idx = index;
                         cur_disp = displays[index];
                         capture.stop();
-                        if let Ok((c, w, h)) = start_capture(
+                        match start_capture(
                             &cur_disp,
                             max_width,
                             qos.state.fps,
                             qos.state.bitrate_kbps,
                         ) {
-                            capture = c;
-                            enc_w = w;
-                            enc_h = h;
-                            if audio_enabled {
-                                unsafe { mac_capture_set_audio(capture.0, 1) };
+                            Ok((c, w, h)) => {
+                                capture = c;
+                                enc_w = w;
+                                enc_h = h;
+                                if audio_enabled {
+                                    unsafe { mac_capture_set_audio(capture.0, 1) };
+                                }
+                                if privacy_enabled {
+                                    privacy_enabled =
+                                        unsafe { mac_capture_set_privacy(capture.0, 1) != 0 };
+                                }
+                                send_monitors_dc(&p2p, &displays, active_idx);
+                                eprintln!(
+                                    "macos switched to monitor #{index} id={} origin=({},{}) {}x{} -> {}x{}",
+                                    cur_disp.display_id, cur_disp.origin_x, cur_disp.origin_y,
+                                    cur_disp.point_w, cur_disp.point_h, enc_w, enc_h
+                                );
                             }
-                            if privacy_enabled {
-                                privacy_enabled =
-                                    unsafe { mac_capture_set_privacy(capture.0, 1) != 0 };
+                            Err(e) => {
+                                active_idx = prev_idx;
+                                cur_disp = prev_disp;
+                                p2p.send_dc_json(
+                                    serde_json::json!({
+                                        "type": "notice",
+                                        "code": "monitor_switch_failed",
+                                        "message": format!("切换显示器失败: {e}"),
+                                    })
+                                    .to_string(),
+                                );
+                                if let Ok((c, w, h)) = start_capture(
+                                    &cur_disp,
+                                    max_width,
+                                    qos.state.fps,
+                                    qos.state.bitrate_kbps,
+                                ) {
+                                    capture = c;
+                                    enc_w = w;
+                                    enc_h = h;
+                                }
                             }
-                            send_monitors_dc(&p2p, &displays, active_idx);
                         }
                     }
                 }
@@ -529,6 +565,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
         }
         if rc == 1 && out_len > 0 {
             let nal = &frame_buf[..out_len as usize];
+            frames_sent += 1;
             if p2p.is_connected() {
                 p2p.send_frame(nal, (pts_ms.max(0) as u64) * 90);
             }
@@ -595,6 +632,28 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     );
                 }
             }
+        }
+
+        if p2p.is_connected() && last_dc_stats.elapsed() >= Duration::from_secs(2) {
+            let dt = last_dc_stats.elapsed().as_secs_f64();
+            last_dc_stats = Instant::now();
+            let dc_fps = (frames_sent - last_dc_frames) as f64 / dt;
+            last_dc_frames = frames_sent;
+            p2p.send_dc_json(
+                serde_json::json!({
+                    "type": "stats",
+                    "actual_fps": (dc_fps * 10.0).round() / 10.0,
+                    "target_fps": qos.state.fps,
+                    "bitrate_kbps": qos.state.bitrate_kbps,
+                    "enc_w": enc_w,
+                    "enc_h": enc_h,
+                    "capture": "sck",
+                    "encoder": "videotoolbox_h264",
+                    "idle": false,
+                    "power_save": false,
+                })
+                .to_string(),
+            );
         }
 
         if last_status.elapsed() > Duration::from_secs(5) {

@@ -381,6 +381,14 @@ async function remoteUploadFile(file){
   const buf = new Uint8Array(await file.arrayBuffer());
   const chunkSz = 16384;
   for(let off = 0; off < buf.length; off += chunkSz){
+    while(dc.bufferedAmount > 2 * 1024 * 1024 && dc.readyState === 'open'){
+      await new Promise(r=>setTimeout(r, 20));
+    }
+    if(dc.readyState !== 'open'){
+      if(st) st.textContent = '上传中断：P2P 连接已断开';
+      toast('上传中断：连接已断开');
+      return;
+    }
     const slice = buf.subarray(off, off + chunkSz);
     let bin = '';
     for(let i=0;i<slice.length;i+=4096){
@@ -551,6 +559,11 @@ function remoteSendClipboardImage(file){
   reader.readAsDataURL(file);
 }
 function remoteRenderMonitors(list, activeIdx){
+  const activeMon = Array.isArray(list) ? (list.find(m => m.index === activeIdx) || list[0]) : null;
+  if(remote && activeMon && activeMon.width > 0 && activeMon.height > 0){
+    remote.real_w = activeMon.width;
+    remote.real_h = activeMon.height;
+  }
   const sec = $('ccMonitorsSec');
   const grid = $('ccMonitorsGrid');
   if(!sec || !grid) return;
@@ -564,8 +577,11 @@ function remoteRenderMonitors(list, activeIdx){
   list.forEach(m=>{
     const b = document.createElement('button');
     b.type = 'button';
-    b.className = 'cc-btn' + (m.index === activeIdx ? ' on' : '');
+    b.className = 'cc-btn' + (m.index === activeIdx ? ' on active' : '');
     b.textContent = (m.primary ? '主屏 ' : '副屏 ') + (m.index + 1) + ' (' + m.width + '×' + m.height + ')';
+    if(typeof m.x === 'number' && typeof m.y === 'number'){
+      b.title = '坐标偏移 (' + m.x + ', ' + m.y + ')';
+    }
     b.onclick = ()=>{
       if(remote && remote.p2pDc && remote.p2pDc.readyState === 'open'){
         remote.p2pDc.send(JSON.stringify({type:'monitor', index:m.index}));
@@ -1077,7 +1093,8 @@ async function remoteTryP2p(){
           remoteShowSyncedImg(b64);
         } else if(msg && msg.type === 'file_up_done'){
           const st = $('ccFileStatus');
-          if(st) st.textContent = '已上传：' + msg.name + '（' + (msg.size/1024).toFixed(1) + ' KB）';
+          const loc = msg.path ? (' -> ' + msg.path) : '';
+          if(st) st.textContent = '已上传：' + msg.name + '（' + (msg.size/1024).toFixed(1) + ' KB）' + loc;
           toast('文件已保存到远端：' + msg.name);
         } else if(msg && msg.type === 'file_up_err'){
           const st = $('ccFileStatus');
