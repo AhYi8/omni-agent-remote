@@ -14,8 +14,8 @@ const adminHtml = fs.readFileSync(path.join(ROOT, 'admin.html'), 'utf8');
 assert(remoteCss.includes('touch-action:none'), 'video must disable browser touch scrolling');
 assert(remoteCss.includes('#remoteWrap.is-pseudo-fs'), 'iOS pseudo-fullscreen CSS required');
 assert(remoteCss.includes('#remoteZoomBadge'), 'zoom reset badge CSS required');
-assert(adminHtml.includes('/static/remote.css?v=0.7.10'), 'admin.html remote.css cache bust updated');
-assert(adminHtml.includes('/static/remote.js?v=0.7.10'), 'admin.html remote.js cache bust updated');
+assert(adminHtml.includes('/static/remote.css?v=0.7.12'), 'admin.html remote.css cache bust updated');
+assert(adminHtml.includes('/static/remote.js?v=0.7.12'), 'admin.html remote.js cache bust updated');
 
 // 2. Build a lightweight DOM + timer sandbox and execute remote.js
 function makeHarness(opts = {}) {
@@ -43,8 +43,10 @@ function makeHarness(opts = {}) {
         add: c => classes.add(c),
         remove: c => classes.delete(c),
         contains: c => classes.has(c),
+        toggle: (c, f) => { if (f === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else { if (f) classes.add(c); else classes.delete(c); } },
       },
       appendChild(el) { this.children.push(el); els[el.id] = el; },
+      querySelector() { return null; },
       focus() {},
       getBoundingClientRect() {
         return opts.rect || { left: 0, top: 0, width: 400, height: 800 };

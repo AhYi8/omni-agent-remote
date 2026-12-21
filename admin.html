@@ -55,7 +55,7 @@ border:1px solid var(--border);padding:11px 20px;border-radius:11px;opacity:0;tr
 .toast.show{opacity:1}
 h2{font-size:16px;margin:0 0 14px}
 </style>
-<link rel="stylesheet" href="/static/remote.css?v=0.7.11">
+<link rel="stylesheet" href="/static/remote.css?v=0.7.12">
 </head>
 <body>
 <div id="login" class="card hidden">
@@ -169,6 +169,8 @@ h2{font-size:16px;margin:0 0 14px}
         <button id="remoteStartBtn" onclick="remoteStart()">连接并操控</button>
         <button class="ghost" onclick="remoteStop()">断开</button>
         <button class="ghost" onclick="remoteFullscreen()">全屏</button>
+        <button class="ghost" id="remoteKbBtn" type="button" onclick="remoteToggleKeyboard()">键盘</button>
+        <button class="ghost hidden" id="remoteFloatMouseToggle" type="button" onclick="remoteToggleFloatMouse()">悬浮鼠标</button>
         <label class="hud-switch"><input type="checkbox" id="remoteHudToggle" checked onchange="remoteHudVisible()">状态框</label>
       </div>
       <span class="muted" id="remoteInfo">选一台在线的 Windows / macOS 电脑，点连接后在画面上直接用鼠标键盘操控</span>
@@ -976,6 +978,6 @@ $('pwChange').onclick = async ()=>{
   catch(e){ showLogin(); }
 })();
 </script>
-<script src="/static/remote.js?v=0.7.11"></script>
+<script src="/static/remote.js?v=0.7.12"></script>
 </body>
 </html>
