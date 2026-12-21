@@ -1299,6 +1299,7 @@ async function remoteStop(notify=true){
   const sid = remote.session_id;
   clearInterval(remote.statusTimer);
   if(typeof remoteResetView === 'function') remoteResetView();
+  if(typeof remoteCloseKeyboard === 'function') remoteCloseKeyboard();
   clearInterval(remote.stallTimer);
   clearInterval(remote.pingTimer);
   clearTimeout(remote.reconnectTimer);
@@ -1581,11 +1582,13 @@ function remoteNorm(e){
     clearLongPress();
     if(touchState.mode === 'pending'){
       const pt = remoteNorm({clientX: touchState.startX, clientY: touchState.startY});
+      remoteSyncFloatMouseToNorm(pt.nx, pt.ny);
       remoteQueue({type:'move', ...pt});
       remoteQueue({type:'down', button:'left', ...pt});
       remoteQueue({type:'up', button:'left', ...pt});
     }else if(touchState.mode === 'drag'){
       const pt = remoteNorm({clientX: touchState.lastX, clientY: touchState.lastY});
+      remoteSyncFloatMouseToNorm(pt.nx, pt.ny);
       remoteQueue({type:'move', ...pt});
       remoteQueue({type:'up', button:'left', ...pt});
     }
@@ -1676,4 +1679,361 @@ function remoteNorm(e){
     if(remote.heldKeys) remote.heldKeys.delete(key);
     remoteQueue({type:'key_up', key});
   }, true);
+})();
+// ---- mobile keyboard trigger & floating mouse (touch-only) ----
+let remoteKbOpen = false;
+let remoteFloatMouseHidden = false;
+try{ remoteFloatMouseHidden = localStorage.getItem('war_float_mouse_hidden') === '1'; }catch(_){}
+let remoteFloatState = {
+  nx: 0.65,
+  ny: 0.55,
+  expanded: false,
+  initialized: false,
+};
+
+function remoteSendKeyTap(key){
+  if(!remote) return;
+  remoteQueue({type:'key_down', key});
+  remoteQueue({type:'key_up', key});
+}
+
+function remoteAdjustForViewport(){
+  const w = $('remoteWrap');
+  if(!w) return;
+  const vv = window.visualViewport;
+  if(!remoteKbOpen || !vv){
+    w.classList.remove('kb-open');
+    w.style.paddingBottom = '';
+    return;
+  }
+  const kbHeight = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+  if(kbHeight > 80){
+    w.classList.add('kb-open');
+    w.style.paddingBottom = Math.min(kbHeight, 360) + 'px';
+  }else{
+    w.classList.remove('kb-open');
+    w.style.paddingBottom = '';
+  }
+}
+
+function remoteEnsureKbUi(){
+  const w = $('remoteWrap');
+  if(!w) return null;
+  if(remoteIsTouchDevice() && !$('remoteKbFab')){
+    const fab = document.createElement('button');
+    fab.id = 'remoteKbFab';
+    fab.type = 'button';
+    fab.textContent = '⌨ 键盘';
+    fab.addEventListener('click', ev=>{ ev.stopPropagation(); remoteToggleKeyboard(); });
+    w.appendChild(fab);
+  }
+  let bar = $('remoteKbBar');
+  if(!bar){
+    bar = document.createElement('div');
+    bar.id = 'remoteKbBar';
+    bar.className = 'hidden';
+    bar.innerHTML =
+      '<input id="remoteMobileKbInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" placeholder="点此打字，中文选词后自动发出">' +
+      '<button type="button" id="remoteKbBsBtn">退格</button>' +
+      '<button type="button" id="remoteKbEnterBtn">回车</button>' +
+      '<button type="button" id="remoteKbCloseBtn">收起</button>';
+    bar.addEventListener('touchstart', ev=>ev.stopPropagation(), {passive:true});
+    bar.addEventListener('mousedown', ev=>ev.stopPropagation());
+    bar.addEventListener('click', ev=>ev.stopPropagation());
+    w.appendChild(bar);
+
+    const inp = $('remoteMobileKbInput');
+    if(inp){
+      inp.composing = false;
+      inp.addEventListener('compositionstart', ()=>{ inp.composing = true; });
+      inp.addEventListener('compositionend', e=>{
+        inp.composing = false;
+        const text = e.data || inp.value || '';
+        if(remote && text) remoteQueue({type:'text', text});
+        inp.value = '';
+      });
+      inp.addEventListener('input', e=>{
+        if(!remote || inp.composing || (e && e.isComposing)) return;
+        const it = (e && e.inputType) || '';
+        if(it === 'deleteContentBackward'){
+          remoteSendKeyTap('Backspace');
+          inp.value = '';
+          return;
+        }
+        if(it === 'insertLineBreak' || it === 'insertParagraph'){
+          remoteSendKeyTap('Enter');
+          inp.value = '';
+          return;
+        }
+        if(inp.value){
+          remoteQueue({type:'text', text: inp.value});
+          inp.value = '';
+        }
+      });
+      inp.addEventListener('keydown', e=>{
+        if(!remote || inp.composing || e.isComposing) return;
+        if(e.key === 'Backspace' && !inp.value){
+          e.preventDefault();
+          remoteSendKeyTap('Backspace');
+        }else if(e.key === 'Enter'){
+          e.preventDefault();
+          if(inp.value){
+            remoteQueue({type:'text', text: inp.value});
+            inp.value = '';
+          }
+          remoteSendKeyTap('Enter');
+        }else if(e.key === 'Escape'){
+          e.preventDefault();
+          remoteCloseKeyboard();
+        }
+      });
+    }
+    const bs = $('remoteKbBsBtn');
+    if(bs) bs.addEventListener('click', ()=>{
+      remoteSendKeyTap('Backspace');
+      const i = $('remoteMobileKbInput'); if(i) i.focus();
+    });
+    const en = $('remoteKbEnterBtn');
+    if(en) en.addEventListener('click', ()=>{
+      const i = $('remoteMobileKbInput');
+      if(remote && i && i.value){ remoteQueue({type:'text', text: i.value}); i.value = ''; }
+      remoteSendKeyTap('Enter');
+      if(i) i.focus();
+    });
+    const cl = $('remoteKbCloseBtn');
+    if(cl) cl.addEventListener('click', ()=>remoteCloseKeyboard());
+  }
+  return bar;
+}
+
+function remoteOpenKeyboard(){
+  if(!remote){ toast('请先连接远程桌面'); return; }
+  const bar = remoteEnsureKbUi();
+  if(!bar) return;
+  remoteKbOpen = true;
+  bar.classList.remove('hidden');
+  const inp = $('remoteMobileKbInput');
+  if(inp){
+    inp.focus();
+    try{ inp.click(); }catch(_){}
+  }
+  remoteAdjustForViewport();
+}
+
+function remoteCloseKeyboard(){
+  remoteKbOpen = false;
+  const bar = $('remoteKbBar');
+  if(bar) bar.classList.add('hidden');
+  const inp = $('remoteMobileKbInput');
+  if(inp){ inp.value = ''; inp.composing = false; inp.blur(); }
+  remoteAdjustForViewport();
+}
+
+function remoteToggleKeyboard(){
+  if(remoteKbOpen) remoteCloseKeyboard();
+  else remoteOpenKeyboard();
+}
+
+function remoteFloatMouseToPx(nx, ny){
+  const w = $('remoteWrap'), v = $('remoteVideo'), fm = $('remoteFloatMouse');
+  if(!w || !fm || !v) return {x: 16, y: 16};
+  const wr = w.getBoundingClientRect();
+  const vr = v.getBoundingClientRect();
+  const vw = v.videoWidth || 1920, vh = v.videoHeight || 1200;
+  const fit = (typeof remotePrefs !== 'undefined' && remotePrefs && remotePrefs.fitMode) || 'contain';
+  const scale = fit === 'cover' ? Math.max(vr.width/vw, vr.height/vh) : Math.min(vr.width/vw, vr.height/vh);
+  const cw = vw * scale, ch = vh * scale;
+  const ox = vr.left - wr.left + (vr.width - cw)/2;
+  const oy = vr.top - wr.top + (vr.height - ch)/2;
+  const elW = fm.offsetWidth || (remoteFloatState.expanded ? 168 : 46);
+  const elH = fm.offsetHeight || (remoteFloatState.expanded ? 156 : 46);
+  const maxX = Math.max(0, (wr.width || w.clientWidth || 300) - elW);
+  const maxY = Math.max(0, (wr.height || w.clientHeight || 300) - elH);
+  return {
+    x: Math.min(maxX, Math.max(0, ox + nx * cw - elW / 2)),
+    y: Math.min(maxY, Math.max(0, oy + ny * ch - elH / 2)),
+  };
+}
+
+function remotePositionFloatMouse(){
+  const fm = $('remoteFloatMouse');
+  if(!fm) return;
+  const pos = remoteFloatMouseToPx(remoteFloatState.nx, remoteFloatState.ny);
+  fm.style.left = Math.round(pos.x) + 'px';
+  fm.style.top = Math.round(pos.y) + 'px';
+}
+
+function remoteSyncFloatMouseToNorm(nx, ny){
+  if(!remoteIsTouchDevice()) return;
+  remoteFloatState.nx = Math.min(1, Math.max(0, nx));
+  remoteFloatState.ny = Math.min(1, Math.max(0, ny));
+  remotePositionFloatMouse();
+}
+
+function remoteSendFloatAction(type, extra){
+  if(!remote){ toast('请先连接远程桌面'); return; }
+  const pt = {nx: remoteFloatState.nx, ny: remoteFloatState.ny};
+  if(type === 'click'){
+    const btn = (extra && extra.button) || 'left';
+    remoteQueue({type:'move', ...pt});
+    remoteQueue({type:'down', button: btn, ...pt});
+    remoteQueue({type:'up', button: btn, ...pt});
+  }else if(type === 'wheel'){
+    remoteQueue({type:'wheel', delta_y: (extra && extra.delta_y) || 0, delta_x: 0, ...pt});
+  }
+}
+
+function remoteEnsureFloatMouse(){
+  if(!remoteIsTouchDevice()) return null;
+  const toggleBtn = $('remoteFloatMouseToggle');
+  if(toggleBtn){
+    toggleBtn.classList.remove('hidden');
+    toggleBtn.textContent = remoteFloatMouseHidden ? '显示悬浮鼠标' : '隐藏悬浮鼠标';
+  }
+  const w = $('remoteWrap');
+  if(!w) return null;
+  let fm = $('remoteFloatMouse');
+  if(!fm){
+    fm = document.createElement('div');
+    fm.id = 'remoteFloatMouse';
+    fm.innerHTML =
+      '<div class="fm-chip" title="拖动定位，轻点展开">🖱</div>' +
+      '<div class="fm-panel">' +
+        '<div class="fm-head"><span>拖动定位光标</span><button type="button" class="fm-close" aria-label="收起">×</button></div>' +
+        '<div class="fm-body">' +
+          '<button type="button" class="fm-btn fm-left">左键</button>' +
+          '<div class="fm-mid">' +
+            '<button type="button" class="fm-btn fm-up">▲</button>' +
+            '<button type="button" class="fm-btn fm-middle">中键</button>' +
+            '<button type="button" class="fm-btn fm-down">▼</button>' +
+          '</div>' +
+          '<button type="button" class="fm-btn fm-right">右键</button>' +
+        '</div>' +
+      '</div>';
+    w.appendChild(fm);
+
+    let dragStart = null;
+    let moved = false;
+    let lastEmit = 0;
+    const startDrag = (cx, cy)=>{
+      const rect = fm.getBoundingClientRect();
+      dragStart = {cx, cy, left: rect.left, top: rect.top};
+      moved = false;
+    };
+    const moveDrag = (cx, cy)=>{
+      if(!dragStart) return;
+      const dx = cx - dragStart.cx, dy = cy - dragStart.cy;
+      if(Math.hypot(dx, dy) > 8) moved = true;
+      if(!moved) return;
+      const wr = w.getBoundingClientRect();
+      const elW = fm.offsetWidth || 46;
+      const elH = fm.offsetHeight || 46;
+      const nxPx = Math.min(Math.max(0, (wr.width || w.clientWidth || 300) - elW), Math.max(0, dragStart.left - wr.left + dx));
+      const nyPx = Math.min(Math.max(0, (wr.height || w.clientHeight || 300) - elH), Math.max(0, dragStart.top - wr.top + dy));
+      fm.style.left = Math.round(nxPx) + 'px';
+      fm.style.top = Math.round(nyPx) + 'px';
+      const center = remoteNorm({clientX: wr.left + nxPx + elW/2, clientY: wr.top + nyPx + elH/2});
+      remoteFloatState.nx = center.nx;
+      remoteFloatState.ny = center.ny;
+      const now = performance.now();
+      if(remote && now - lastEmit >= 16){
+        lastEmit = now;
+        remoteQueue({type:'move', nx: center.nx, ny: center.ny});
+      }
+    };
+    const endDrag = (toggleOnTap)=>{
+      const wasMoved = moved;
+      dragStart = null;
+      if(toggleOnTap && !wasMoved && !remoteFloatState.expanded){
+        remoteFloatState.expanded = true;
+        fm.classList.add('expanded');
+        remotePositionFloatMouse();
+      }
+    };
+
+    const chip = fm.querySelector('.fm-chip');
+    const head = fm.querySelector('.fm-head');
+    const stopAll = ev=>{ ev.stopPropagation(); };
+    fm.addEventListener('touchstart', stopAll, {passive:false});
+    fm.addEventListener('touchmove', stopAll, {passive:false});
+    fm.addEventListener('touchend', stopAll, {passive:false});
+    fm.addEventListener('mousedown', stopAll);
+    fm.addEventListener('click', stopAll);
+
+    if(chip){
+      chip.addEventListener('touchstart', ev=>{
+        ev.preventDefault(); ev.stopPropagation();
+        if(ev.touches && ev.touches[0]) startDrag(ev.touches[0].clientX, ev.touches[0].clientY);
+      }, {passive:false});
+      chip.addEventListener('touchmove', ev=>{
+        ev.preventDefault(); ev.stopPropagation();
+        if(ev.touches && ev.touches[0]) moveDrag(ev.touches[0].clientX, ev.touches[0].clientY);
+      }, {passive:false});
+      chip.addEventListener('touchend', ev=>{
+        ev.preventDefault(); ev.stopPropagation();
+        endDrag(true);
+      }, {passive:false});
+      chip.addEventListener('click', ev=>{
+        ev.stopPropagation();
+        if(!remoteFloatState.expanded){
+          remoteFloatState.expanded = true;
+          fm.classList.add('expanded');
+          remotePositionFloatMouse();
+        }
+      });
+    }
+    if(head){
+      head.addEventListener('touchstart', ev=>{
+        if(ev.target && ev.target.classList && ev.target.classList.contains('fm-close')) return;
+        ev.preventDefault(); ev.stopPropagation();
+        if(ev.touches && ev.touches[0]) startDrag(ev.touches[0].clientX, ev.touches[0].clientY);
+      }, {passive:false});
+      head.addEventListener('touchmove', ev=>{
+        ev.preventDefault(); ev.stopPropagation();
+        if(ev.touches && ev.touches[0]) moveDrag(ev.touches[0].clientX, ev.touches[0].clientY);
+      }, {passive:false});
+      head.addEventListener('touchend', ev=>{
+        ev.stopPropagation();
+        endDrag(false);
+      }, {passive:false});
+    }
+    const closeBtn = fm.querySelector('.fm-close');
+    if(closeBtn) closeBtn.addEventListener('click', ev=>{
+      ev.stopPropagation();
+      remoteFloatState.expanded = false;
+      fm.classList.remove('expanded');
+      remotePositionFloatMouse();
+    });
+    const bindBtn = (sel, fn)=>{
+      const el = fm.querySelector(sel);
+      if(!el) return;
+      el.addEventListener('click', ev=>{ ev.stopPropagation(); fn(); });
+    };
+    bindBtn('.fm-left', ()=>remoteSendFloatAction('click', {button:'left'}));
+    bindBtn('.fm-right', ()=>remoteSendFloatAction('click', {button:'right'}));
+    bindBtn('.fm-middle', ()=>remoteSendFloatAction('click', {button:'middle'}));
+    bindBtn('.fm-up', ()=>remoteSendFloatAction('wheel', {delta_y: 120}));
+    bindBtn('.fm-down', ()=>remoteSendFloatAction('wheel', {delta_y: -120}));
+  }
+  fm.classList.toggle('hidden', remoteFloatMouseHidden);
+  if(!remoteFloatMouseHidden) remotePositionFloatMouse();
+  return fm;
+}
+
+function remoteToggleFloatMouse(){
+  remoteFloatMouseHidden = !remoteFloatMouseHidden;
+  try{ localStorage.setItem('war_float_mouse_hidden', remoteFloatMouseHidden ? '1' : '0'); }catch(_){}
+  remoteEnsureFloatMouse();
+}
+
+(function(){
+  if(window.visualViewport && typeof window.visualViewport.addEventListener === 'function'){
+    window.visualViewport.addEventListener('resize', remoteAdjustForViewport);
+    window.visualViewport.addEventListener('scroll', remoteAdjustForViewport);
+  }
+  window.addEventListener('resize', ()=>{
+    if(remoteIsTouchDevice() && !remoteFloatMouseHidden) remotePositionFloatMouse();
+  });
+  remoteEnsureKbUi();
+  if(remoteIsTouchDevice()) remoteEnsureFloatMouse();
 })();
