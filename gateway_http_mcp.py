@@ -244,8 +244,44 @@ class McpRoutes:
                 result = self._file_transfer(
                     name, args, self._agent(host_name))
             elif name == "dsh":
-                result = self._agent(host_name).call(
-                    "dsh_call", args, timeout=330)
+                dsh_action = str(args.get("action") or "").strip()
+                if dsh_action == "prompt":
+                    try:
+                        result = self._agent(host_name).call(
+                            "dsh_call", args, timeout=30)
+                        if (isinstance(result, dict)
+                                and not result.get("isError")
+                                and result.get("content")):
+                            txt = result["content"][0].get("text", "")
+                            try:
+                                data = json.loads(txt)
+                            except Exception:
+                                data = None
+                            if isinstance(data, dict) and data.get("async"):
+                                sid_disp = data.get("session_id") or args.get("session_id") or ""
+                                jid_disp = data.get("job_id") or ""
+                                note = (f"已派活给 DSH（会话 {sid_disp}，任务 {jid_disp}），"
+                                        "正在后台执行，请使用 dsh action=read/stats/todos 查看进度。")
+                                result = {
+                                    "content": [{"type": "text", "text": f"{note}\n{txt}"}],
+                                    "isError": False,
+                                }
+                    except RuntimeError as e:
+                        if "timed out" in str(e).lower():
+                            sid_disp = args.get("session_id") or ""
+                            msg = (f"派活等待客户端确认超时（会话 {sid_disp}）。"
+                                   "如果是旧版同步客户端，任务可能已经发给 DSH 并在后台运行；"
+                                   "请勿重复盲发，先用 dsh action=read/stats/todos 查看进度，"
+                                   "并尽快将客户端升级到支持异步派活的新版本（Windows >= 0.6.17 / Unix >= 0.2.2）。")
+                            result = {
+                                "content": [{"type": "text", "text": msg}],
+                                "isError": False,
+                            }
+                        else:
+                            raise
+                else:
+                    result = self._agent(host_name).call(
+                        "dsh_call", args, timeout=60)
             elif name == "Drag":
                 agent = self._agent(host_name)
                 def _pt(v):
