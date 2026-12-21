@@ -419,6 +419,20 @@ class AdminRoutes:
             self.audit.write({"event": "admin_host_toggle", "ip": ip,
                          "host": name, "disabled": disabled})
             self._send_json(200, {"ok": ok, "disabled": disabled})
+        elif path == "/admin/api/hosts/rename" and method == "POST":
+            if self.registry is None:
+                self._send_json(503, {"error": "agent hosts not enabled"})
+                return
+            name = str(body.get("name", ""))
+            new_name = str(body.get("new_name", ""))
+            ok, cleaned, err = self.registry.rename(name, new_name)
+            if not ok:
+                code = 404 if err == "未知设备" else 400
+                self._send_json(code, {"error": err})
+                return
+            self.audit.write({"event": "admin_host_rename", "ip": ip,
+                              "host": name, "new_name": cleaned})
+            self._send_json(200, {"ok": True, "name": cleaned})
         elif path == "/admin/api/default-device" and method == "POST":
             if self.registry is None:
                 self._send_json(503, {"error": "agent hosts not enabled"})
