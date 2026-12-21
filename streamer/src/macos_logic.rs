@@ -2,6 +2,8 @@
 //!
 //! 只做判定与决策，不触碰任何系统 API；`macos.rs` 按结论执行降帧与重建。
 
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
 use std::time::Duration;
 
 /// 静止节能窗口：无键鼠输入且无画面变化持续超过该时长即降帧（对齐 Windows `session.rs` 的 1.5s）。
@@ -9,6 +11,90 @@ pub const IDLE_WINDOW: Duration = Duration::from_millis(1500);
 
 /// 节能状态下的目标帧率（对齐 Windows 端 2fps）。
 pub const IDLE_FPS: u32 = 2;
+
+/// 启动时若无活动显示器（屏幕睡眠/黑屏），最多等待重试的总时长（至少 10 秒，
+/// 同时低于 agent.py 15 秒启动超时，确保能返回友好错误而不是被强杀）。
+pub const STARTUP_DISPLAY_WAIT: Duration = Duration::from_secs(10);
+
+/// 启动等待期间轮询活动显示器的间隔。
+pub const STARTUP_DISPLAY_POLL_INTERVAL: Duration = Duration::from_millis(300);
+
+/// 启动等待期间重复触发 IOKit 唤醒声明的最小间隔，避免高频打扰 powerd。
+pub const STARTUP_WAKE_INTERVAL: Duration = Duration::from_secs(3);
+
+/// 推流中显示器睡眠导致 rebuild 失败时，重复触发唤醒的最小间隔。
+pub const REBUILD_WAKE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// 推流中 rebuild 连续失败的日志降频间隔（前 REBUILD_LOG_INITIAL_ATTEMPTS 次每次都打，
+/// 之后每满该间隔才汇总输出一次，避免无限刷日志）。
+pub const REBUILD_LOG_INTERVAL: Duration = Duration::from_secs(30);
+
+/// 推流中 rebuild 连续失败前几次全量记录日志，便于第一时间看到异常与退避。
+pub const REBUILD_LOG_INITIAL_ATTEMPTS: u32 = 3;
+
+/// 启动时唤醒显示器失败后的大白话报错文案。
+pub const DISPLAY_ASLEEP_STARTUP_ERROR: &str =
+    "被控电脑屏幕正在睡眠，唤醒失败，请动一下鼠标或按任意键后重连";
+
+/// 启动阶段未发现活动显示器时的下一步动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupDisplayAction {
+    /// 先调用系统公开 API 声明用户活动唤醒显示器，再休眠指定时长后重试。
+    WakeAndRetry(Duration),
+    /// 近期已触发过唤醒，直接休眠指定时长后重试。
+    Retry(Duration),
+    /// 已达到等待上限，终止启动并返回友好错误。
+    Fail,
+}
+
+/// 决策启动阶段无活动显示器时应唤醒重试、继续等待还是报错退出。
+pub fn plan_startup_display_wait(
+    elapsed: Duration,
+    since_last_wake: Option<Duration>,
+) -> StartupDisplayAction {
+    if elapsed >= STARTUP_DISPLAY_WAIT {
+        return StartupDisplayAction::Fail;
+    }
+    let remaining = STARTUP_DISPLAY_WAIT.saturating_sub(elapsed);
+    let wait = STARTUP_DISPLAY_POLL_INTERVAL.min(remaining);
+    if since_last_wake.map_or(true, |d| d >= STARTUP_WAKE_INTERVAL) {
+        StartupDisplayAction::WakeAndRetry(wait)
+    } else {
+        StartupDisplayAction::Retry(wait)
+    }
+}
+
+/// 判断报错是否属于「无活动显示器」（CGGetActiveDisplayList 为空或 SCShareableContent 无 SCDisplay）。
+pub fn is_no_active_display_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("no active display")
+        || lower.contains("no active scdisplay")
+        || lower.contains("no active macos display")
+}
+
+/// 计算推流重建失败后的退避间隔：400ms -> 800ms -> 1.6s -> 3.2s -> 上限 5s。
+pub fn rebuild_backoff(attempt: u32) -> Duration {
+    let clamped = attempt.max(1);
+    if clamped >= 5 {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_millis(200u64.saturating_mul(1u64 << clamped))
+    }
+}
+
+/// 推流中 rebuild 失败时，是否应调用唤醒显示器（仅在无活动显示器且距上次唤醒满间隔时触发）。
+pub fn should_wake_on_rebuild(
+    no_active_displays: bool,
+    since_last_wake: Option<Duration>,
+) -> bool {
+    no_active_displays && since_last_wake.map_or(true, |d| d >= REBUILD_WAKE_INTERVAL)
+}
+
+/// 推流中 rebuild 失败日志降频：前几次立即打，之后按 REBUILD_LOG_INTERVAL 降频汇总输出。
+pub fn should_log_rebuild_failure(attempt: u32, since_last_log: Option<Duration>) -> bool {
+    attempt <= REBUILD_LOG_INITIAL_ATTEMPTS
+        || since_last_log.map_or(true, |d| d >= REBUILD_LOG_INTERVAL)
+}
 
 /// 是否应处于静止降帧状态。
 ///
@@ -157,5 +243,93 @@ mod tests {
         let active = disp(1, 3024, 1890, true);
         // 合盖/睡眠过渡态列表为空：保留现有流，避免误拆
         assert_eq!(plan_display_change(active, &[]), DisplayChange::WaitEmpty);
+    }
+
+    #[test]
+    fn startup_display_wait_wakes_then_polls_then_fails_at_10s() {
+        // 首次发现无活动显示器：立刻唤醒并按轮询间隔等待
+        assert_eq!(
+            plan_startup_display_wait(Duration::ZERO, None),
+            StartupDisplayAction::WakeAndRetry(STARTUP_DISPLAY_POLL_INTERVAL)
+        );
+        // 刚唤醒不久：仅等待不重复唤醒
+        assert_eq!(
+            plan_startup_display_wait(
+                Duration::from_millis(600),
+                Some(Duration::from_millis(600))
+            ),
+            StartupDisplayAction::Retry(STARTUP_DISPLAY_POLL_INTERVAL)
+        );
+        // 超过唤醒间隔：再次补发唤醒
+        assert_eq!(
+            plan_startup_display_wait(Duration::from_secs(3), Some(STARTUP_WAKE_INTERVAL)),
+            StartupDisplayAction::WakeAndRetry(STARTUP_DISPLAY_POLL_INTERVAL)
+        );
+        // 接近 10 秒上限：收尾休眠裁剪到剩余时间，确保总等待 >= 10s
+        assert_eq!(
+            plan_startup_display_wait(
+                Duration::from_millis(9900),
+                Some(Duration::from_millis(900))
+            ),
+            StartupDisplayAction::Retry(Duration::from_millis(100))
+        );
+        // 满 10 秒：放弃并返回失败
+        assert_eq!(
+            plan_startup_display_wait(STARTUP_DISPLAY_WAIT, Some(Duration::from_secs(1))),
+            StartupDisplayAction::Fail
+        );
+        assert!(STARTUP_DISPLAY_WAIT >= Duration::from_secs(10));
+        assert!(DISPLAY_ASLEEP_STARTUP_ERROR.contains("睡眠"));
+    }
+
+    #[test]
+    fn detects_no_active_display_errors() {
+        assert!(is_no_active_display_error(
+            "no active displays (可能处于合盖/睡眠过渡态)"
+        ));
+        assert!(is_no_active_display_error(
+            "mac_capture_start failed: no active SCDisplay"
+        ));
+        assert!(is_no_active_display_error("no active macOS displays found"));
+        assert!(!is_no_active_display_error(
+            "VTCompressionSessionCreate failed: -12908"
+        ));
+    }
+
+    #[test]
+    fn rebuild_backoff_grows_and_caps_at_5s() {
+        assert_eq!(rebuild_backoff(0), Duration::from_millis(400));
+        assert_eq!(rebuild_backoff(1), Duration::from_millis(400));
+        assert_eq!(rebuild_backoff(2), Duration::from_millis(800));
+        assert_eq!(rebuild_backoff(3), Duration::from_millis(1600));
+        assert_eq!(rebuild_backoff(4), Duration::from_millis(3200));
+        assert_eq!(rebuild_backoff(5), Duration::from_secs(5));
+        assert_eq!(rebuild_backoff(100), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn rebuild_wake_only_on_no_displays_and_throttled() {
+        assert!(!should_wake_on_rebuild(false, None));
+        assert!(should_wake_on_rebuild(true, None));
+        assert!(!should_wake_on_rebuild(
+            true,
+            Some(REBUILD_WAKE_INTERVAL - Duration::from_millis(1))
+        ));
+        assert!(should_wake_on_rebuild(true, Some(REBUILD_WAKE_INTERVAL)));
+    }
+
+    #[test]
+    fn rebuild_failure_logging_throttles_after_initial_attempts() {
+        assert!(should_log_rebuild_failure(1, None));
+        assert!(should_log_rebuild_failure(2, Some(Duration::from_millis(400))));
+        assert!(should_log_rebuild_failure(3, Some(Duration::from_millis(800))));
+        // 第 4 次起在降频窗口内抑制日志
+        assert!(!should_log_rebuild_failure(
+            4,
+            Some(REBUILD_LOG_INTERVAL - Duration::from_secs(1))
+        ));
+        // 达到降频间隔后允许汇总输出一次
+        assert!(should_log_rebuild_failure(4, Some(REBUILD_LOG_INTERVAL)));
+        assert!(should_log_rebuild_failure(20, Some(REBUILD_LOG_INTERVAL)));
     }
 }

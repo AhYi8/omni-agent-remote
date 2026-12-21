@@ -6,6 +6,7 @@
 #import <VideoToolbox/VideoToolbox.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
 #import <QuartzCore/QuartzCore.h>
 #import <dispatch/dispatch.h>
 #import <dlfcn.h>
@@ -684,6 +685,22 @@ int32_t mac_check_screen_recording(void) {
 
 int32_t mac_check_accessibility(void) {
     return AXIsProcessTrusted() ? 1 : 0;
+}
+
+static os_unfair_lock gWakeLock = OS_UNFAIR_LOCK_INIT;
+static IOPMAssertionID gWakeAssertionId = kIOPMNullAssertionID;
+
+// Public IOKit power management API (macOS 10.7.3+): declare local user activity
+// to power on a sleeping display and reset the idle display sleep timer.
+int32_t mac_wake_display(void) {
+    os_unfair_lock_lock(&gWakeLock);
+    IOReturn ret = IOPMAssertionDeclareUserActivity(
+        CFSTR("omni-agent-remote wake display"),
+        kIOPMUserActiveLocal,
+        &gWakeAssertionId
+    );
+    os_unfair_lock_unlock(&gWakeLock);
+    return (ret == kIOReturnSuccess) ? 1 : 0;
 }
 
 int32_t mac_list_displays(MacDisplayInfo *out_buf, int32_t max_count) {

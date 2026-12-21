@@ -3,12 +3,13 @@
 
 use crate::control::{status, Command};
 use crate::mac_input::MacInput;
-use crate::macos_logic::{self, DisplayChange, DisplaySnapshot};
+use crate::macos_logic::{self, DisplayChange, DisplaySnapshot, StartupDisplayAction};
 use crate::p2p::{P2pControl, P2pHandle};
 use crate::qos::Qos;
 use crate::rtsp::Publisher;
 use crate::scale::compute_enc_dims;
 use crate::{Args, InputEvent};
+use std::collections::VecDeque;
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -30,6 +31,7 @@ extern "C" {
     fn mac_init_app();
     fn mac_check_screen_recording() -> i32;
     fn mac_check_accessibility() -> i32;
+    fn mac_wake_display() -> i32;
     fn mac_list_displays(out_buf: *mut MacDisplayInfo, max_count: i32) -> i32;
     fn mac_capture_start(
         display_id: u32,
@@ -61,12 +63,20 @@ extern "C" {
 struct CaptureGuard(*mut c_void);
 
 impl CaptureGuard {
+    fn is_active(&self) -> bool {
+        !self.0.is_null()
+    }
+
     fn stop(&mut self) {
         if !self.0.is_null() {
             unsafe { mac_capture_stop(self.0) };
             self.0 = std::ptr::null_mut();
         }
     }
+}
+
+fn wake_display() -> bool {
+    unsafe { mac_wake_display() != 0 }
 }
 
 impl Drop for CaptureGuard {
@@ -255,22 +265,86 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
         );
     }
 
-    let mut displays = list_displays();
-    if displays.is_empty() {
-        anyhow::bail!("no active macOS displays found");
-    }
-    let mut active_idx = 0usize;
-    let mut cur_disp = displays[active_idx];
     let mut max_width = args.max_width;
-
     let mut qos = Qos::new(
         args.bitrate_kbps,
         args.fps,
         args.max_bitrate_kbps,
         args.max_fps,
     );
-    let (mut capture, mut enc_w, mut enc_h) =
-        start_capture(&cur_disp, max_width, qos.state.fps, qos.state.bitrate_kbps)?;
+
+    let mut pending_cmds: VecDeque<Command> = VecDeque::new();
+    let startup_begin = Instant::now();
+    let mut last_startup_wake: Option<Instant> = None;
+    let mut waited_for_display = false;
+    let (mut displays, mut cur_disp, mut capture, mut enc_w, mut enc_h) = loop {
+        let current_displays = list_displays();
+        if !current_displays.is_empty() {
+            let disp = current_displays[0];
+            match start_capture(&disp, max_width, qos.state.fps, qos.state.bitrate_kbps) {
+                Ok((cap, w, h)) => {
+                    if waited_for_display {
+                        eprintln!(
+                            "macos startup: display woke up after {:.1}s; capture started on display id={}",
+                            startup_begin.elapsed().as_secs_f32(),
+                            disp.display_id
+                        );
+                    }
+                    break (current_displays, disp, cap, w, h);
+                }
+                Err(e) => {
+                    let err_str = format!("{e:#}");
+                    if !macos_logic::is_no_active_display_error(&err_str) {
+                        return Err(e);
+                    }
+                    if !waited_for_display {
+                        eprintln!(
+                            "macos startup: SCDisplay not ready yet ({err_str}), waiting to retry"
+                        );
+                    }
+                }
+            }
+        }
+
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, Command::Stop) {
+                return Ok(());
+            }
+            pending_cmds.push_back(cmd);
+        }
+
+        let since_wake = last_startup_wake.map(|t| t.elapsed());
+        match macos_logic::plan_startup_display_wait(startup_begin.elapsed(), since_wake) {
+            StartupDisplayAction::WakeAndRetry(sleep_dur) => {
+                let ok = wake_display();
+                last_startup_wake = Some(Instant::now());
+                if !waited_for_display {
+                    eprintln!(
+                        "macos startup: no active displays, declared user activity to wake (ok={ok}); retrying up to {}s",
+                        macos_logic::STARTUP_DISPLAY_WAIT.as_secs()
+                    );
+                    waited_for_display = true;
+                } else {
+                    eprintln!(
+                        "macos startup: still no active displays after {:.1}s, re-poking wake (ok={ok})",
+                        startup_begin.elapsed().as_secs_f32()
+                    );
+                }
+                std::thread::sleep(sleep_dur);
+            }
+            StartupDisplayAction::Retry(sleep_dur) => {
+                std::thread::sleep(sleep_dur);
+            }
+            StartupDisplayAction::Fail => {
+                eprintln!(
+                    "macos startup: no active displays after {:.1}s wait; giving up",
+                    startup_begin.elapsed().as_secs_f32()
+                );
+                anyhow::bail!("{}", macos_logic::DISPLAY_ASLEEP_STARTUP_ERROR);
+            }
+        }
+    };
+    let mut active_idx = 0usize;
 
     let mut publisher = match Publisher::connect(&args.rtsp_url, args.prefer_udp) {
         Ok(p) => Some(p),
@@ -322,11 +396,15 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
     let mut idle_throttled = false;
     let mut need_rebuild = false;
     let mut rebuild_attempt: u32 = 0;
+    let mut next_rebuild_at: Option<Instant> = None;
+    let mut last_rebuild_wake: Option<Instant> = None;
+    let mut last_rebuild_log: Option<Instant> = None;
+    let mut suppressed_rebuild_logs: u32 = 0;
     let mut last_topology_poll = Instant::now();
 
     loop {
-        // 1. Drain stdin control commands
-        while let Ok(cmd) = rx.try_recv() {
+        // 1. Drain stdin control commands (including any buffered during startup wake wait)
+        while let Some(cmd) = pending_cmds.pop_front().or_else(|| rx.try_recv().ok()) {
             match cmd {
                 Command::Stop => return Ok(()),
                 Command::Lag { ms } => {
@@ -367,6 +445,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                                     // 重建失败不退出进程：置位后由主循环退避重试恢复
                                     eprintln!("max_width={max_width} rebuild failed: {e:#}");
                                     need_rebuild = true;
+                                    next_rebuild_at = None;
                                 }
                             }
                         }
@@ -475,6 +554,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                                 Err(e) => {
                                     eprintln!("max_width={max_width} rebuild failed: {e:#}");
                                     need_rebuild = true;
+                                    next_rebuild_at = None;
                                 }
                             }
                         }
@@ -524,6 +604,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                                 );
                                 // 旧引擎已停且新引擎启动失败：交给主循环退避重建
                                 need_rebuild = true;
+                                next_rebuild_at = None;
                             }
                         }
                     }
@@ -600,10 +681,10 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
             unsafe { mac_pump_runloop() };
         }
 
-        // 采集引擎停止（显示器重配/插拔/驱动重置等）或拓扑巡检判定需要重建时，
-        // 自动重建 SCStream + VTCompressionSession；失败按指数退避重试，
-        // 不退出进程（被控端无人值守，退出即彻底断远控）。
-        if need_rebuild {
+        // 采集引擎停止（显示器睡眠/重配/插拔/驱动重置等）或拓扑巡检判定需要重建时，
+        // 自动重建 SCStream + VTCompressionSession；无活动显示器时尝试唤醒并退避重试
+        // （日志降频、不阻塞主循环），不退出进程。
+        if need_rebuild && next_rebuild_at.map_or(true, |t| Instant::now() >= t) {
             // 拓扑变化路径下旧流可能仍在：先停再建；rc<0 路径为无害空操作
             capture.stop();
             match rebuild_capture(
@@ -615,11 +696,16 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                 &mut privacy_enabled,
             ) {
                 Ok((c, w, h)) => {
+                    let attempts_used = rebuild_attempt;
                     capture = c;
                     enc_w = w;
                     enc_h = h;
                     rebuild_attempt = 0;
                     need_rebuild = false;
+                    next_rebuild_at = None;
+                    last_rebuild_wake = None;
+                    last_rebuild_log = None;
+                    suppressed_rebuild_logs = 0;
                     active_idx = displays
                         .iter()
                         .position(|d| d.display_id == cur_disp.display_id)
@@ -646,86 +732,122 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         "p2p": p2p.is_connected(),
                     }));
                     eprintln!(
-                        "macos capture rebuilt: display id={} {}x{} -> {}x{}",
+                        "macos capture rebuilt (after {attempts_used} failed attempts): display id={} {}x{} -> {}x{}",
                         cur_disp.display_id, cur_disp.pixel_w, cur_disp.pixel_h, enc_w, enc_h
                     );
                 }
                 Err(e) => {
-                    rebuild_attempt += 1;
-                    let backoff = Duration::from_millis(
-                        200u64.saturating_mul(1u64 << rebuild_attempt.min(4)),
-                    );
-                    eprintln!(
-                        "macos capture rebuild failed (attempt {rebuild_attempt}): {e:#}; retry in {backoff:?}"
-                    );
-                    std::thread::sleep(backoff);
+                    rebuild_attempt = rebuild_attempt.saturating_add(1);
+                    let err_str = format!("{e:#}");
+                    let no_displays = macos_logic::is_no_active_display_error(&err_str);
+                    let mut woke_note = "";
+                    if macos_logic::should_wake_on_rebuild(
+                        no_displays,
+                        last_rebuild_wake.map(|t| t.elapsed()),
+                    ) {
+                        let ok = wake_display();
+                        last_rebuild_wake = Some(Instant::now());
+                        woke_note = if ok {
+                            "; wake_display=ok"
+                        } else {
+                            "; wake_display=err"
+                        };
+                    }
+                    let backoff = macos_logic::rebuild_backoff(rebuild_attempt);
+                    next_rebuild_at = Some(Instant::now() + backoff);
+                    if macos_logic::should_log_rebuild_failure(
+                        rebuild_attempt,
+                        last_rebuild_log.map(|t| t.elapsed()),
+                    ) {
+                        if suppressed_rebuild_logs > 0 {
+                            eprintln!(
+                                "macos capture rebuild failed (attempt {rebuild_attempt}, {suppressed_rebuild_logs} suppressed): {err_str}{woke_note}; retry in {backoff:?}"
+                            );
+                        } else {
+                            eprintln!(
+                                "macos capture rebuild failed (attempt {rebuild_attempt}): {err_str}{woke_note}; retry in {backoff:?}"
+                            );
+                        }
+                        suppressed_rebuild_logs = 0;
+                        last_rebuild_log = Some(Instant::now());
+                    } else {
+                        suppressed_rebuild_logs = suppressed_rebuild_logs.saturating_add(1);
+                    }
                 }
             }
         }
 
         // 静止节能（对齐 Windows 端）：P2P 已连接且 1.5s 内无键鼠输入、无画面变化
         // 即降到 2fps；任一恢复条件成立瞬间回到目标帧率并补一个关键帧。
-        let now_idle = macos_logic::idle_throttled(
-            power_save,
-            p2p.is_connected(),
-            last_input.elapsed(),
-            last_frame_change.elapsed(),
-        );
-        if now_idle != idle_throttled {
-            idle_throttled = now_idle;
-            let fps = macos_logic::effective_fps(qos.state.fps, idle_throttled);
-            eprintln!("macos idle_throttled={idle_throttled} fps={fps}");
-            unsafe {
-                mac_capture_set_params(capture.0, fps as i32, qos.state.bitrate_kbps as i32);
-                if !idle_throttled {
-                    // 长时间无帧后恢复推流，补关键帧让浏览器解码器立即重同步
-                    mac_capture_force_idr(capture.0);
+        if capture.is_active() {
+            let now_idle = macos_logic::idle_throttled(
+                power_save,
+                p2p.is_connected(),
+                last_input.elapsed(),
+                last_frame_change.elapsed(),
+            );
+            if now_idle != idle_throttled {
+                idle_throttled = now_idle;
+                let fps = macos_logic::effective_fps(qos.state.fps, idle_throttled);
+                eprintln!("macos idle_throttled={idle_throttled} fps={fps}");
+                unsafe {
+                    mac_capture_set_params(capture.0, fps as i32, qos.state.bitrate_kbps as i32);
+                    if !idle_throttled {
+                        // 长时间无帧后恢复推流，补关键帧让浏览器解码器立即重同步
+                        mac_capture_force_idr(capture.0);
+                    }
                 }
             }
         }
 
         // 3. Pop next encoded H.264 Annex-B frame from VideoToolbox
-        let mut out_len: i32 = 0;
-        let mut pts_ms: i64 = 0;
-        let mut is_key: i32 = 0;
-        let rc = unsafe {
-            mac_capture_pop_frame(
-                capture.0,
-                frame_buf.as_mut_ptr(),
-                frame_buf.len() as i32,
-                &mut out_len,
-                &mut pts_ms,
-                &mut is_key,
-                30,
-            )
-        };
-        if rc == 0 && out_len as usize > frame_buf.len() {
-            frame_buf.resize(out_len as usize + 65536, 0);
-            continue;
-        }
-        if rc < 0 && !need_rebuild {
-            // SCStream 已停止（显示器重配/插拔/驱动重置等）：不退出进程，自动重建
-            eprintln!("macOS capture stream stopped; scheduling rebuild");
-            need_rebuild = true;
-        }
-        if rc == 1 && out_len > 0 {
-            // SCStream 仅在画面内容变化时派发帧：帧到达即视为画面变化（节能恢复依据）
-            last_frame_change = Instant::now();
-            let nal = &frame_buf[..out_len as usize];
-            frames_sent += 1;
-            if p2p.is_connected() {
-                p2p.send_frame(nal, (pts_ms.max(0) as u64) * 90);
+        if !capture.is_active() {
+            // 等待下次退避重建期间短休眠，避免空转且保持 stdin/P2P 响应
+            std::thread::sleep(Duration::from_millis(30));
+        } else {
+            let mut out_len: i32 = 0;
+            let mut pts_ms: i64 = 0;
+            let mut is_key: i32 = 0;
+            let rc = unsafe {
+                mac_capture_pop_frame(
+                    capture.0,
+                    frame_buf.as_mut_ptr(),
+                    frame_buf.len() as i32,
+                    &mut out_len,
+                    &mut pts_ms,
+                    &mut is_key,
+                    30,
+                )
+            };
+            if rc == 0 && out_len as usize > frame_buf.len() {
+                frame_buf.resize(out_len as usize + 65536, 0);
+                continue;
             }
-            if let Some(ref mut pub_client) = publisher {
-                if let Err(e) = pub_client.send_frame(nal, pts_ms) {
-                    eprintln!("rtsp send failed: {e:#}");
-                    publisher = None;
+            if rc < 0 && !need_rebuild {
+                // SCStream 已停止（显示器睡眠/重配/插拔/驱动重置等）：不退出进程，自动重建
+                eprintln!("macOS capture stream stopped; scheduling rebuild");
+                need_rebuild = true;
+                next_rebuild_at = None;
+            }
+            if rc == 1 && out_len > 0 {
+                // SCStream 仅在画面内容变化时派发帧：帧到达即视为画面变化（节能恢复依据）
+                last_frame_change = Instant::now();
+                let nal = &frame_buf[..out_len as usize];
+                frames_sent += 1;
+                if p2p.is_connected() {
+                    p2p.send_frame(nal, (pts_ms.max(0) as u64) * 90);
                 }
-            } else if last_reconnect.elapsed() > Duration::from_secs(3) {
-                last_reconnect = Instant::now();
-                if let Ok(p) = Publisher::connect(&args.rtsp_url, args.prefer_udp) {
-                    unsafe { mac_capture_force_idr(capture.0) };
-                    publisher = Some(p);
+                if let Some(ref mut pub_client) = publisher {
+                    if let Err(e) = pub_client.send_frame(nal, pts_ms) {
+                        eprintln!("rtsp send failed: {e:#}");
+                        publisher = None;
+                    }
+                } else if last_reconnect.elapsed() > Duration::from_secs(3) {
+                    last_reconnect = Instant::now();
+                    if let Ok(p) = Publisher::connect(&args.rtsp_url, args.prefer_udp) {
+                        unsafe { mac_capture_force_idr(capture.0) };
+                        publisher = Some(p);
+                    }
                 }
             }
         }
@@ -783,7 +905,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
 
         // 显示器拓扑巡检（每 2s，CG 查询开销可忽略）：插拔外接屏、分辨率变化、
         // 合盖唤醒后自动对齐采集目标；列表为空的过渡态保留现有流。
-        if last_topology_poll.elapsed() >= Duration::from_secs(2) {
+        if !need_rebuild && last_topology_poll.elapsed() >= Duration::from_secs(2) {
             last_topology_poll = Instant::now();
             let displays_now = list_displays();
             let snaps: Vec<DisplaySnapshot> = displays_now.iter().map(snapshot).collect();
@@ -792,6 +914,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                 DisplayChange::Rebuild | DisplayChange::SwitchTo(_) => {
                     eprintln!("macos display topology changed; scheduling rebuild");
                     need_rebuild = true;
+                    next_rebuild_at = None;
                 }
             }
         }
