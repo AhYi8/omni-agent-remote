@@ -236,7 +236,7 @@ fn main() {
                 let chunk_len = front.len().min(DC_CHUNK);
                 let chunk: Vec<u8> = front[..chunk_len].to_vec();
                 match ch.write(true, &chunk) {
-                    Ok(()) => {
+                    Ok(_) => {
                         let rest = out_queue.pop_front().unwrap();
                         queued_bytes -= rest.len();
                         if rest.len() > chunk_len {
