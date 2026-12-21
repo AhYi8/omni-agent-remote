@@ -134,7 +134,7 @@ def test_agent_ps1_async_prompt_and_isolation():
     agent_ps1 = (ROOT / "agent.ps1").read_bytes()
     assert all(b < 128 for b in agent_ps1), "agent.ps1 must stay pure ASCII"
     text = agent_ps1.decode("ascii")
-    assert "$script:ClientVersion = '0.6.22'" in text
+    assert "$script:ClientVersion = '0.6.23'" in text
     assert "function Cleanup-DshJobs" in text
     assert "function Start-DshPromptAsync" in text
     assert "status = 'accepted'" in text
