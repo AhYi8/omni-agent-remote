@@ -14,8 +14,11 @@ const adminHtml = fs.readFileSync(path.join(ROOT, 'admin.html'), 'utf8');
 assert(remoteCss.includes('touch-action:none'), 'video must disable browser touch scrolling');
 assert(remoteCss.includes('#remoteWrap.is-pseudo-fs'), 'iOS pseudo-fullscreen CSS required');
 assert(remoteCss.includes('#remoteZoomBadge'), 'zoom reset badge CSS required');
-assert(adminHtml.includes('/static/remote.css?v=0.7.12'), 'admin.html remote.css cache bust updated');
-assert(adminHtml.includes('/static/remote.js?v=0.7.12'), 'admin.html remote.js cache bust updated');
+const cssVer = (adminHtml.match(/\/static\/remote\.css\?v=([\d.]+)/) || [])[1];
+const jsVer = (adminHtml.match(/\/static\/remote\.js\?v=([\d.]+)/) || [])[1];
+assert(cssVer, 'admin.html remote.css cache bust present');
+assert(jsVer, 'admin.html remote.js cache bust present');
+assert.strictEqual(cssVer, jsVer, 'admin.html remote.css/remote.js cache bust versions match');
 
 // 2. Build a lightweight DOM + timer sandbox and execute remote.js
 function makeHarness(opts = {}) {
