@@ -253,6 +253,27 @@ h2{font-size:16px;margin:0 0 14px}
             </div>
             <div class="cc-note hidden" id="ccMacKeyNote">键位映射：Win→⌘ Command · Alt→⌥ Option · Ctrl→⌃ Control</div>
           </div>
+          <div class="cc-sec hidden" id="ccMacModSec">
+            <div class="cc-title"><span>修饰键映射（Mac 实时生效）</span><button type="button" class="cc-link-btn" onclick="remoteResetMacModMap()">恢复默认</button></div>
+            <div class="cc-mod-rows">
+              <label class="cc-mod-row"><span>Win 键</span><select id="ccModMeta" onchange="remoteUpdateMacModMap()">
+                <option value="command">⌘ Command</option>
+                <option value="option">⌥ Option</option>
+                <option value="control">⌃ Control</option>
+              </select></label>
+              <label class="cc-mod-row"><span>Alt 键</span><select id="ccModAlt" onchange="remoteUpdateMacModMap()">
+                <option value="command">⌘ Command</option>
+                <option value="option">⌥ Option</option>
+                <option value="control">⌃ Control</option>
+              </select></label>
+              <label class="cc-mod-row"><span>Ctrl 键</span><select id="ccModCtrl" onchange="remoteUpdateMacModMap()">
+                <option value="command">⌘ Command</option>
+                <option value="option">⌥ Option</option>
+                <option value="control">⌃ Control</option>
+              </select></label>
+            </div>
+            <div class="cc-note">修改后自动保存并在 P2P 直连时立即下发到被控 Mac，刷新页面不丢失。</div>
+          </div>
           <div class="cc-sec hidden" id="ccTccSec">
             <div class="cc-title"><span>Mac 系统权限（TCC）</span></div>
             <div class="cc-grid" style="margin-bottom:6px">

@@ -70,10 +70,12 @@ sha256 按生产文件字节计算（CRLF），改行尾等于改版本，禁止
 | `pong` | streamer → 浏览器 | `t: f64`（原样回传） | 响应 `ping`，浏览器计算 RTT 展示在 HUD。 |
 | `force_idr` | 浏览器 → streamer | 无额外字段 | 请求编码器输出 IDR 关键帧（250ms 冷却防洪泛）。 |
 | `config` | 浏览器 → streamer | `bitrate_kbps?: u32`、`fps?: u32`、`auto_qos?: bool`、`max_width?: u32`（`0` 为原画不缩放）、`power_save?: bool` | 免重启热切码率/帧率/QoS/最大宽度/智能节能（注：`max_width` 即时重建编码器目前仅在 WGC 采集模式下生效，DXGI/GDI 下仅更新目标上限）。 |
-| `privacy` | 浏览器 → streamer | `enabled: bool` | 开关被控端防窥隐私屏；P2P 断开时 streamer 自动关闭。 |
-| `monitor` | 浏览器 → streamer | `index: usize` | 热切换到指定索引显示器（切到 WGC 采集并同步输入坐标偏移）。 |
+| `privacy` | 双向 | `enabled: bool` | 开关被控端防窥隐私屏（Windows `WDA_EXCLUDEFROMCAPTURE` / macOS `SCContentFilter` 排除遮罩窗口）；P2P 断开时 streamer 自动关闭；macOS 侧回推权威开关状态。 |
+| `monitor` | 浏览器 → streamer | `index: usize` | 热切换到指定索引显示器（Windows 切 WGC / macOS 切 ScreenCaptureKit 显示器，并同步输入坐标偏移）。 |
 | `monitors` | streamer → 浏览器 | `list: [{index, name, x, y, width, height, primary}]`、`active: usize` | DataChannel 打开时及切屏成功后推送可用显示器列表与当前激活索引。 |
-| `action` | 浏览器 → streamer | `name: string`（已实现：`"lock_screen"` / `"restart_explorer"` / `"force_idr"`） | 触发被控端快捷系统操作或刷新关键帧。 |
+| `tcc` | streamer → 浏览器 | `screen_recording: bool`、`accessibility: bool` | macOS 端推送屏幕录制与辅助功能 TCC 授权状态（DC 打开时及状态变化时）。 |
+| `modifier_map` | 浏览器 → streamer | `meta: "command"\|"option"\|"control"`、`alt: ...`、`control: ...` | macOS 修饰键实时重映射配置（默认 Win→Command、Alt→Option、Ctrl→Control），更新前自动释放已按下修饰键。 |
+| `action` | 浏览器 → streamer | `name: string`（已实现：`"lock_screen"` / `"restart_explorer"` / `"force_idr"` / `"release_mods"` / `"open_tcc_screen_recording"` / `"open_tcc_accessibility"` / `"check_tcc"`） | 触发被控端快捷系统操作、刷新关键帧或打开 macOS 系统设置对应 TCC 权限页。 |
 | `stats` | streamer → 浏览器 | `actual_fps: f64`、`target_fps: u32`、`bitrate_kbps: u32`、`enc_w: usize`、`enc_h: usize`、`capture: "dxgi"\|"wgc"\|"gdi"`、`encoder: string`、`capture_ms: u64`、`encode_ms: u64`、`idle: bool`、`power_save: bool` | 每 2s 推送一次实时采/编状态与节能状态供 HUD 展示。 |
 | `cursor` | streamer → 浏览器 | `shape: string`（CSS 光标名：`default`/`text`/`wait`/`crosshair`/`nwse-resize`/`nesw-resize`/`ew-resize`/`ns-resize`/`move`/`not-allowed`/`pointer`/`progress`/`help`） | 每 40ms 轮询宿主光标，仅变化时推送。 |
 | `notice` | streamer → 浏览器 | `code: string`、`message: string`（已实现 `code`：`"secure_desktop"` / `"monitor_switch_failed"` / `"file_down_err"`） | 向远控页推送异常/受阻提示（如锁屏或 UAC 安全桌面采集受阻）。 |

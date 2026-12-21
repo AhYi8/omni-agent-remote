@@ -301,6 +301,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         _ => {}
                     }
                 }
+                p2p::P2pControl::ModifierMap { .. } => {}
             }
         }
         // Push monitor list whenever DataChannel finishes opening.

@@ -54,6 +54,67 @@ function remoteFullscreen(){
   else if(w.requestFullscreen) w.requestFullscreen().catch(()=>{});
   setTimeout(()=>{ const v=$('remoteVideo'); if(v) v.focus(); }, 300);
 }
+const MAC_MOD_DEFAULT = {meta: 'command', alt: 'option', control: 'control'};
+const MAC_MOD_LABELS = {command: '⌘ Command', option: '⌥ Option', control: '⌃ Control'};
+function remoteLoadMacModMap(){
+  try{
+    const raw = JSON.parse(localStorage.getItem('war_cc_mac_modmap') || 'null');
+    if(raw && typeof raw === 'object'){
+      const ok = v => v === 'command' || v === 'option' || v === 'control';
+      return {
+        meta: ok(raw.meta) ? raw.meta : MAC_MOD_DEFAULT.meta,
+        alt: ok(raw.alt) ? raw.alt : MAC_MOD_DEFAULT.alt,
+        control: ok(raw.control) ? raw.control : MAC_MOD_DEFAULT.control,
+      };
+    }
+  }catch(_){}
+  return {...MAC_MOD_DEFAULT};
+}
+let remoteMacModMap = remoteLoadMacModMap();
+function remoteSyncMacModUi(){
+  const m = remoteMacModMap;
+  if($('ccModMeta')) $('ccModMeta').value = m.meta;
+  if($('ccModAlt')) $('ccModAlt').value = m.alt;
+  if($('ccModCtrl')) $('ccModCtrl').value = m.control;
+  if($('ccMacKeyNote')){
+    $('ccMacKeyNote').textContent =
+      '键位映射：Win→' + MAC_MOD_LABELS[m.meta] +
+      ' · Alt→' + MAC_MOD_LABELS[m.alt] +
+      ' · Ctrl→' + MAC_MOD_LABELS[m.control];
+  }
+}
+function remoteSendMacModMap(silent=false){
+  if(!remoteIsMacHost()) return;
+  if(remote && remote.p2pDc && remote.p2pDc.readyState === 'open'){
+    try{
+      remote.p2pDc.send(JSON.stringify({
+        type: 'modifier_map',
+        meta: remoteMacModMap.meta,
+        alt: remoteMacModMap.alt,
+        control: remoteMacModMap.control,
+      }));
+      if(!silent) toast('已实时下发 Mac 修饰键映射');
+    }catch(_){}
+  } else if(!silent){
+    toast('已保存修饰键映射（建立 P2P 直连后自动下发）');
+  }
+}
+function remoteUpdateMacModMap(){
+  remoteMacModMap = {
+    meta: ($('ccModMeta') && $('ccModMeta').value) || MAC_MOD_DEFAULT.meta,
+    alt: ($('ccModAlt') && $('ccModAlt').value) || MAC_MOD_DEFAULT.alt,
+    control: ($('ccModCtrl') && $('ccModCtrl').value) || MAC_MOD_DEFAULT.control,
+  };
+  try{ localStorage.setItem('war_cc_mac_modmap', JSON.stringify(remoteMacModMap)); }catch(_){}
+  remoteSyncMacModUi();
+  remoteSendMacModMap(false);
+}
+function remoteResetMacModMap(){
+  remoteMacModMap = {...MAC_MOD_DEFAULT};
+  try{ localStorage.setItem('war_cc_mac_modmap', JSON.stringify(remoteMacModMap)); }catch(_){}
+  remoteSyncMacModUi();
+  remoteSendMacModMap(false);
+}
 function remoteSyncCcUi(){
   document.querySelectorAll('#remoteCc [data-q]').forEach(el=>
     el.classList.toggle('active', el.dataset.q === remotePrefs.quality));
@@ -85,12 +146,14 @@ function remoteSyncCcUi(){
   if($('ccShortcutsWin')) $('ccShortcutsWin').classList.toggle('hidden', !!isMac);
   if($('ccShortcutsMac')) $('ccShortcutsMac').classList.toggle('hidden', !isMac);
   if($('ccMacKeyNote')) $('ccMacKeyNote').classList.toggle('hidden', !isMac);
+  if($('ccMacModSec')) $('ccMacModSec').classList.toggle('hidden', !isMac);
   if($('ccRestartExplorerBtn')) $('ccRestartExplorerBtn').classList.toggle('hidden', !!isMac);
   if($('ccTccSec')) $('ccTccSec').classList.toggle('hidden', !isMac);
   if($('ccAudioTitle')) $('ccAudioTitle').textContent = isMac ? '声音传输（ScreenCaptureKit）' : '声音传输（WASAPI）';
   if($('ccPrivacyNote')) $('ccPrivacyNote').textContent = isMac
     ? '开启后被控 Mac 物理屏显示全黑，远控画面正常可见；断开连接或退出时自动恢复（需 macOS 12.3+）。'
     : '开启后被控物理屏显示全黑，远控画面正常可见；断开连接或退出时自动恢复（需 Win10 2004+）。';
+  remoteSyncMacModUi();
   remoteRenderTccUi();
 }
 let remoteTcc = {screen: null, ax: null};
@@ -969,6 +1032,7 @@ async function remoteTryP2p(){
         cur.p2pDc = dc;
         cur.p2pActive = true;
         try{ dc.send(JSON.stringify({type:'force_idr'})); }catch(_){}
+        remoteSendMacModMap(true);
         clearInterval(cur.pingTimer);
         const sendPing = ()=>{
           if(!remote || remote.gen !== gen || !cur.p2pActive ||

@@ -87,16 +87,96 @@ impl ScrollSmoother {
     }
 }
 
+/// Target macOS modifier key for remapping.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MacModifier {
+    Command,
+    Option,
+    Control,
+    Shift,
+}
+
+impl MacModifier {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "command" | "cmd" | "meta" => Some(Self::Command),
+            "option" | "opt" | "alt" => Some(Self::Option),
+            "control" | "ctrl" => Some(Self::Control),
+            "shift" => Some(Self::Shift),
+            _ => None,
+        }
+    }
+
+    pub fn vk(self) -> CGKeyCode {
+        match self {
+            Self::Command => 0x37,
+            Self::Option => 0x3A,
+            Self::Control => 0x3B,
+            Self::Shift => 0x38,
+        }
+    }
+
+    pub fn flag(self) -> CGEventFlags {
+        match self {
+            Self::Command => K_CG_EVENT_FLAG_MASK_COMMAND,
+            Self::Option => K_CG_EVENT_FLAG_MASK_ALTERNATE,
+            Self::Control => K_CG_EVENT_FLAG_MASK_CONTROL,
+            Self::Shift => K_CG_EVENT_FLAG_MASK_SHIFT,
+        }
+    }
+}
+
+/// Configurable browser -> macOS modifier key mapping.
+/// Defaults to Win(Meta) -> Command, Alt -> Option, Ctrl(Control) -> Control.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ModifierMap {
+    pub meta: MacModifier,
+    pub alt: MacModifier,
+    pub control: MacModifier,
+}
+
+impl Default for ModifierMap {
+    fn default() -> Self {
+        Self {
+            meta: MacModifier::Command,
+            alt: MacModifier::Option,
+            control: MacModifier::Control,
+        }
+    }
+}
+
+impl ModifierMap {
+    pub fn from_names(meta: &str, alt: &str, control: &str) -> Self {
+        let def = Self::default();
+        Self {
+            meta: MacModifier::from_name(meta).unwrap_or(def.meta),
+            alt: MacModifier::from_name(alt).unwrap_or(def.alt),
+            control: MacModifier::from_name(control).unwrap_or(def.control),
+        }
+    }
+
+    pub fn resolve_modifier(&self, web_key: &str) -> Option<MacModifier> {
+        Some(match web_key {
+            "Meta" => self.meta,
+            "Alt" => self.alt,
+            "Control" => self.control,
+            "Shift" => MacModifier::Shift,
+            _ => return None,
+        })
+    }
+
+    pub fn resolve_key_code(&self, web_key: &str) -> Option<CGKeyCode> {
+        if let Some(m) = self.resolve_modifier(web_key) {
+            return Some(m.vk());
+        }
+        map_key_code(web_key)
+    }
+}
+
 /// Confirmed default modifier mapping:
 ///   Meta/Win -> Command, Alt -> Option, Control -> Control, Shift -> Shift.
 pub fn modifier_flag(name: &str) -> Option<CGEventFlags> {
-    Some(match name {
-        "Shift" => K_CG_EVENT_FLAG_MASK_SHIFT,
-        "Control" => K_CG_EVENT_FLAG_MASK_CONTROL,
-        "Alt" => K_CG_EVENT_FLAG_MASK_ALTERNATE,
-        "Meta" => K_CG_EVENT_FLAG_MASK_COMMAND,
-        _ => return None,
-    })
+    ModifierMap::default().resolve_modifier(name).map(|m| m.flag())
 }
 
 /// Map Web KeyboardEvent.key to macOS Carbon Virtual KeyCode (ANSI US layout).
@@ -266,6 +346,7 @@ mod imp {
         last_x: f64,
         last_y: f64,
         scroll: ScrollSmoother,
+        mod_map: ModifierMap,
     }
 
     unsafe impl Send for MacInput {}
@@ -289,6 +370,14 @@ mod imp {
                 last_x: 0.0,
                 last_y: 0.0,
                 scroll: ScrollSmoother::new(),
+                mod_map: ModifierMap::default(),
+            }
+        }
+
+        pub fn set_modifier_map(&mut self, map: ModifierMap) {
+            if self.mod_map != map {
+                self.release_modifiers();
+                self.mod_map = map;
             }
         }
 
@@ -422,14 +511,15 @@ mod imp {
                     "key_down" | "key_up" => {
                         let is_down = ev.kind == "key_down";
                         if let Some(name) = ev.key.as_deref() {
-                            if let Some(mask) = modifier_flag(name) {
+                            if let Some(m) = self.mod_map.resolve_modifier(name) {
+                                let mask = m.flag();
                                 if is_down {
                                     self.flags |= mask;
                                 } else {
                                     self.flags &= !mask;
                                 }
                             }
-                            if let Some(vk) = map_key_code(name) {
+                            if let Some(vk) = self.mod_map.resolve_key_code(name) {
                                 self.post_key(vk, is_down);
                             } else if name.chars().count() == 1 && is_down {
                                 self.post_unicode(name);
@@ -526,6 +616,20 @@ mod tests {
         assert_eq!(modifier_flag("Meta"), Some(K_CG_EVENT_FLAG_MASK_COMMAND));
         assert_eq!(modifier_flag("Alt"), Some(K_CG_EVENT_FLAG_MASK_ALTERNATE));
         assert_eq!(modifier_flag("Control"), Some(K_CG_EVENT_FLAG_MASK_CONTROL));
+    }
+
+    #[test]
+    fn custom_modifier_remapping_works_and_falls_back() {
+        // Swap Win(Meta) <-> Ctrl(Control), keep Alt -> Option
+        let m = ModifierMap::from_names("control", "option", "command");
+        assert_eq!(m.resolve_key_code("Meta"), Some(0x3B));
+        assert_eq!(m.resolve_key_code("Control"), Some(0x37));
+        assert_eq!(m.resolve_key_code("Alt"), Some(0x3A));
+        assert_eq!(m.resolve_modifier("Control").unwrap().flag(), K_CG_EVENT_FLAG_MASK_COMMAND);
+        assert_eq!(m.resolve_modifier("Meta").unwrap().flag(), K_CG_EVENT_FLAG_MASK_CONTROL);
+        // Invalid values fall back to default
+        let fb = ModifierMap::from_names("invalid", "", "nope");
+        assert_eq!(fb, ModifierMap::default());
     }
 
     #[test]

@@ -25,6 +25,12 @@ pub enum P2pControl {
     Action {
         name: String,
     },
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    ModifierMap {
+        meta: String,
+        alt: String,
+        control: String,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -89,6 +95,11 @@ enum DcEnvelope {
         dir: String,
         name: String,
     },
+    ModifierMap {
+        meta: String,
+        alt: String,
+        control: String,
+    },
 }
 
 pub(super) enum DcAction {
@@ -115,6 +126,7 @@ pub(super) enum DcAction {
     FileUpChunk { id: u32, data: String },
     FileUpEnd { id: u32 },
     FileDownReq { dir: String, name: String },
+    ModifierMap { meta: String, alt: String, control: String },
     Unknown,
 }
 
@@ -151,6 +163,9 @@ pub(super) fn parse_dc_message(data: &[u8]) -> DcAction {
             DcEnvelope::FileUpChunk { id, data } => DcAction::FileUpChunk { id, data },
             DcEnvelope::FileUpEnd { id } => DcAction::FileUpEnd { id },
             DcEnvelope::FileDownReq { dir, name } => DcAction::FileDownReq { dir, name },
+            DcEnvelope::ModifierMap { meta, alt, control } => {
+                DcAction::ModifierMap { meta, alt, control }
+            }
         };
     }
     // Legacy format: bare JSON array of InputEvent.
@@ -201,6 +216,11 @@ mod tests {
         assert!(matches!(
             parse_dc_message(br#"{"type":"action","name":"lock_screen"}"#),
             DcAction::Action(s) if s == "lock_screen"
+        ));
+        assert!(matches!(
+            parse_dc_message(br#"{"type":"modifier_map","meta":"control","alt":"option","control":"command"}"#),
+            DcAction::ModifierMap { meta, alt, control }
+                if meta == "control" && alt == "option" && control == "command"
         ));
     }
 }

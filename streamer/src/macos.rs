@@ -457,6 +457,11 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     unsafe { mac_capture_set_audio(capture.0, if enabled { 1 } else { 0 }) };
                     eprintln!("macos audio enabled={enabled}");
                 }
+                P2pControl::ModifierMap { meta, alt, control } => {
+                    let map = crate::mac_input::ModifierMap::from_names(&meta, &alt, &control);
+                    mac_input.set_modifier_map(map);
+                    eprintln!("macos modifier_map updated: {map:?}");
+                }
                 P2pControl::Privacy { enabled } => {
                     privacy_enabled = unsafe {
                         mac_capture_set_privacy(capture.0, if enabled { 1 } else { 0 }) != 0

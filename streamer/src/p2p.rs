@@ -404,6 +404,9 @@ fn run_loop(
                         DcAction::Action(name) => {
                             let _ = ctrl_tx.send(P2pControl::Action { name });
                         }
+                        DcAction::ModifierMap { meta, alt, control } => {
+                            let _ = ctrl_tx.send(P2pControl::ModifierMap { meta, alt, control });
+                        }
                         DcAction::FileList(dir) => {
                             let files = crate::file_transfer::list_dir_entries(&dir);
                             if let Some(id) = sess.dc_id.or(Some(cd.id)) {

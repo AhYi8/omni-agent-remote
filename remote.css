@@ -61,3 +61,10 @@ background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);color:#e
 background:rgba(255,196,94,.08);color:#f3e6c8;font-size:12.5px;line-height:1.55}
 .tcc-guide.err{border-color:rgba(255,122,114,.45);background:rgba(255,122,114,.1);color:#ffd8d5}
 .tcc-guide-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+#remoteCc .cc-link-btn{background:none;border:0;color:#7fb2ff;font-size:11px;cursor:pointer;padding:0}
+#remoteCc .cc-link-btn:hover{text-decoration:underline}
+#remoteCc .cc-mod-rows{display:flex;flex-direction:column;gap:6px}
+#remoteCc .cc-mod-row{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:#dce3f2}
+#remoteCc .cc-mod-row select{width:146px;padding:4px 7px;border-radius:7px;font-size:12px;
+background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.16);color:#eef2fa}
+#remoteCc .cc-mod-row select option{background:#121726;color:#eef2fa}
