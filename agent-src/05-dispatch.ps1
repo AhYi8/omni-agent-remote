@@ -199,6 +199,276 @@ function Invoke-Dsh {
     }
 }
 
+# ---------- web terminal (ConPTY) ----------
+# Gateway opens a PowerShell terminal here via ConPTY; output streams
+# back as term_data frames from a pump runspace so the RPC main loop
+# and heartbeats are never blocked.
+
+function Ensure-ConPtyType {
+    if ('McpGw.ConPtySession' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Concurrent;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+namespace McpGw {
+public class ConPtySession {
+    public ConcurrentQueue<byte[]> Output = new ConcurrentQueue<byte[]>();
+    public volatile bool Exited = false;
+    public int ExitCode = 0;
+    private IntPtr hPC = IntPtr.Zero;
+    private IntPtr hProcess = IntPtr.Zero;
+    private FileStream inputStream;
+    private readonly object writeLock = new object();
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct COORD { public short X; public short Y; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct STARTUPINFO {
+        public int cb; public string lpReserved; public string lpDesktop;
+        public string lpTitle; public int dwX; public int dwY;
+        public int dwXSize; public int dwYSize; public int dwXCountChars;
+        public int dwYCountChars; public int dwFillAttribute;
+        public int dwFlags; public short wShowWindow; public short cbReserved2;
+        public IntPtr lpReserved2; public IntPtr hStdInput;
+        public IntPtr hStdOutput; public IntPtr hStdError;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct STARTUPINFOEX {
+        public STARTUPINFO StartupInfo;
+        public IntPtr lpAttributeList;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_INFORMATION {
+        public IntPtr hProcess; public IntPtr hThread;
+        public int dwProcessId; public int dwThreadId;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CreatePipe(out IntPtr hRead, out IntPtr hWrite,
+        IntPtr lpPipeAttributes, int nSize);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern int CreatePseudoConsole(COORD size, IntPtr hInput,
+        IntPtr hOutput, uint dwFlags, out IntPtr phPC);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern int ResizePseudoConsole(IntPtr hPC, COORD size);
+    [DllImport("kernel32.dll")]
+    private static extern void ClosePseudoConsole(IntPtr hPC);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool InitializeProcThreadAttributeList(
+        IntPtr lpAttributeList, int dwAttributeCount, int dwFlags,
+        ref IntPtr lpSize);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool UpdateProcThreadAttribute(
+        IntPtr lpAttributeList, uint dwFlags, IntPtr attribute,
+        IntPtr lpValue, IntPtr cbSize, IntPtr lpPreviousValue,
+        IntPtr lpReturnSize);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool CreateProcessW(string lpApplicationName,
+        StringBuilder lpCommandLine, IntPtr lpProcessAttributes,
+        IntPtr lpThreadAttributes, bool bInheritHandles, uint dwCreationFlags,
+        IntPtr lpEnvironment, string lpCurrentDirectory,
+        ref STARTUPINFOEX lpStartupInfo,
+        out PROCESS_INFORMATION lpProcessInformation);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+    [DllImport("kernel32.dll")]
+    private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    public void Start(string commandLine, short cols, short rows) {
+        IntPtr inputRead, inputWrite, outputRead, outputWrite;
+        if (!CreatePipe(out inputRead, out inputWrite, IntPtr.Zero, 0))
+            throw new Exception("CreatePipe input failed " + Marshal.GetLastWin32Error());
+        if (!CreatePipe(out outputRead, out outputWrite, IntPtr.Zero, 0))
+            throw new Exception("CreatePipe output failed " + Marshal.GetLastWin32Error());
+        COORD size; size.X = cols; size.Y = rows;
+        int hr = CreatePseudoConsole(size, inputRead, outputWrite, 0, out hPC);
+        CloseHandle(inputRead);
+        CloseHandle(outputWrite);
+        if (hr != 0) throw new Exception("CreatePseudoConsole failed hr=" + hr);
+        IntPtr attrSize = IntPtr.Zero;
+        InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref attrSize);
+        IntPtr attrList = Marshal.AllocHGlobal(attrSize);
+        try {
+            if (!InitializeProcThreadAttributeList(attrList, 1, 0, ref attrSize))
+                throw new Exception("InitializeProcThreadAttributeList failed");
+            // PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = 0x00020016
+            if (!UpdateProcThreadAttribute(attrList, 0,
+                    (IntPtr)0x00020016, hPC, (IntPtr)IntPtr.Size,
+                    IntPtr.Zero, IntPtr.Zero))
+                throw new Exception("UpdateProcThreadAttribute failed");
+            STARTUPINFOEX si = new STARTUPINFOEX();
+            si.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
+            si.lpAttributeList = attrList;
+            PROCESS_INFORMATION pi;
+            string cwd = Environment.GetFolderPath(
+                Environment.SpecialFolder.UserProfile);
+            // EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+            if (!CreateProcessW(null, new StringBuilder(commandLine),
+                    IntPtr.Zero, IntPtr.Zero, false, 0x00080000,
+                    IntPtr.Zero, cwd, ref si, out pi))
+                throw new Exception("CreateProcess failed " +
+                    Marshal.GetLastWin32Error());
+            hProcess = pi.hProcess;
+            CloseHandle(pi.hThread);
+        } finally {
+            Marshal.FreeHGlobal(attrList);
+        }
+        inputStream = new FileStream(inputWrite, FileAccess.Write);
+        FileStream outputStream = new FileStream(outputRead, FileAccess.Read);
+        Thread reader = new Thread(() => {
+            byte[] buf = new byte[32768];
+            try {
+                int n;
+                while ((n = outputStream.Read(buf, 0, buf.Length)) > 0) {
+                    byte[] chunk = new byte[n];
+                    Array.Copy(buf, chunk, n);
+                    Output.Enqueue(chunk);
+                }
+            } catch {}
+        });
+        reader.IsBackground = true;
+        reader.Start();
+        Thread waiter = new Thread(() => {
+            WaitForSingleObject(hProcess, 0xFFFFFFFF);
+            uint code;
+            if (GetExitCodeProcess(hProcess, out code)) ExitCode = (int)code;
+            Exited = true;
+            try { ClosePseudoConsole(hPC); } catch {}
+            try { inputStream.Close(); } catch {}
+        });
+        waiter.IsBackground = true;
+        waiter.Start();
+    }
+
+    public void Write(byte[] data) {
+        lock (writeLock) {
+            inputStream.Write(data, 0, data.Length);
+            inputStream.Flush();
+        }
+    }
+
+    public void Resize(short cols, short rows) {
+        COORD size; size.X = cols; size.Y = rows;
+        ResizePseudoConsole(hPC, size);
+    }
+
+    public void Close() {
+        try { if (hProcess != IntPtr.Zero) TerminateProcess(hProcess, 0); } catch {}
+        try { ClosePseudoConsole(hPC); } catch {}
+    }
+}
+}
+'@
+}
+
+function Start-TerminalPump {
+    param($Ws, $Session, [string]$SessionId)
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    [void]$ps.AddScript({
+        param($ws, $sess, $sid, $lock)
+        $send = {
+            param([string]$text)
+            $bytes = [Text.Encoding]::UTF8.GetBytes($text)
+            $segment = New-Object 'System.ArraySegment[byte]' -ArgumentList (, $bytes)
+            [Threading.Monitor]::Enter($lock)
+            try {
+                $ws.SendAsync($segment,
+                    [System.Net.WebSockets.WebSocketMessageType]::Text,
+                    $true, [Threading.CancellationToken]::None
+                    ).GetAwaiter().GetResult() | Out-Null
+            } finally {
+                [Threading.Monitor]::Exit($lock)
+            }
+        }
+        try {
+            while (-not $sess.Exited -or -not $sess.Output.IsEmpty) {
+                $chunk = $null
+                if ($sess.Output.TryDequeue([ref]$chunk)) {
+                    $b64 = [Convert]::ToBase64String($chunk)
+                    & $send ('{"type":"term_data","session_id":"' + $sid +
+                             '","data":"' + $b64 + '"}')
+                } else {
+                    Start-Sleep -Milliseconds 10
+                }
+            }
+            & $send ('{"type":"term_exit","session_id":"' + $sid +
+                     '","code":' + $sess.ExitCode + '}')
+        } catch {}
+    }).AddArgument($Ws).AddArgument($Session).AddArgument($SessionId).AddArgument($script:WsSendLock)
+    $ar = $ps.BeginInvoke()
+    return [pscustomobject]@{ ps = $ps; rs = $rs; ar = $ar }
+}
+
+function Invoke-TermOpen {
+    param($Ws, $Params)
+    Ensure-ConPtyType
+    $sid = "$($Params.session_id)"
+    if (-not $sid) { throw 'session_id required' }
+    if ($script:TermSessions.Count -ge 4) {
+        throw 'too many terminal sessions on this device'
+    }
+    if ($script:TermSessions.ContainsKey($sid)) {
+        throw 'terminal session already exists'
+    }
+    $cols = 80; $rows = 24
+    if ($Params.cols) { $cols = [Math]::Max(20, [Math]::Min([int]$Params.cols, 400)) }
+    if ($Params.rows) { $rows = [Math]::Max(5, [Math]::Min([int]$Params.rows, 200)) }
+    $sess = New-Object McpGw.ConPtySession
+    $sess.Start('powershell.exe -NoLogo', [short]$cols, [short]$rows)
+    $pump = Start-TerminalPump $Ws $sess $sid
+    $script:TermSessions[$sid] = [pscustomobject]@{
+        sess = $sess; pump = $pump
+    }
+    Write-Log "terminal opened $sid"
+    return [ordered]@{ ok = $true; shell = 'powershell.exe' }
+}
+
+function Invoke-TermInput {
+    param($Msg)
+    $entry = $script:TermSessions["$($Msg.session_id)"]
+    if (-not $entry) { return }
+    try {
+        $bytes = [Convert]::FromBase64String("$($Msg.data)")
+        if ($bytes.Length -le 65536) { $entry.sess.Write($bytes) }
+    } catch {}
+}
+
+function Invoke-TermResize {
+    param($Msg)
+    $entry = $script:TermSessions["$($Msg.session_id)"]
+    if (-not $entry) { return }
+    $cols = [Math]::Max(20, [Math]::Min([int]$Msg.cols, 400))
+    $rows = [Math]::Max(5, [Math]::Min([int]$Msg.rows, 200))
+    try { $entry.sess.Resize([short]$cols, [short]$rows) } catch {}
+}
+
+function Invoke-TermClose {
+    param($Msg)
+    $sid = "$($Msg.session_id)"
+    $entry = $script:TermSessions[$sid]
+    if (-not $entry) { return }
+    $script:TermSessions.Remove($sid)
+    try { $entry.sess.Close() } catch {}
+    Write-Log "terminal closed $sid"
+}
+
+function Close-AllTerminals {
+    foreach ($sid in @($script:TermSessions.Keys)) {
+        try { $script:TermSessions[$sid].sess.Close() } catch {}
+    }
+    $script:TermSessions.Clear()
+}
+
 function Handle-Request {
     param($Ws, $Msg)
     $id = $Msg.id
@@ -219,6 +489,9 @@ function Handle-Request {
             }
             'exec' {
                 $result = Invoke-Exec $Msg.params
+            }
+            'term_open' {
+                $result = Invoke-TermOpen $Ws $Msg.params
             }
             'dsh_call' {
                 $result = Invoke-Dsh $Msg.params

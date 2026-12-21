@@ -54,8 +54,14 @@ img.shot{max-width:100%;border-radius:10px;border:1px solid var(--border)}
 border:1px solid var(--border);padding:11px 20px;border-radius:11px;opacity:0;transition:.25s;pointer-events:none;z-index:9}
 .toast.show{opacity:1}
 h2{font-size:16px;margin:0 0 14px}
+.term-tabs{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0 0}
+.term-tab{background:transparent;color:var(--muted);border:1px solid var(--border);padding:5px 10px}
+.term-tab.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+.term-tab i{font-style:normal;margin-left:8px;opacity:.75}
+.term-pane{height:62vh;background:#0b0e14;border:1px solid var(--border);border-radius:10px;padding:8px;margin-top:8px}
 </style>
-<link rel="stylesheet" href="/static/remote.css?v=0.7.12">
+<link rel="stylesheet" href="/static/remote.css?v=0.7.13">
+<link rel="stylesheet" href="/static/xterm.css?v=0.7.13">
 </head>
 <body>
 <div id="login" class="card hidden">
@@ -80,6 +86,7 @@ h2{font-size:16px;margin:0 0 14px}
     <button data-tab="tokens">Token 管理</button>
     <button data-tab="audit">审计日志</button>
     <button data-tab="remote">远程桌面</button>
+    <button data-tab="terminal">终端</button>
     <button data-tab="tools">工具测试</button>
     <button data-tab="access">接入说明</button>
     <button data-tab="settings">设置</button>
@@ -364,6 +371,18 @@ h2{font-size:16px;margin:0 0 14px}
     </div>
   </section>
 
+  <section id="tab-terminal" class="hidden">
+    <div class="card"><h2>终端</h2>
+      <div class="remote-bar">
+        <select id="termHost"></select>
+        <button onclick="termOpen()">打开终端</button>
+      </div>
+      <span class="muted" id="termInfo">选一台在线设备，点「打开终端」就能像在它跟前一样敲命令；可以同时开多个标签。Windows 是 PowerShell，Mac/Linux 是登录 shell。</span>
+      <div class="term-tabs" id="termTabs"></div>
+      <div id="termPanes"></div>
+    </div>
+  </section>
+
   <section id="tab-tools" class="hidden">
     <div class="card"><div class="row">
       <b>目标电脑</b>
@@ -515,6 +534,7 @@ async function loadStatus(){
   $('gwState').textContent = status.disabled ? '已停用' : '运行中';
   $('gwState').style.color = status.disabled ? 'var(--red)' : 'var(--green)';
   renderTokens(); renderHosts(); renderAccess(); renderHostSelects(); renderDevices();
+  if(window.termRefreshDevices) termRefreshDevices();
   const ucmd = "powershell -ExecutionPolicy Bypass -Command \"irm '"+
     location.origin+"/uninstall.ps1' | iex\"";
   $('uninstallCmd').textContent = ucmd;
@@ -566,7 +586,7 @@ const READONLY_SET = ['ControlStatus','DisplayInventory','Snapshot',
   'Screenshot','Scrape','Wait','WaitFor','gateway_status','list_devices',
   'list_dir','read_file','search_files','system_info','list_processes',
   'list_windows'];
-const TOOL_GROUPS = {desktop:'桌面',command:'命令',files:'文件',dsh:'DSH',system:'系统'};
+const TOOL_GROUPS = {desktop:'桌面',command:'命令',files:'文件',dsh:'DSH',system:'系统',terminal:'终端'};
 const TOOL_LABELS = {
   Snapshot:'看屏幕（界面元素）', Screenshot:'截屏', Click:'点击鼠标',
   Type:'输入文字', Scroll:'滚动页面', Move:'移动鼠标',
@@ -801,7 +821,7 @@ const EVENT_LABELS = {
   admin_password:'修改密码', admin_toggle:'网关开关',
   host_connected:'电脑连入', host_enrolled:'电脑注册',
   host_unregistered:'电脑注销', enroll_created:'生成安装命令',
-  remote_start:'远程桌面连接', remote_stop:'远程桌面断开', remote_start_fail:'远程桌面启动失败', remote_tunnel_open:'远程桌面443中继开启', remote_tunnel_close:'远程桌面443中继关闭', remote_tunnel_denied:'远程桌面中继被拒',
+  terminal_open:'打开终端', terminal_close:'关闭终端', remote_start:'远程桌面连接', remote_stop:'远程桌面断开', remote_start_fail:'远程桌面启动失败', remote_tunnel_open:'远程桌面443中继开启', remote_tunnel_close:'远程桌面443中继关闭', remote_tunnel_denied:'远程桌面中继被拒',
 };
 function fmtTime(ts){
   const d = new Date(ts);
@@ -866,9 +886,10 @@ $('refreshBtn').onclick = ()=>{ loadStatus(); loadAudit(); toast('已刷新'); }
 document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));
   b.classList.add('on');
-  ['dash','hosts','tokens','audit','remote','tools','access','settings'].forEach(t=>
+  ['dash','hosts','tokens','audit','remote','terminal','tools','access','settings'].forEach(t=>
     $('tab-'+t).classList.toggle('hidden', t!==b.dataset.tab));
   if(b.dataset.tab==='audit') loadAudit();
+  if(b.dataset.tab==='terminal' && window.termRefreshDevices) termRefreshDevices();
 });
 $('gwSwitch').onchange = async e=>{
   const disabled = !e.target.checked;
@@ -978,6 +999,9 @@ $('pwChange').onclick = async ()=>{
   catch(e){ showLogin(); }
 })();
 </script>
-<script src="/static/remote.js?v=0.7.12"></script>
+<script src="/static/xterm.js?v=0.7.13"></script>
+<script src="/static/xterm-addon-fit.js?v=0.7.13"></script>
+<script src="/static/terminal.js?v=0.7.13"></script>
+<script src="/static/remote.js?v=0.7.13"></script>
 </body>
 </html>

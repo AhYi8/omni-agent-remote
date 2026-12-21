@@ -120,3 +120,33 @@ sha256 按生产文件字节计算（CRLF），改行尾等于改版本，禁止
 
 `GET /static/remote.js`、`GET /static/remote.css`：网关白名单伺服仓库根目录同名文件，
 `Cache-Control: no-store`；`admin.html` 以 `?v=<gateway_version>` 引用防旧缓存。
+
+## 6. 在线终端（浏览器 ↔ 网关 ↔ 客户端 PTY）— Muse 维护
+
+参考形态：界面/会话管理参考 Termix，PTY 通道参考 ttyd，权限审计参考
+JumpServer 思路；前端 xterm.js 本地打包（`vendor/xterm.js`，不走 CDN）。
+
+- 浏览器 → 网关：`GET /admin/api/terminal/ws?device=<设备名>&csrf=<CSRF>`
+  WebSocket，需管理员 Cookie + CSRF（WS 无法设请求头，故 CSRF 走查询串）。
+  首帧 `{"type":"term_open","cols":n,"rows":n}`；之后
+  `term_input`（`data` 为 base64 字节）、`term_resize`（`cols`/`rows`）、
+  `term_close`。网关回 `term_ready`/`term_data`（base64）/`term_notice`/
+  `term_exit`/`term_error`。
+- 网关 → 客户端（设备 WS `/agent`）：`req` 方法 `term_open`
+  （`session_id`/`cols`/`rows`，以 `res` 确认）；之后单向帧
+  `term_input`/`term_resize`/`term_close`（带 `session_id`，无响应）。
+- 客户端 → 网关：`term_data`（`session_id` + base64 输出分片，单片
+  ≤32KiB）、`term_exit`（`session_id`/`code`）。
+- PTY 实现：Linux/macOS `agent.py` 用 `pty` 开登录 shell；
+  Windows `agent.ps1` 用 ConPTY 开 PowerShell。输出走独立线程/泵，
+  不阻塞 RPC 主循环与心跳；所有 WS 发送串行化防帧交错。
+- 限流与上限：每设备最多 4 个终端、全网关 16 个；单会话输出
+  2MiB/s 持续 + 4MiB 突发，超限丢弃并提示浏览器；输入单帧 ≤64KiB；
+  浏览器半小时无输入自动关闭；设备断开即结束其全部终端。
+- 权限与审计：终端仅管理员登录可用；token 工具组新增 `terminal`
+  （伪工具名 `terminal`，预留给将来 MCP 终端工具，默认全开的旧 token
+  不受影响，勾选了工具组的 token 需含 `terminal`）。审计只记
+  `terminal_open`/`terminal_close`（设备/IP），不记终端内容。
+- 静态文件：`GET /static/terminal.js`、`/static/xterm.js`、
+  `/static/xterm.css`、`/static/xterm-addon-fit.js` 白名单伺服，
+  `admin.html` 以 `?v=<gateway_version>` 引用。

@@ -127,6 +127,7 @@ class AgentHost:
         self.connected_at = time.time()
         self.last_seen = time.time()
         self.stream_progress = None
+        self.term_sessions = {}  # session_id -> TerminalSession
 
     def call(self, method, params=None, timeout=180):
         with self.lock:
@@ -160,6 +161,17 @@ class AgentHost:
             event.set()
 
     def deliver(self, msg):
+        if msg.get("type") in ("term_data", "term_exit"):
+            self.last_seen = time.time()
+            session = self.term_sessions.get(msg.get("session_id"))
+            if session is not None:
+                if msg["type"] == "term_data":
+                    session.on_agent_data(msg.get("data"))
+                else:
+                    self.term_sessions.pop(session.id, None)
+                    session.on_agent_exit(msg.get("code"),
+                                          msg.get("error", ""))
+            return
         req_id = msg.get("id")
         with self.lock:
             entry = self.pending.get(req_id)

@@ -23,7 +23,7 @@ import urllib.error
 from pathlib import Path
 from urllib.parse import urlparse, quote
 
-CLIENT_VERSION = "0.2.2"
+CLIENT_VERSION = "0.2.3"
 IS_LINUX = sys.platform.startswith("linux")
 OS_NAME = "linux" if IS_LINUX else "macos"
 BASE_DIR = (Path.home() / ".local" / "share" / "McpGatewayAgent") if IS_LINUX else (
@@ -911,6 +911,154 @@ def do_update():
     return result
 
 
+
+# --- web terminal (PTY) -----------------------------------------------------
+# Gateway opens a PTY shell here; output streams back as term_data
+# frames on the same WebSocket (send_lock keeps frames intact and the
+# reader thread never blocks the RPC main loop).
+
+_term_sessions = {}
+_term_lock = threading.Lock()
+TERM_MAX_SESSIONS = 4
+TERM_CHUNK = 32 * 1024
+
+
+def _term_send(obj):
+    ws = _active_ws
+    if ws is not None:
+        try:
+            ws.send_json(obj)
+        except Exception:
+            pass
+
+
+def term_open(params):
+    import fcntl
+    import pty
+    import struct as _struct
+    import termios
+    session_id = str(params.get("session_id") or "")
+    if not session_id:
+        raise RuntimeError("session_id required")
+    cols = max(20, min(int(params.get("cols") or 80), 400))
+    rows = max(5, min(int(params.get("rows") or 24), 200))
+    with _term_lock:
+        if len(_term_sessions) >= TERM_MAX_SESSIONS:
+            raise RuntimeError("too many terminal sessions on this device")
+        if session_id in _term_sessions:
+            raise RuntimeError("terminal session already exists")
+    shell = os.environ.get("SHELL") or ("/bin/zsh" if not IS_LINUX
+                                        else "/bin/bash")
+    if not os.path.exists(shell):
+        shell = "/bin/sh"
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ,
+                _struct.pack("HHHH", rows, cols, 0, 0))
+    env = dict(os.environ)
+    env["TERM"] = "xterm-256color"
+    env.setdefault("LANG", "en_US.UTF-8")
+    proc = subprocess.Popen(
+        [shell, "-l"], stdin=slave, stdout=slave, stderr=slave,
+        start_new_session=True, env=env, cwd=str(Path.home()))
+    os.close(slave)
+    sess = {"proc": proc, "master": master}
+    with _term_lock:
+        _term_sessions[session_id] = sess
+    log(f"terminal opened {session_id} shell={shell}")
+
+    def reader():
+        try:
+            while True:
+                try:
+                    data = os.read(master, TERM_CHUNK)
+                except OSError:
+                    break
+                if not data:
+                    break
+                _term_send({"type": "term_data",
+                            "session_id": session_id,
+                            "data": base64.b64encode(data).decode()})
+        finally:
+            code = None
+            try:
+                code = proc.wait(timeout=2)
+            except Exception:
+                pass
+            with _term_lock:
+                _term_sessions.pop(session_id, None)
+            try:
+                os.close(master)
+            except Exception:
+                pass
+            _term_send({"type": "term_exit", "session_id": session_id,
+                        "code": code})
+            log(f"terminal closed {session_id} code={code}")
+
+    threading.Thread(target=reader, daemon=True).start()
+    return {"ok": True, "shell": shell}
+
+
+def term_input(msg):
+    sess = _term_sessions.get(str(msg.get("session_id") or ""))
+    if not sess:
+        return
+    try:
+        data = base64.b64decode(msg.get("data") or "")
+    except Exception:
+        return
+    if len(data) > 64 * 1024:
+        return
+    try:
+        os.write(sess["master"], data)
+    except OSError:
+        pass
+
+
+def term_resize(msg):
+    import fcntl
+    import struct as _struct
+    import termios
+    sess = _term_sessions.get(str(msg.get("session_id") or ""))
+    if not sess:
+        return
+    cols = max(20, min(int(msg.get("cols") or 80), 400))
+    rows = max(5, min(int(msg.get("rows") or 24), 200))
+    try:
+        fcntl.ioctl(sess["master"], termios.TIOCSWINSZ,
+                    _struct.pack("HHHH", rows, cols, 0, 0))
+    except OSError:
+        pass
+
+
+def term_close(msg):
+    sess = _term_sessions.get(str(msg.get("session_id") or ""))
+    if not sess:
+        return
+    try:
+        os.close(sess["master"])
+    except OSError:
+        pass
+    try:
+        os.killpg(os.getpgid(sess["proc"].pid), 1)  # SIGHUP: interactive shells ignore SIGTERM
+    except Exception:
+        try:
+            sess["proc"].terminate()
+        except Exception:
+            pass
+
+
+def term_close_all():
+    with _term_lock:
+        sessions = list(_term_sessions.values())
+    for sess in sessions:
+        try:
+            os.killpg(os.getpgid(sess["proc"].pid), 1)  # SIGHUP: interactive shells ignore SIGTERM
+        except Exception:
+            try:
+                sess["proc"].terminate()
+            except Exception:
+                pass
+
 # --- RPC dispatch --------------------------------------------------------------
 
 def handle(method, params):
@@ -986,6 +1134,8 @@ def handle(method, params):
         return stream_input(params)
     if method == "webrtc_offer":
         return webrtc_offer(params)
+    if method == "term_open":
+        return term_open(params)
     raise RuntimeError(f"unknown method {method}")
 
 
@@ -1033,6 +1183,12 @@ def main():
                 elif t == "error":
                     log(f"server error: {(msg.get('message') or msg.get('error'))}")
                     raise ConnectionError(msg.get("message") or "server error")
+                elif t == "term_input":
+                    term_input(msg)
+                elif t == "term_resize":
+                    term_resize(msg)
+                elif t == "term_close":
+                    term_close(msg)
                 elif t == "req":
                     try:
                         result = handle(msg.get("method"), msg.get("params"))
@@ -1044,6 +1200,7 @@ def main():
         except Exception as e:
             log(f"connection lost: {e}; retry in {backoff}s")
             _active_ws = None
+            term_close_all()
             stop_stream()
             ws.close()
             time.sleep(backoff)

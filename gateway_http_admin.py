@@ -770,3 +770,117 @@ class AdminRoutes:
             self._send_json(200, {"ok": True, "applied": len(events)})
         else:
             self._send_json(404, {"error": "unknown admin api"})
+
+    # -- web terminal (browser WS <-> agent PTY) ----------------------
+    def _terminal_ws(self):
+        """Admin-only terminal. Auth: admin cookie + CSRF in query
+        (browsers cannot set headers on WebSocket). Audit records
+        open/close only, never terminal content."""
+        import base64 as _b64
+        import hashlib as _hashlib
+        from urllib.parse import parse_qs, urlparse
+        from gateway_hosts import WSConnection, WS_GUID
+        from gateway_terminal import IDLE_TIMEOUT, clean_size, decode_input
+        if not self.admin.enabled() or self.registry is None:
+            self._send_json(404, {"error": "终端未启用"})
+            return
+        query = parse_qs(urlparse(self.path).query)
+        device = (query.get("device") or [""])[0]
+        csrf = (query.get("csrf") or [""])[0]
+        sid, sess = self.admin.session(self.headers.get("Cookie"))
+        if sess is None:
+            self._send_json(401, {"error": "未登录"})
+            return
+        if not hmac.compare_digest(csrf, sess["csrf"]):
+            self._send_json(403, {"error": "CSRF 校验失败"})
+            return
+        record, agent = self.registry.agent_for_name(device)
+        if record is None:
+            self._send_json(404, {"error": "设备不存在"})
+            return
+        if agent is None or record.get("disabled"):
+            self._send_json(409, {"error": "设备不在线，开不了终端"})
+            return
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        if self.headers.get("Upgrade", "").lower() != "websocket" or not key:
+            self._send_json(400, {"error": "websocket upgrade required"})
+            return
+        accept = _b64.b64encode(_hashlib.sha1(
+            (key + WS_GUID).encode()).digest()).decode()
+        self.send_response(101, "Switching Protocols")
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept)
+        self.end_headers()
+        self.close_connection = True
+        ip = self._client_ip()
+        ws = WSConnection(self.connection)
+        session = None
+        try:
+            self.connection.settimeout(15)
+            _, payload = ws.recv_message()
+            hello = json.loads(payload.decode())
+            if hello.get("type") != "term_open":
+                ws.send_json({"type": "term_error",
+                              "message": "先发 term_open"})
+                return
+            cols, rows = clean_size(hello.get("cols"), hello.get("rows"))
+            session = self.terminals.open(device, agent, ws)
+            agent.term_sessions[session.id] = session
+            try:
+                agent.call("term_open",
+                           {"session_id": session.id, "cols": cols,
+                            "rows": rows}, timeout=20)
+            except Exception as e:
+                agent.term_sessions.pop(session.id, None)
+                self.terminals.remove(session.id)
+                session = None
+                ws.send_json({"type": "term_error",
+                              "message": f"这台设备开终端失败：{e}"})
+                return
+            self.audit.write({"event": "terminal_open", "ip": ip,
+                              "host": device})
+            ws.send_json({"type": "term_ready", "device": device,
+                          "os": agent.os})
+            self.connection.settimeout(60)
+            while not session.closed:
+                try:
+                    _, payload = ws.recv_message()
+                except TimeoutError:
+                    if time.time() - session.last_input > IDLE_TIMEOUT:
+                        ws.send_json({"type": "term_notice",
+                                      "message": "半小时没操作，终端已自动关闭"})
+                        break
+                    continue
+                msg = json.loads(payload.decode())
+                kind = msg.get("type")
+                if kind == "term_input":
+                    data = decode_input(msg.get("data"))
+                    if data is None:
+                        continue
+                    session.last_input = time.time()
+                    agent.ws.send_json({
+                        "type": "term_input", "session_id": session.id,
+                        "data": _b64.b64encode(data).decode()})
+                elif kind == "term_resize":
+                    cols, rows = clean_size(msg.get("cols"),
+                                            msg.get("rows"))
+                    agent.ws.send_json({
+                        "type": "term_resize", "session_id": session.id,
+                        "cols": cols, "rows": rows})
+                elif kind == "term_close":
+                    break
+        except Exception as e:
+            log(f"terminal ws closed ({ip}): {e}")
+        finally:
+            if session is not None:
+                agent.term_sessions.pop(session.id, None)
+                self.terminals.remove(session.id)
+                try:
+                    agent.ws.send_json({"type": "term_close",
+                                        "session_id": session.id})
+                except Exception:
+                    pass
+                self.audit.write({"event": "terminal_close", "ip": ip,
+                                  "host": device})
+            ws.close()

@@ -4,10 +4,17 @@ function Send-WsText {
     param($Ws, [string]$Text)
     $bytes = [Text.Encoding]::UTF8.GetBytes($Text)
     $segment = New-Object 'System.ArraySegment[byte]' -ArgumentList (, $bytes)
-    $Ws.SendAsync($segment,
-        [System.Net.WebSockets.WebSocketMessageType]::Text,
-        $true,
-        [Threading.CancellationToken]::None).GetAwaiter().GetResult() | Out-Null
+    # Terminal pump runspaces send on the same socket; serialize all
+    # sends so frames never interleave.
+    [Threading.Monitor]::Enter($script:WsSendLock)
+    try {
+        $Ws.SendAsync($segment,
+            [System.Net.WebSockets.WebSocketMessageType]::Text,
+            $true,
+            [Threading.CancellationToken]::None).GetAwaiter().GetResult() | Out-Null
+    } finally {
+        [Threading.Monitor]::Exit($script:WsSendLock)
+    }
 }
 
 function Receive-WsText {

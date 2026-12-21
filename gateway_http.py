@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from gateway_common import VERSION, log
 from gateway_hosts import WSConnection, WS_GUID
 from gateway_remote import RemoteSessions
+from gateway_terminal import TerminalSessions
 from gateway_tools import MAX_BODY
 
 from gateway_http_admin import AdminRoutes
@@ -26,6 +27,7 @@ from gateway_http_oauth import OAuthRoutes, _ensure_oauth_token, _oauth_page  # 
 
 def make_handler(cfg, audit, guard, admin, registry=None):
     remote = RemoteSessions(cfg)
+    terminals = TerminalSessions()
     active_tunnels = {}
     tunnels_lock = threading.Lock()
 
@@ -309,12 +311,16 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                                      "application/octet-stream")
                 else:
                     self._send_json(404, {"error": "not found"})
-            elif path in ("/static/remote.js", "/static/remote.css"):
+            elif path in ("/static/remote.js", "/static/remote.css",
+                          "/static/terminal.js", "/static/xterm.js",
+                          "/static/xterm.css", "/static/xterm-addon-fit.js"):
                 # Remote-desktop frontend, split out of admin.html (step 1).
                 # Whitelist only; no-store like the admin page so a stale
                 # cached remote.js never pairs with a newer streamer.
                 name = path.rsplit("/", 1)[1]
                 target = Path(__file__).parent / name
+                if name.startswith("xterm"):
+                    target = Path(__file__).parent / "vendor" / name
                 ctype = ("text/javascript; charset=utf-8"
                          if name.endswith(".js")
                          else "text/css; charset=utf-8")
@@ -332,6 +338,8 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                 self.wfile.write(body)
             elif path in ("/admin", "") and self.path.startswith("/admin"):
                 self._admin_page()
+            elif path == "/admin/api/terminal/ws":
+                self._terminal_ws()
             elif path.startswith("/admin/api/"):
                 self._admin_api("GET", path)
             else:
@@ -521,7 +529,7 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                 while True:
                     _, payload = ws.recv_message()
                     msg = json.loads(payload.decode())
-                    if msg.get("type") == "res":
+                    if msg.get("type") in ("res", "term_data", "term_exit"):
                         agent.deliver(msg)
                     elif msg.get("type") == "ping":
                         agent.last_seen = time.time()
@@ -542,6 +550,7 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                 log(f"agent ws closed ({ip}): {e}")
             finally:
                 if agent:
+                    self.terminals.close_for_agent(agent)
                     self.registry.detach(agent)
                     self.audit.write({"event": "host_disconnected", "ip": ip,
                                  "host": agent.record["name"]})
@@ -771,6 +780,7 @@ def make_handler(cfg, audit, guard, admin, registry=None):
     Handler.admin = admin
     Handler.registry = registry
     Handler.remote = remote
+    Handler.terminals = terminals
     Handler.active_tunnels = active_tunnels
     Handler.tunnels_lock = tunnels_lock
     return Handler
