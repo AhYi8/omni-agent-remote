@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.6.20'
+$script:ClientVersion = '0.6.21'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -559,6 +559,7 @@ using Microsoft.Win32.SafeHandles;
 namespace McpGw {
 public class ConPtySession {
     public ConcurrentQueue<byte[]> Output = new ConcurrentQueue<byte[]>();
+    public AutoResetEvent OutputReady = new AutoResetEvent(false);
     public volatile bool Exited = false;
     public int ExitCode = 0;
     private IntPtr hPC = IntPtr.Zero;
@@ -672,6 +673,7 @@ public class ConPtySession {
                     byte[] chunk = new byte[n];
                     Array.Copy(buf, chunk, n);
                     Output.Enqueue(chunk);
+                    OutputReady.Set();
                 }
             } catch {}
         });
@@ -682,6 +684,7 @@ public class ConPtySession {
             uint code;
             if (GetExitCodeProcess(hProcess, out code)) ExitCode = (int)code;
             Exited = true;
+            OutputReady.Set();
             try { ClosePseudoConsole(hPC); } catch {}
             try { inputStream.Close(); } catch {}
         });
@@ -740,7 +743,9 @@ function Start-TerminalPump {
                     & $send ('{"type":"term_data","session_id":"' + $sid +
                              '","data":"' + $b64 + '"}')
                 } else {
-                    Start-Sleep -Milliseconds 10
+                    # Event-driven wakeup: 10ms polling added ~5ms
+                    # average to every keystroke echo.
+                    [void]$sess.OutputReady.WaitOne(100)
                 }
             }
             & $send ('{"type":"term_exit","session_id":"' + $sid +
