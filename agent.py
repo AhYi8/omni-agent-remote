@@ -22,7 +22,7 @@ import urllib.error
 from pathlib import Path
 from urllib.parse import urlparse, quote
 
-CLIENT_VERSION = "0.2.0"
+CLIENT_VERSION = "0.2.1"
 IS_LINUX = sys.platform.startswith("linux")
 OS_NAME = "linux" if IS_LINUX else "macos"
 BASE_DIR = (Path.home() / ".local" / "share" / "McpGatewayAgent") if IS_LINUX else (
@@ -917,7 +917,7 @@ def handle(method, params):
         return stream_feedback(params)
     if method == "stream_set":
         return stream_set(params)
-    if method == "stream_input":
+    if method in ("stream_input", "remote_input"):
         return stream_input(params)
     if method == "webrtc_offer":
         return webrtc_offer(params)
