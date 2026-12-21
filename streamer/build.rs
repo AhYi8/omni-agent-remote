@@ -20,6 +20,7 @@ fn main() {
             "VideoToolbox",
             "ScreenCaptureKit",
             "ApplicationServices",
+            "IOKit",
         ] {
             println!("cargo:rustc-link-lib=framework={fw}");
         }
