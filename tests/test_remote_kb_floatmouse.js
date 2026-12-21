@@ -13,8 +13,8 @@ const adminHtml = fs.readFileSync(path.join(ROOT, 'admin.html'), 'utf8');
 // 1. Static HTML & CSS assertions
 assert(adminHtml.includes('id="remoteKbBtn"'), 'toolbar keyboard button required');
 assert(adminHtml.includes('id="remoteFloatMouseToggle"'), 'toolbar float mouse toggle required');
-assert(adminHtml.includes('/static/remote.css?v=0.8.0'), 'remote.css cache-bust updated');
-assert(adminHtml.includes('/static/remote.js?v=0.8.0'), 'remote.js cache-bust updated');
+assert(adminHtml.includes('/static/remote.css?v=0.8.1'), 'remote.css cache-bust updated');
+assert(adminHtml.includes('/static/remote.js?v=0.8.1'), 'remote.js cache-bust updated');
 assert(remoteCss.includes('#remoteFloatMouse'), 'floating mouse CSS required');
 assert(remoteCss.includes('#remoteKbBar'), 'mobile keyboard bar CSS required');
 assert(remoteCss.includes('#remoteKbFab'), 'fullscreen keyboard FAB CSS required');
