@@ -76,6 +76,58 @@ impl ImaAdpcmEncoder {
     }
 }
 
+/// Accumulates 24 kHz mono PCM i16 samples into ~40ms (960-sample) IMA-ADPCM
+/// DataChannel JSON packets, skipping silent frames to save bandwidth.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Default)]
+pub struct AudioChunker {
+    enc: ImaAdpcmEncoder,
+    buf: Vec<i16>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl AudioChunker {
+    pub const BLOCK_SAMPLES: usize = 960;
+
+    pub fn new() -> Self {
+        Self {
+            enc: ImaAdpcmEncoder::default(),
+            buf: Vec::with_capacity(Self::BLOCK_SAMPLES * 2),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.buf.clear();
+        self.enc = ImaAdpcmEncoder::default();
+    }
+
+    pub fn push_pcm(&mut self, samples: &[i16]) -> Vec<String> {
+        use base64::Engine;
+        self.buf.extend_from_slice(samples);
+        let mut packets = Vec::new();
+        while self.buf.len() >= Self::BLOCK_SAMPLES {
+            let block: Vec<i16> = self.buf.drain(..Self::BLOCK_SAMPLES).collect();
+            if block.iter().all(|&s| s.abs() < 6) {
+                continue;
+            }
+            let (pred, idx, adpcm) = self.enc.encode_block(&block);
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&adpcm);
+            packets.push(
+                serde_json::json!({
+                    "type": "audio",
+                    "sr": TARGET_SAMPLE_RATE,
+                    "n": block.len(),
+                    "p": pred,
+                    "i": idx,
+                    "d": b64,
+                })
+                .to_string(),
+            );
+        }
+        packets
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -289,5 +341,29 @@ mod tests {
             .collect();
         let (_, _, out) = enc.encode_block(&samples);
         assert_eq!(out.len(), 480);
+    }
+
+    #[test]
+    fn audio_chunker_emits_960_sample_packets_and_skips_silence() {
+        use base64::Engine;
+        let mut chunker = AudioChunker::new();
+        // Pure silence block (960 samples) produces 0 packets
+        let silent = vec![0i16; 960];
+        assert!(chunker.push_pcm(&silent).is_empty());
+
+        // Non-silent sine wave (1000 samples -> 1 full 960 packet, 40 buffered)
+        let tone: Vec<i16> = (0..1000)
+            .map(|i| ((i as f32 * 0.15).sin() * 14000.0) as i16)
+            .collect();
+        let pkts = chunker.push_pcm(&tone);
+        assert_eq!(pkts.len(), 1);
+        let v: serde_json::Value = serde_json::from_str(&pkts[0]).unwrap();
+        assert_eq!(v["type"], "audio");
+        assert_eq!(v["sr"], TARGET_SAMPLE_RATE);
+        assert_eq!(v["n"], 960);
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(v["d"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(raw.len(), 480);
     }
 }

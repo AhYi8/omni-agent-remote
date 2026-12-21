@@ -87,6 +87,10 @@ function remoteSyncCcUi(){
   if($('ccMacKeyNote')) $('ccMacKeyNote').classList.toggle('hidden', !isMac);
   if($('ccRestartExplorerBtn')) $('ccRestartExplorerBtn').classList.toggle('hidden', !!isMac);
   if($('ccTccSec')) $('ccTccSec').classList.toggle('hidden', !isMac);
+  if($('ccAudioTitle')) $('ccAudioTitle').textContent = isMac ? '声音传输（ScreenCaptureKit）' : '声音传输（WASAPI）';
+  if($('ccPrivacyNote')) $('ccPrivacyNote').textContent = isMac
+    ? '开启后被控 Mac 物理屏显示全黑，远控画面正常可见；断开连接或退出时自动恢复（需 macOS 12.3+）。'
+    : '开启后被控物理屏显示全黑，远控画面正常可见；断开连接或退出时自动恢复（需 Win10 2004+）。';
   remoteRenderTccUi();
 }
 let remoteTcc = {screen: null, ax: null};
@@ -1121,6 +1125,12 @@ async function remoteStop(notify=true){
   remoteUnlockKeys();
   remote.privacyOn = false;
   remoteSyncPrivacyUi();
+  if(remoteAudioOn){
+    remoteAudioOn = false;
+    const ab = $('ccAudioBadge'), btn = $('ccAudioBtn');
+    if(ab){ ab.textContent = '已静音'; ab.className = 'cc-badge off'; }
+    if(btn){ btn.className = 'cc-btn'; btn.textContent = '开启远端声音'; }
+  }
   const sid = remote.session_id;
   clearInterval(remote.statusTimer);
   clearInterval(remote.stallTimer);

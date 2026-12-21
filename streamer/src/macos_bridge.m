@@ -37,8 +37,13 @@ typedef struct {
 @property (nonatomic, strong) SCStream *stream;
 @property (nonatomic, assign) VTCompressionSessionRef encoder;
 @property (nonatomic, strong) dispatch_queue_t captureQueue;
+@property (nonatomic, strong) dispatch_queue_t audioQueue;
 @property (nonatomic, strong) NSCondition *cond;
 @property (nonatomic, strong) NSMutableArray<MacEncodedFrame *> *queue;
+@property (nonatomic, strong) NSMutableData *audioPcm;
+@property (nonatomic, assign) os_unfair_lock audioLock;
+@property (nonatomic, assign) BOOL audioEnabled;
+@property (nonatomic, assign) double audioPhase;
 @property (nonatomic, assign) BOOL stopped;
 @property (nonatomic, assign) BOOL forceNextKey;
 @property (nonatomic, assign) int32_t encW;
@@ -194,9 +199,148 @@ static void vt_output_callback(
     return YES;
 }
 
+- (SCStreamConfiguration *)buildStreamConfig API_AVAILABLE(macos(12.3)) {
+    SCStreamConfiguration *cfg = [SCStreamConfiguration new];
+    cfg.width = (size_t)self.encW;
+    cfg.height = (size_t)self.encH;
+    cfg.minimumFrameInterval = CMTimeMake(1, self.fps > 0 ? self.fps : 30);
+    cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    cfg.showsCursor = YES;
+    cfg.queueDepth = 4;
+    if (@available(macOS 13.0, *)) {
+        cfg.capturesAudio = self.audioEnabled;
+        cfg.excludesCurrentProcessAudio = YES;
+        cfg.sampleRate = 24000;
+        cfg.channelCount = 1;
+    }
+    return cfg;
+}
+
+- (void)handleAudioSampleBuffer:(CMSampleBufferRef)sampleBuffer {
+    if (!self.audioEnabled || !CMSampleBufferDataIsReady(sampleBuffer)) return;
+    CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
+    if (!fmt) return;
+    const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
+    if (!asbd || asbd->mSampleRate < 8000.0 || asbd->mChannelsPerFrame == 0) return;
+
+    size_t ablSize = 0;
+    CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sampleBuffer, &ablSize, NULL, 0, NULL, NULL, 0, NULL);
+    if (ablSize == 0 || ablSize > 4096) return;
+
+    uint8_t ablStorage[4096];
+    AudioBufferList *abl = (AudioBufferList *)ablStorage;
+    CMBlockBufferRef blockBuf = NULL;
+    OSStatus st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sampleBuffer, NULL, abl, ablSize, NULL, NULL,
+        kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &blockBuf);
+    if (st != noErr || !blockBuf || abl->mNumberBuffers == 0) {
+        if (blockBuf) CFRelease(blockBuf);
+        return;
+    }
+
+    BOOL isFloat = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+    BOOL isNonInterleaved = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    uint32_t bits = asbd->mBitsPerChannel;
+    uint32_t channels = asbd->mChannelsPerFrame;
+    size_t numFrames = (size_t)CMSampleBufferGetNumSamples(sampleBuffer);
+    if (numFrames == 0) {
+        CFRelease(blockBuf);
+        return;
+    }
+
+    double step = asbd->mSampleRate / 24000.0;
+    double fi = self.audioPhase;
+    int16_t tmp[2048];
+    size_t outCount = 0;
+
+    while ((size_t)fi < numFrames) {
+        size_t idx = (size_t)fi;
+        float mono = 0.0f;
+        if (isFloat && bits == 32) {
+            if (isNonInterleaved || abl->mNumberBuffers >= channels) {
+                uint32_t nbuf = abl->mNumberBuffers < channels ? abl->mNumberBuffers : channels;
+                for (uint32_t c = 0; c < nbuf; c++) {
+                    const float *p = (const float *)abl->mBuffers[c].mData;
+                    if (p && (idx + 1) * sizeof(float) <= abl->mBuffers[c].mDataByteSize) {
+                        mono += p[idx];
+                    }
+                }
+                mono /= (float)(nbuf > 0 ? nbuf : 1);
+            } else {
+                const float *p = (const float *)abl->mBuffers[0].mData;
+                if (p && (idx + 1) * channels * sizeof(float) <= abl->mBuffers[0].mDataByteSize) {
+                    for (uint32_t c = 0; c < channels; c++) {
+                        mono += p[idx * channels + c];
+                    }
+                    mono /= (float)channels;
+                }
+            }
+        } else if (!isFloat && bits == 16) {
+            const int16_t *p = (const int16_t *)abl->mBuffers[0].mData;
+            if (p && (idx + 1) * channels * sizeof(int16_t) <= abl->mBuffers[0].mDataByteSize) {
+                float acc = 0.0f;
+                for (uint32_t c = 0; c < channels; c++) {
+                    acc += (float)p[idx * channels + c] / 32768.0f;
+                }
+                mono = acc / (float)channels;
+            }
+        }
+        if (mono > 1.0f) mono = 1.0f;
+        else if (mono < -1.0f) mono = -1.0f;
+        tmp[outCount++] = (int16_t)(mono * 32767.0f);
+        if (outCount == 2048) {
+            os_unfair_lock_lock(&_audioLock);
+            if (self.audioPcm.length < 48000) {
+                [self.audioPcm appendBytes:tmp length:outCount * sizeof(int16_t)];
+            }
+            os_unfair_lock_unlock(&_audioLock);
+            outCount = 0;
+        }
+        fi += step;
+    }
+    self.audioPhase = fi - (double)numFrames;
+    if (outCount > 0) {
+        os_unfair_lock_lock(&_audioLock);
+        if (self.audioPcm.length < 48000) {
+            [self.audioPcm appendBytes:tmp length:outCount * sizeof(int16_t)];
+        }
+        os_unfair_lock_unlock(&_audioLock);
+    }
+    CFRelease(blockBuf);
+}
+
+- (void)clearAudio {
+    os_unfair_lock_lock(&_audioLock);
+    [self.audioPcm setLength:0];
+    os_unfair_lock_unlock(&_audioLock);
+    self.audioPhase = 0.0;
+}
+
+- (int32_t)popAudioSamples:(int16_t *)outPcm max:(int32_t)maxSamples {
+    os_unfair_lock_lock(&_audioLock);
+    NSUInteger availBytes = self.audioPcm.length;
+    NSUInteger availSamples = availBytes / sizeof(int16_t);
+    NSUInteger take = availSamples < (NSUInteger)maxSamples ? availSamples : (NSUInteger)maxSamples;
+    if (take > 0) {
+        NSUInteger takeBytes = take * sizeof(int16_t);
+        memcpy(outPcm, self.audioPcm.bytes, takeBytes);
+        [self.audioPcm replaceBytesInRange:NSMakeRange(0, takeBytes) withBytes:NULL length:0];
+    }
+    os_unfair_lock_unlock(&_audioLock);
+    return (int32_t)take;
+}
+
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer ofType:(SCStreamOutputType)type {
     (void)stream;
-    if (self.stopped || type != SCStreamOutputTypeScreen || !self.encoder) return;
+    if (self.stopped) return;
+    if (@available(macOS 13.0, *)) {
+        if (type == SCStreamOutputTypeAudio) {
+            [self handleAudioSampleBuffer:sampleBuffer];
+            return;
+        }
+    }
+    if (type != SCStreamOutputTypeScreen || !self.encoder) return;
     CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!pb) return;
 
@@ -494,7 +638,12 @@ void *mac_capture_start(
             MacCaptureEngine *eng = [MacCaptureEngine new];
             eng.cond = [NSCondition new];
             eng.queue = [NSMutableArray array];
+            eng.audioPcm = [NSMutableData dataWithCapacity:16384];
+            eng.audioLock = OS_UNFAIR_LOCK_INIT;
+            eng.audioEnabled = NO;
+            eng.audioPhase = 0.0;
             eng.captureQueue = dispatch_queue_create("com.omni.streamer.sck", DISPATCH_QUEUE_SERIAL);
+            eng.audioQueue = dispatch_queue_create("com.omni.streamer.sck.audio", DISPATCH_QUEUE_SERIAL);
 
             NSString *encErr = nil;
             if (![eng setupEncoderWithWidth:enc_w height:enc_h fps:fps bitrateKbps:bitrate_kbps error:&encErr]) {
@@ -539,13 +688,7 @@ void *mac_capture_start(
             }
 
             SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
-            SCStreamConfiguration *cfg = [SCStreamConfiguration new];
-            cfg.width = (size_t)eng.encW;
-            cfg.height = (size_t)eng.encH;
-            cfg.minimumFrameInterval = CMTimeMake(1, eng.fps > 0 ? eng.fps : 30);
-            cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-            cfg.showsCursor = YES;
-            cfg.queueDepth = 4;
+            SCStreamConfiguration *cfg = [eng buildStreamConfig];
 
             SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:eng];
             NSError *addErr = nil;
@@ -554,6 +697,12 @@ void *mac_capture_start(
                     snprintf(err_buf, (size_t)err_len, "%s", addErr.localizedDescription.UTF8String ?: "addStreamOutput failed");
                 }
                 return NULL;
+            }
+            if (@available(macOS 13.0, *)) {
+                NSError *audioAddErr = nil;
+                if (![stream addStreamOutput:eng type:SCStreamOutputTypeAudio sampleHandlerQueue:eng.audioQueue error:&audioAddErr]) {
+                    NSLog(@"audio: addStreamOutput(Audio) warning: %@", audioAddErr.localizedDescription);
+                }
             }
             eng.stream = stream;
 
@@ -585,13 +734,7 @@ void mac_capture_set_params(void *handle, int32_t fps, int32_t bitrate_kbps) {
         eng.fps = fps;
         if (@available(macOS 12.3, *)) {
             if (eng.stream) {
-                SCStreamConfiguration *cfg = [SCStreamConfiguration new];
-                cfg.width = (size_t)eng.encW;
-                cfg.height = (size_t)eng.encH;
-                cfg.minimumFrameInterval = CMTimeMake(1, fps);
-                cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-                cfg.showsCursor = YES;
-                cfg.queueDepth = 4;
+                SCStreamConfiguration *cfg = [eng buildStreamConfig];
                 [eng.stream updateConfiguration:cfg completionHandler:^(NSError *err) { (void)err; }];
             }
         }
@@ -603,6 +746,31 @@ void mac_capture_set_params(void *handle, int32_t fps, int32_t bitrate_kbps) {
         VTSessionSetProperty(eng.encoder, kVTCompressionPropertyKey_AverageBitRate, cfBps);
         CFRelease(cfBps);
     }
+}
+
+void mac_capture_set_audio(void *handle, int32_t enabled) {
+    if (!handle) return;
+    @autoreleasepool {
+        MacCaptureEngine *eng = (__bridge MacCaptureEngine *)handle;
+        BOOL want = enabled != 0;
+        if (eng.audioEnabled == want) return;
+        eng.audioEnabled = want;
+        [eng clearAudio];
+        if (@available(macOS 13.0, *)) {
+            if (eng.stream) {
+                SCStreamConfiguration *cfg = [eng buildStreamConfig];
+                [eng.stream updateConfiguration:cfg completionHandler:^(NSError *err) {
+                    if (err) NSLog(@"audio: updateConfiguration error: %@", err.localizedDescription);
+                }];
+            }
+        }
+    }
+}
+
+int32_t mac_capture_pop_audio(void *handle, int16_t *out_pcm, int32_t max_samples) {
+    if (!handle || !out_pcm || max_samples <= 0) return 0;
+    MacCaptureEngine *eng = (__bridge MacCaptureEngine *)handle;
+    return [eng popAudioSamples:out_pcm max:max_samples];
 }
 
 void mac_capture_force_idr(void *handle) {

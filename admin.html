@@ -266,7 +266,7 @@ h2{font-size:16px;margin:0 0 14px}
             <div class="cc-note">若无法看画面请开「屏幕录制」；若鼠标键盘点不动请开「辅助功能」，勾选 streamer-mac 即可。</div>
           </div>
           <div class="cc-sec">
-            <div class="cc-title"><span>声音传输（WASAPI）</span><span class="cc-badge off" id="ccAudioBadge">已静音</span></div>
+            <div class="cc-title"><span id="ccAudioTitle">声音传输（WASAPI）</span><span class="cc-badge off" id="ccAudioBadge">已静音</span></div>
             <button type="button" class="cc-btn" id="ccAudioBtn" style="width:100%" onclick="remoteToggleAudio()">开启远端声音</button>
             <input id="ccAudioVol" type="range" min="0" max="100" value="80" style="width:100%;margin-top:6px" oninput="if(remoteGain)remoteGain.gain.value=this.value/100">
           </div>
@@ -278,7 +278,7 @@ h2{font-size:16px;margin:0 0 14px}
           <div class="cc-sec">
             <div class="cc-title"><span>隐私屏（防窥）</span><span class="cc-badge off" id="ccPrivacyBadge">已关闭</span></div>
             <button type="button" class="cc-btn" id="ccPrivacyBtn" style="width:100%" onclick="remoteTogglePrivacy()">开启被控隐私屏</button>
-            <div class="cc-note">开启后被控物理屏显示全黑，远控画面正常可见；断开连接或退出时自动恢复（需 Win10 2004+）。</div>
+            <div class="cc-note" id="ccPrivacyNote">开启后被控物理屏显示全黑，远控画面正常可见；断开连接或退出时自动恢复（需 Win10 2004+）。</div>
           </div>
           <div class="cc-sec">
             <div class="cc-title"><span>剪贴板双向同步</span></div>
@@ -337,7 +337,7 @@ h2{font-size:16px;margin:0 0 14px}
         <button type="button" class="cc-btn" onclick="remoteSendCombo(['Control','z'])">Ctrl+Z</button>
         <button type="button" class="cc-btn" onclick="remoteSendCombo(['Alt','Tab'])">Alt+Tab</button>
       </div>
-      <p class="muted">支持：P2P 直连、多显示器热切、声音传输（WASAPI）、剪贴板文本/图片双向同步、拖拽文件传输、智能节能降帧、隐私屏、鼠标/拖拽/滚轮/键盘与组合键。 <a href="#" onclick="const el=$('remoteVkeys');if(el)el.style.display=el.style.display==='flex'?'none':'flex';return false;" style="color:#7fb2ff">显隐虚拟按键栏</a></p>
+      <p class="muted">支持：P2P 直连、多显示器热切、声音传输（WASAPI / ScreenCaptureKit）、剪贴板文本/图片双向同步、拖拽文件传输、智能节能降帧、隐私屏、鼠标/拖拽/滚轮/键盘与组合键。 <a href="#" onclick="const el=$('remoteVkeys');if(el)el.style.display=el.style.display==='flex'?'none':'flex';return false;" style="color:#7fb2ff">显隐虚拟按键栏</a></p>
     </div>
   </section>
 

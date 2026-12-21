@@ -40,6 +40,8 @@ extern "C" {
         err_len: i32,
     ) -> *mut c_void;
     fn mac_capture_set_params(handle: *mut c_void, fps: i32, bitrate_kbps: i32);
+    fn mac_capture_set_audio(handle: *mut c_void, enabled: i32);
+    fn mac_capture_pop_audio(handle: *mut c_void, out_pcm: *mut i16, max_samples: i32) -> i32;
     fn mac_capture_force_idr(handle: *mut c_void);
     fn mac_capture_pop_frame(
         handle: *mut c_void,
@@ -244,6 +246,9 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
     }));
 
     let mut frame_buf = vec![0u8; 2 * 1024 * 1024];
+    let mut audio_pcm_buf = vec![0i16; 4096];
+    let mut audio_enabled = false;
+    let mut audio_chunker = crate::audio::AudioChunker::new();
     let mut last_status = Instant::now();
     let mut last_reconnect = Instant::now();
     let mut last_keepalive = Instant::now();
@@ -284,6 +289,9 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                             capture = c;
                             enc_w = w;
                             enc_h = h;
+                            if audio_enabled {
+                                unsafe { mac_capture_set_audio(capture.0, 1) };
+                            }
                         }
                     }
                     unsafe {
@@ -370,6 +378,9 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                                 capture = c;
                                 enc_w = w;
                                 enc_h = h;
+                                if audio_enabled {
+                                    unsafe { mac_capture_set_audio(capture.0, 1) };
+                                }
                             }
                         }
                     }
@@ -392,6 +403,9 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                             capture = c;
                             enc_w = w;
                             enc_h = h;
+                            if audio_enabled {
+                                unsafe { mac_capture_set_audio(capture.0, 1) };
+                            }
                             send_monitors_dc(&p2p, &displays, active_idx);
                         }
                     }
@@ -412,7 +426,15 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     }
                     _ => {}
                 },
-                P2pControl::Privacy { .. } | P2pControl::Audio { .. } => {}
+                P2pControl::Audio { enabled } => {
+                    audio_enabled = enabled;
+                    if !enabled {
+                        audio_chunker.reset();
+                    }
+                    unsafe { mac_capture_set_audio(capture.0, if enabled { 1 } else { 0 }) };
+                    eprintln!("macos audio enabled={enabled}");
+                }
+                P2pControl::Privacy { .. } => {}
             }
         }
 
@@ -461,6 +483,29 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
             if last_keepalive.elapsed() > Duration::from_secs(20) {
                 last_keepalive = Instant::now();
                 pub_client.keepalive();
+            }
+        }
+
+        // 3.5. Drain ScreenCaptureKit system audio (24 kHz mono PCM -> IMA-ADPCM DC packets)
+        if audio_enabled {
+            if p2p.is_connected() {
+                let n = unsafe {
+                    mac_capture_pop_audio(
+                        capture.0,
+                        audio_pcm_buf.as_mut_ptr(),
+                        audio_pcm_buf.len() as i32,
+                    )
+                };
+                if n > 0 {
+                    for pkt in audio_chunker.push_pcm(&audio_pcm_buf[..n as usize]) {
+                        p2p.send_dc_json(pkt);
+                    }
+                }
+            } else {
+                // Auto-disable audio capture when P2P viewer disconnects.
+                audio_enabled = false;
+                audio_chunker.reset();
+                unsafe { mac_capture_set_audio(capture.0, 0) };
             }
         }
 
