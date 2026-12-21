@@ -47,9 +47,9 @@ PYEOF
 # Optional native streamer.exe (built by build-streamer.yml from
 # streamer/; scrap/hwcodec reused from RustDesk). Supply a pinned
 # release asset at image build; without it clients use ffmpeg.
-ARG STREAMER_EXE_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-v0.1.33/streamer.exe"
-ARG STREAMER_EXE_SHA256="0969cc7d14c601791bd223e1e44dda27823d49a7b3e02050a4ebd5802faa25fc"
-ARG STREAMER_VERSION="0.1.33"
+ARG STREAMER_EXE_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-v0.1.34/streamer.exe"
+ARG STREAMER_EXE_SHA256="054b04c5a8d6c48c3e3a5dbfebb91a8b0696a001b987806e6cfbd4b5ed72f8db"
+ARG STREAMER_VERSION="0.1.34"
 ENV STREAMER_EXE_URL=$STREAMER_EXE_URL STREAMER_EXE_SHA256=$STREAMER_EXE_SHA256 STREAMER_VERSION=$STREAMER_VERSION
 RUN python3 - <<'PYEOF'
 import hashlib, os, pathlib, urllib.request
@@ -64,11 +64,11 @@ if url:
 PYEOF
 # Optional native macOS streamer binaries (built via manual build-streamer-mac.yml).
 # Leave URLs empty when not yet published so image builds stay unblocked.
-ARG STREAMER_MAC_VERSION="0.1.33-alpha"
-ARG STREAMER_MAC_ARM64_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-mac-v0.1.33-alpha/streamer-mac-arm64"
-ARG STREAMER_MAC_ARM64_SHA256="ec217f92b392f3795798794b2d6ab81aa4041272b0662c9d55c92e795db1d87e"
-ARG STREAMER_MAC_X86_64_URL=""
-ARG STREAMER_MAC_X86_64_SHA256=""
+ARG STREAMER_MAC_VERSION="0.1.34"
+ARG STREAMER_MAC_ARM64_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-mac-v0.1.34/streamer-mac-arm64"
+ARG STREAMER_MAC_ARM64_SHA256="a3723d1eaeebb0d3ea9bba9488242df8af790364b891fb6e875643c08ae090de"
+ARG STREAMER_MAC_X86_64_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-mac-v0.1.34/streamer-mac-x86_64"
+ARG STREAMER_MAC_X86_64_SHA256="5192423cbdd6ee8ff93f3e1079dd190a95149e6681cd7e25b9bd2b282b1a1298"
 ENV STREAMER_MAC_VERSION=$STREAMER_MAC_VERSION \
     STREAMER_MAC_ARM64_URL=$STREAMER_MAC_ARM64_URL \
     STREAMER_MAC_ARM64_SHA256=$STREAMER_MAC_ARM64_SHA256 \
