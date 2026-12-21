@@ -425,7 +425,7 @@ function Invoke-TermOpen {
     if ($Params.cols) { $cols = [Math]::Max(20, [Math]::Min([int]$Params.cols, 400)) }
     if ($Params.rows) { $rows = [Math]::Max(5, [Math]::Min([int]$Params.rows, 200)) }
     $sess = New-Object McpGw.ConPtySession
-    $sess.Start('powershell.exe -NoLogo', [short]$cols, [short]$rows)
+    $sess.Start('powershell.exe -NoLogo', [int16]$cols, [int16]$rows)
     $pump = Start-TerminalPump $Ws $sess $sid
     $script:TermSessions[$sid] = [pscustomobject]@{
         sess = $sess; pump = $pump
@@ -450,7 +450,7 @@ function Invoke-TermResize {
     if (-not $entry) { return }
     $cols = [Math]::Max(20, [Math]::Min([int]$Msg.cols, 400))
     $rows = [Math]::Max(5, [Math]::Min([int]$Msg.rows, 200))
-    try { $entry.sess.Resize([short]$cols, [short]$rows) } catch {}
+    try { $entry.sess.Resize([int16]$cols, [int16]$rows) } catch {}
 }
 
 function Invoke-TermClose {
