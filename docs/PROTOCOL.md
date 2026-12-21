@@ -137,11 +137,14 @@ JumpServer 思路；前端 xterm.js 本地打包（`vendor/xterm.js`，不走 CD
   `term_input`/`term_resize`/`term_close`（带 `session_id`，无响应）。
 - 客户端 → 网关：`term_data`（`session_id` + base64 输出分片，单片
   ≤32KiB）、`term_exit`（`session_id`/`code`）。
+- 延迟与防堵：全链路 TCP_NODELAY（小帧回显不攒批）；网关向浏览器
+  发送走每会话有界异步队列，慢浏览器不堵设备消息循环/心跳/RPC；
+  `agent.py` 的 RPC 在串行工作线程执行，终端输入不排队等长命令。
 - PTY 实现：Linux/macOS `agent.py` 用 `pty` 开登录 shell；
   Windows `agent.ps1` 用 ConPTY 开 PowerShell。输出走独立线程/泵，
   不阻塞 RPC 主循环与心跳；所有 WS 发送串行化防帧交错。
 - 限流与上限：每设备最多 4 个终端、全网关 16 个；单会话输出
-  2MiB/s 持续 + 4MiB 突发，超限丢弃并提示浏览器；输入单帧 ≤64KiB；
+  8MiB/s 持续 + 8MiB 突发，超限丢弃并提示浏览器；输入单帧 ≤64KiB；
   浏览器半小时无输入自动关闭；设备断开即结束其全部终端。
 - 权限与审计：终端仅管理员登录可用；token 工具组新增 `terminal`
   （伪工具名 `terminal`，预留给将来 MCP 终端工具，默认全开的旧 token
