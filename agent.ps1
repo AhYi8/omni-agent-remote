@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.6.23'
+$script:ClientVersion = '0.6.24'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -30,6 +30,16 @@ $script:Config     = $null
 $script:DshJobs    = New-Object System.Collections.Generic.List[object]
 $script:WsSendLock = New-Object object
 $script:TermSessions = @{}
+
+# Single instance: the waiting wscript launcher + task restart policy
+# can otherwise start a second agent while the first still runs
+# (e.g. schtasks /end killing only the launcher). Second copy exits.
+try {
+    $created = $false
+    $script:InstanceMutex = New-Object Threading.Mutex(
+        $true, 'Local\McpGatewayAgent', [ref]$created)
+    if (-not $created) { exit 0 }
+} catch {}
 
 function Write-Log {
     param([string]$Message)
@@ -685,28 +695,69 @@ public class ConPtySession {
             if (GetExitCodeProcess(hProcess, out code)) ExitCode = (int)code;
             Exited = true;
             OutputReady.Set();
-            try { ClosePseudoConsole(hPC); } catch {}
-            try { inputStream.Close(); } catch {}
+            ClosePseudoConsoleOnce();
+            CloseInputOnce();
         });
         waiter.IsBackground = true;
         waiter.Start();
     }
 
-    public void Write(byte[] data) {
+    // ClosePseudoConsole must run exactly once per handle: Close()
+    // (term_close) and the waiter thread (process exit) raced and
+    // both closed the same hPC, corrupting the heap and crashing
+    // the whole agent (0xc0000374, dell 2026-12-21 21:11).
+    private volatile bool closed = false;
+    private readonly object closeLock = new object();
+
+    private void ClosePseudoConsoleOnce() {
+        // Serialized with Resize so it never touches a closed handle.
+        lock (closeLock) {
+            IntPtr pc = Interlocked.Exchange(ref hPC, IntPtr.Zero);
+            if (pc != IntPtr.Zero) {
+                try { ClosePseudoConsole(pc); } catch {}
+            }
+        }
+    }
+
+    private void CloseInputOnce() {
         lock (writeLock) {
-            inputStream.Write(data, 0, data.Length);
-            inputStream.Flush();
+            try { if (inputStream != null) inputStream.Close(); } catch {}
+            inputStream = null;
+        }
+    }
+
+    public void Write(byte[] data) {
+        if (closed) return;
+        lock (writeLock) {
+            if (inputStream == null) return;
+            try {
+                inputStream.Write(data, 0, data.Length);
+                inputStream.Flush();
+            } catch {}
         }
     }
 
     public void Resize(short cols, short rows) {
-        COORD size; size.X = cols; size.Y = rows;
-        ResizePseudoConsole(hPC, size);
+        if (closed) return;
+        lock (closeLock) {
+            IntPtr pc = hPC;
+            if (pc == IntPtr.Zero) return;
+            COORD size; size.X = cols; size.Y = rows;
+            try { ResizePseudoConsole(pc, size); } catch {}
+        }
     }
 
     public void Close() {
-        try { if (hProcess != IntPtr.Zero) TerminateProcess(hProcess, 0); } catch {}
-        try { ClosePseudoConsole(hPC); } catch {}
+        lock (closeLock) {
+            if (closed) return;
+            closed = true;
+        }
+        try {
+            IntPtr proc = hProcess;
+            if (proc != IntPtr.Zero) TerminateProcess(proc, 0);
+        } catch {}
+        ClosePseudoConsoleOnce();
+        CloseInputOnce();
     }
 }
 
@@ -2409,6 +2460,9 @@ Start-Sleep -Seconds 3
 Move-Item '$newPath' '$agentPath' -Force
 Start-ScheduledTask -TaskName 'McpGatewayAgent'
 "@ | Set-Content $helper -Encoding ascii
+            # Repair launcher before exiting so the restarted instance
+            # already runs under the waiting launcher (watchdog).
+            Repair-Launcher
             Start-Process powershell.exe -WindowStyle Hidden -ArgumentList `
                 "-NoProfile -ExecutionPolicy Bypass -File `"$helper`""
             Write-Log 'client update staged, exiting for restart'
@@ -2427,22 +2481,34 @@ Start-ScheduledTask -TaskName 'McpGatewayAgent'
 
 # Self-repair: older installs launch powershell.exe directly, which can
 # leave a blank console window (closing it kills the agent). Switch the
-# scheduled task to a wscript.exe hidden launcher.
-try {
-    $task = Get-ScheduledTask -TaskName 'McpGatewayAgent' -ErrorAction Stop
-    if ($task.Actions[0].Execute -notmatch 'wscript') {
+# scheduled task to a wscript.exe hidden launcher. The launcher must
+# WAIT for the agent and propagate its exit code: with ", 0, False"
+# the task finished instantly, so the restart-on-failure policy never
+# saw a crash and a dead agent stayed dead (dell 2026-12-21).
+function Repair-Launcher {
+    try {
         $vbs = Join-Path $script:BaseDir 'launch.vbs'
         $agentPath = Join-Path $script:BaseDir 'agent.ps1'
-        @"
+        $want = @"
 Set sh = CreateObject("WScript.Shell")
-sh.Run "powershell.exe -WindowStyle Hidden -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""$agentPath""", 0, False
-"@ | Set-Content -Path $vbs -Encoding ascii
-        $action = New-ScheduledTaskAction -Execute 'wscript.exe' `
-            -Argument "`"$vbs`""
-        Set-ScheduledTask -TaskName 'McpGatewayAgent' -Action $action | Out-Null
-        Write-Log 'scheduled task switched to hidden wscript launcher'
-    }
-} catch {}
+rc = sh.Run("powershell.exe -WindowStyle Hidden -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""$agentPath""", 0, True)
+WScript.Quit rc
+"@
+        $have = if (Test-Path $vbs) { Get-Content $vbs -Raw } else { '' }
+        if ($have -notmatch 'WScript\.Quit') {
+            $want | Set-Content -Path $vbs -Encoding ascii
+            Write-Log 'launcher repaired to wait for agent (crash restart)'
+        }
+        $task = Get-ScheduledTask -TaskName 'McpGatewayAgent' -ErrorAction Stop
+        if ($task.Actions[0].Execute -notmatch 'wscript') {
+            $action = New-ScheduledTaskAction -Execute 'wscript.exe' `
+                -Argument "`"$vbs`""
+            Set-ScheduledTask -TaskName 'McpGatewayAgent' -Action $action | Out-Null
+            Write-Log 'scheduled task switched to hidden wscript launcher'
+        }
+    } catch {}
+}
+Repair-Launcher
 
 $backoff = 2
 while ($true) {

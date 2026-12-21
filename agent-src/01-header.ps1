@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.6.23'
+$script:ClientVersion = '0.6.24'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -30,6 +30,16 @@ $script:Config     = $null
 $script:DshJobs    = New-Object System.Collections.Generic.List[object]
 $script:WsSendLock = New-Object object
 $script:TermSessions = @{}
+
+# Single instance: the waiting wscript launcher + task restart policy
+# can otherwise start a second agent while the first still runs
+# (e.g. schtasks /end killing only the launcher). Second copy exits.
+try {
+    $created = $false
+    $script:InstanceMutex = New-Object Threading.Mutex(
+        $true, 'Local\McpGatewayAgent', [ref]$created)
+    if (-not $created) { exit 0 }
+} catch {}
 
 function Write-Log {
     param([string]$Message)

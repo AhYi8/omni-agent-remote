@@ -226,7 +226,8 @@ $cfg | ConvertTo-Json -Depth 5 | Set-Content -Path $ConfigPath -Encoding UTF8
 $launcher = Join-Path $BaseDir 'launch.vbs'
 @"
 Set sh = CreateObject("WScript.Shell")
-sh.Run "powershell.exe -WindowStyle Hidden -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""$AgentPath""", 0, False
+rc = sh.Run("powershell.exe -WindowStyle Hidden -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""$AgentPath""", 0, True)
+WScript.Quit rc
 "@ | Set-Content -Path $launcher -Encoding ascii
 $action = New-ScheduledTaskAction -Execute 'wscript.exe' `
     -Argument "`"$launcher`""

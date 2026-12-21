@@ -69,6 +69,9 @@ Start-Sleep -Seconds 3
 Move-Item '$newPath' '$agentPath' -Force
 Start-ScheduledTask -TaskName 'McpGatewayAgent'
 "@ | Set-Content $helper -Encoding ascii
+            # Repair launcher before exiting so the restarted instance
+            # already runs under the waiting launcher (watchdog).
+            Repair-Launcher
             Start-Process powershell.exe -WindowStyle Hidden -ArgumentList `
                 "-NoProfile -ExecutionPolicy Bypass -File `"$helper`""
             Write-Log 'client update staged, exiting for restart'
@@ -87,22 +90,34 @@ Start-ScheduledTask -TaskName 'McpGatewayAgent'
 
 # Self-repair: older installs launch powershell.exe directly, which can
 # leave a blank console window (closing it kills the agent). Switch the
-# scheduled task to a wscript.exe hidden launcher.
-try {
-    $task = Get-ScheduledTask -TaskName 'McpGatewayAgent' -ErrorAction Stop
-    if ($task.Actions[0].Execute -notmatch 'wscript') {
+# scheduled task to a wscript.exe hidden launcher. The launcher must
+# WAIT for the agent and propagate its exit code: with ", 0, False"
+# the task finished instantly, so the restart-on-failure policy never
+# saw a crash and a dead agent stayed dead (dell 2026-12-21).
+function Repair-Launcher {
+    try {
         $vbs = Join-Path $script:BaseDir 'launch.vbs'
         $agentPath = Join-Path $script:BaseDir 'agent.ps1'
-        @"
+        $want = @"
 Set sh = CreateObject("WScript.Shell")
-sh.Run "powershell.exe -WindowStyle Hidden -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""$agentPath""", 0, False
-"@ | Set-Content -Path $vbs -Encoding ascii
-        $action = New-ScheduledTaskAction -Execute 'wscript.exe' `
-            -Argument "`"$vbs`""
-        Set-ScheduledTask -TaskName 'McpGatewayAgent' -Action $action | Out-Null
-        Write-Log 'scheduled task switched to hidden wscript launcher'
-    }
-} catch {}
+rc = sh.Run("powershell.exe -WindowStyle Hidden -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""$agentPath""", 0, True)
+WScript.Quit rc
+"@
+        $have = if (Test-Path $vbs) { Get-Content $vbs -Raw } else { '' }
+        if ($have -notmatch 'WScript\.Quit') {
+            $want | Set-Content -Path $vbs -Encoding ascii
+            Write-Log 'launcher repaired to wait for agent (crash restart)'
+        }
+        $task = Get-ScheduledTask -TaskName 'McpGatewayAgent' -ErrorAction Stop
+        if ($task.Actions[0].Execute -notmatch 'wscript') {
+            $action = New-ScheduledTaskAction -Execute 'wscript.exe' `
+                -Argument "`"$vbs`""
+            Set-ScheduledTask -TaskName 'McpGatewayAgent' -Action $action | Out-Null
+            Write-Log 'scheduled task switched to hidden wscript launcher'
+        }
+    } catch {}
+}
+Repair-Launcher
 
 $backoff = 2
 while ($true) {
