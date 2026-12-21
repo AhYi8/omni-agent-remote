@@ -106,7 +106,16 @@ fn create_session(offer_sdp: &str) -> anyhow::Result<(Session, String)> {
     let offer = SdpOffer::from_sdp_string(offer_sdp)
         .map_err(|e| anyhow::anyhow!("bad SDP offer: {e}"))?;
 
-    let socket = UdpSocket::bind("0.0.0.0:0")?;
+    // Optional fixed bind port + extra host candidates for NAT setups
+    // where the helper cannot see its reachable address (e.g. Docker
+    // bridge container: publish TERMRTC_BIND_PORT/udp on the host and
+    // inject the host LAN address via TERMRTC_EXTRA_CANDIDATES).
+    let bind_port: u16 = std::env::var("TERMRTC_BIND_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let socket = UdpSocket::bind(("0.0.0.0", bind_port))
+        .or_else(|_| UdpSocket::bind("0.0.0.0:0"))?;
     let port = socket.local_addr()?.port();
     let local_ips = enumerate_local_ipv4s();
     let primary_ip = select_local_ipv4()
@@ -126,6 +135,16 @@ fn create_session(offer_sdp: &str) -> anyhow::Result<(Session, String)> {
         let addr = SocketAddr::new(ip, port);
         if let Ok(host) = Candidate::host(addr, "udp") {
             rtc.add_local_candidate(host);
+        }
+    }
+    if let Ok(extra) = std::env::var("TERMRTC_EXTRA_CANDIDATES") {
+        for part in extra.split(',') {
+            if let Ok(addr) = part.trim().parse::<SocketAddr>() {
+                if let Ok(cand) = Candidate::host(addr, "udp") {
+                    rtc.add_local_candidate(cand);
+                    emit(serde_json::json!({"event":"diag","message":format!("extra candidate {addr}")}));
+                }
+            }
         }
     }
     emit(serde_json::json!({"event":"diag","message":format!("host candidates={added_ips:?} port={port}")}));
@@ -314,7 +333,7 @@ fn main() {
         let now = Instant::now();
         let wait = deadline
             .saturating_duration_since(now)
-            .min(Duration::from_millis(10));
+            .min(Duration::from_millis(2));
         if wait.is_zero() {
             let _ = sess.rtc.handle_input(Input::Timeout(now));
             continue;

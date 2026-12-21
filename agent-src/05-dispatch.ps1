@@ -600,39 +600,62 @@ function Invoke-TermOpen {
     return [ordered]@{ ok = $true; shell = 'powershell.exe' }
 }
 
+$script:TermRtcDlAt = [DateTime]::MinValue
 function Ensure-TermRtc {
     param([string]$DownloadsBase)
+    # Never blocks the main loop: a slow/stalled helper download once
+    # wedged heartbeat + term_open for minutes (host timed out).
+    # Existing exe is used as-is; download/update runs in a background
+    # runspace and a later offer picks it up. Relay covers meanwhile.
     $exe = Join-Path $script:BaseDir 'termrtc.exe'
     $base = $DownloadsBase
     if (-not $base -and $script:Config -and $script:Config.server) {
         $base = "$($script:Config.server)" -replace '^wss://', 'https://' `
             -replace '^ws://', 'http://' -replace '/agent$', ''
     }
-    if ($base) {
-        try {
-            $manifest = Invoke-RestMethod "$base/downloads/manifest.json" -TimeoutSec 20
-            if ($manifest.termrtc_windows_amd64) {
-                $sha = "$($manifest.termrtc_windows_amd64_sha256)".ToLower()
-                $current = (Test-Path $exe) -and $sha -and
-                    (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower() -eq $sha
-                if (-not $current) {
-                    $tmp = "$exe.download"
-                    Invoke-WebRequest "$base/downloads/$($manifest.termrtc_windows_amd64)" `
-                        -OutFile $tmp -TimeoutSec 120
-                    if ($sha -and (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower() -ne $sha) {
-                        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
-                        throw 'termrtc sha256 mismatch'
-                    }
-                    Move-Item $tmp $exe -Force
-                    Write-Log "termrtc updated ($($manifest.termrtc_version))"
-                }
+    if ($base -and ((Get-Date) - $script:TermRtcDlAt).TotalSeconds -gt 300) {
+        $script:TermRtcDlAt = Get-Date
+        $rs = [runspacefactory]::CreateRunspace()
+        $rs.Open()
+        $ps = [powershell]::Create()
+        $ps.Runspace = $rs
+        [void]$ps.AddScript({
+            param($base, $exe, $lp)
+            $log = {
+                param([string]$msg)
+                try {
+                    Add-Content -Path $lp -Encoding UTF8 -Value (
+                        '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $msg)
+                } catch {}
             }
-        } catch {
-            Write-Log "termrtc manifest check failed: $($_.Exception.Message)"
-        }
+            try {
+                $wc = New-Object Net.WebClient
+                $manifest = ($wc.DownloadString("$base/downloads/manifest.json") |
+                    ConvertFrom-Json)
+                if ($manifest.termrtc_windows_amd64) {
+                    $sha = "$($manifest.termrtc_windows_amd64_sha256)".ToLower()
+                    $current = (Test-Path $exe) -and $sha -and
+                        (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower() -eq $sha
+                    if (-not $current) {
+                        $tmp = "$exe.download"
+                        $wc.DownloadFile(
+                            "$base/downloads/$($manifest.termrtc_windows_amd64)", $tmp)
+                        if ($sha -and (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower() -ne $sha) {
+                            Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+                            throw 'termrtc sha256 mismatch'
+                        }
+                        Move-Item $tmp $exe -Force
+                        & $log "termrtc updated ($($manifest.termrtc_version))"
+                    }
+                }
+            } catch {
+                & $log "termrtc download failed: $($_.Exception.Message)"
+            }
+        }).AddArgument($base).AddArgument($exe).AddArgument($script:LogPath)
+        [void]$ps.BeginInvoke()
     }
     if (-not (Test-Path $exe)) {
-        throw 'termrtc helper not available for this platform'
+        throw 'termrtc helper downloading, retry shortly'
     }
     return $exe
 }
