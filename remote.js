@@ -2311,21 +2311,32 @@ function remoteEdgeLayoutToPx(layout, elW, elH, wrapW, wrapH, margin = OVERLAY_E
 function remoteCcPanelPosition(btnPos, btnW, btnH, panelW, panelH, wrapW, wrapH, margin = OVERLAY_EDGE_MARGIN){
   const gap = 6;
   const btnCenterX = btnPos.left + btnW / 2;
-  const btnCenterY = btnPos.top + btnH / 2;
+  const availBelow = Math.max(0, wrapH - (btnPos.top + btnH + gap) - margin);
+  const availAbove = Math.max(0, btnPos.top - gap - margin);
+  const openBelow = availBelow >= availAbove;
+  const maxVert = openBelow ? availBelow : availAbove;
   let left = btnCenterX < wrapW / 2 ? btnPos.left : (btnPos.left + btnW - panelW);
   left = remoteClampNum(left, margin, Math.max(margin, wrapW - panelW - margin));
-  const openBelow = btnCenterY <= wrapH / 2;
   let top, maxHeight;
-  if(openBelow){
-    top = btnPos.top + btnH + gap;
-    maxHeight = Math.max(120, wrapH - top - margin);
+  if(maxVert >= 120 || wrapW - btnW - gap - 2 * margin < Math.min(panelW, 200)){
+    maxHeight = Math.max(0, maxVert);
+    const h = Math.min(panelH || maxHeight, maxHeight);
+    if(openBelow){
+      top = btnPos.top + btnH + gap;
+    }else{
+      top = btnPos.top - gap - h;
+    }
+    top = remoteClampNum(top, margin, Math.max(margin, wrapH - margin - h));
   }else{
-    const availAbove = Math.max(120, btnPos.top - gap - margin);
-    maxHeight = availAbove;
-    const h = Math.min(panelH || availAbove, availAbove);
-    top = Math.max(margin, btnPos.top - gap - h);
+    // Very short viewport with button near vertical center: place panel beside button
+    // so it never covers the ⚙ button.
+    const placeRight = (wrapW - (btnPos.left + btnW + gap) - margin) >= (btnPos.left - gap - margin);
+    left = placeRight ? (btnPos.left + btnW + gap) : (btnPos.left - gap - panelW);
+    left = remoteClampNum(left, margin, Math.max(margin, wrapW - panelW - margin));
+    maxHeight = Math.max(0, wrapH - 2 * margin);
+    const h = Math.min(panelH || maxHeight, maxHeight);
+    top = remoteClampNum(btnPos.top, margin, Math.max(margin, wrapH - margin - h));
   }
-  top = remoteClampNum(top, margin, Math.max(margin, wrapH - margin - Math.min(panelH || 0, maxHeight)));
   return {left: Math.round(left), top: Math.round(top), maxHeight: Math.round(maxHeight)};
 }
 function remoteGetWrapSize(){
@@ -2353,14 +2364,20 @@ function remotePositionCcPanel(){
   if(!btn || !cc || !cc.style || (cc.classList && cc.classList.contains && cc.classList.contains('hidden'))) return null;
   const sz = remoteGetWrapSize();
   if(!sz) return null;
-  const btnPos = remotePositionOverlay(btn, remoteCcLayout) || {
-    left: parseFloat(btn.style.left) || OVERLAY_EDGE_MARGIN,
-    top: parseFloat(btn.style.top) || OVERLAY_EDGE_MARGIN,
+  const btnW = btn.offsetWidth || 34, btnH = btn.offsetHeight || 34;
+  const fallback = remoteEdgeLayoutToPx(remoteCcLayout, btnW, btnH, sz.wrapW, sz.wrapH, OVERLAY_EDGE_MARGIN);
+  const rawLeft = parseFloat(btn.style.left);
+  const rawTop = parseFloat(btn.style.top);
+  const btnPos = {
+    left: Number.isFinite(rawLeft) ? rawLeft : fallback.left,
+    top: Number.isFinite(rawTop) ? rawTop : fallback.top,
   };
+  // Measure natural panel height without stale inline maxHeight from a previous corner.
+  cc.style.maxHeight = 'none';
+  const panelW = cc.offsetWidth || 268;
+  const panelH = cc.scrollHeight || cc.offsetHeight || 300;
   const pos = remoteCcPanelPosition(
-    btnPos, btn.offsetWidth || 34, btn.offsetHeight || 34,
-    cc.offsetWidth || 268, cc.offsetHeight || 300,
-    sz.wrapW, sz.wrapH, OVERLAY_EDGE_MARGIN
+    btnPos, btnW, btnH, panelW, panelH, sz.wrapW, sz.wrapH, OVERLAY_EDGE_MARGIN
   );
   cc.style.left = pos.left + 'px';
   cc.style.top = pos.top + 'px';
