@@ -177,6 +177,7 @@ impl P2pHandle {
         let dc_opened = Arc::new(AtomicBool::new(false));
         let full_drops = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let thread_drops = Arc::clone(&full_drops);
+        let file_dc_out_tx = dc_out_tx.clone();
         let conn_flag = Arc::clone(&connected);
         let kf_flag = Arc::clone(&keyframe_req);
         let dco_flag = Arc::clone(&dc_opened);
@@ -184,7 +185,7 @@ impl P2pHandle {
             .name("p2p-webrtc".into())
             .spawn(move || {
                 from_feature_flags().install_process_default();
-                let file_tx = spawn_file_worker(dc_out_tx.clone());
+                let file_tx = spawn_file_worker(file_dc_out_tx);
                 run_loop(
                     cmd_rx, frame_rx, dc_out_rx, file_tx, input_tx, ctrl_tx, conn_flag, kf_flag,
                     dco_flag, thread_drops,
