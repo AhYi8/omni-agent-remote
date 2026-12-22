@@ -276,4 +276,77 @@ function loadHarness(initialStorage = {}, wrapSize = {w: 1000, h: 600}) {
   assert.ok(h.toasts.length >= 1);
 }
 
+// 8. Gear button always sits above panel (z-index) and never gets covered (fullscreen & non-fullscreen)
+{
+  const css = fs.readFileSync(path.join(__dirname, '..', 'remote.css'), 'utf8');
+  const btnZ = Number((css.match(/#remoteCcBtn\{[^}]*z-index:(\d+)/) || [])[1]);
+  const panelZ = Number((css.match(/#remoteCc\{[^}]*z-index:(\d+)/) || [])[1]);
+  assert.ok(btnZ > panelZ, `expected #remoteCcBtn z-index (${btnZ}) > #remoteCc z-index (${panelZ})`);
+
+  const rectsOverlap = (a, b) =>
+    a.left < b.left + b.w && a.left + a.w > b.left &&
+    a.top < b.top + b.h && a.top + a.h > b.top;
+
+  // Test both non-fullscreen and fullscreen viewports across all edges & midpoints
+  const viewports = [
+    {name: 'non-fs-short', w: 960, h: 420},
+    {name: 'non-fs-std', w: 1000, h: 560},
+    {name: 'fs-1080p', w: 1920, h: 1080},
+    {name: 'short-center', w: 800, h: 220},
+  ];
+  const edges = ['left', 'right', 'top', 'bottom'];
+  const offsets = [0, 0.5, 1];
+  for (const vp of viewports) {
+    for (const edge of edges) {
+      for (const offset of offsets) {
+        const h = loadHarness({war_cc_layout: JSON.stringify({edge, offset})}, {w: vp.w, h: vp.h});
+        if (vp.name.startsWith('fs-')) {
+          h.sandbox.document.fullscreenElement = h.nodes.remoteWrap;
+        }
+        // Open panel via click
+        h.nodes.remoteCcBtn.dispatch('mousedown', {clientX: 10, clientY: 10});
+        h.win.dispatch('mouseup', {clientX: 10, clientY: 10});
+        h.nodes.remoteCcBtn.dispatch('click', {});
+        assert.equal(h.nodes.remoteCc.classList.contains('hidden'), false, `${vp.name} ${edge}@${offset} should open`);
+        assert.equal(h.nodes.remoteCcBtn.classList.contains('hidden'), false, `${vp.name} ${edge}@${offset} gear must stay visible`);
+
+        const btnRect = {
+          left: parseFloat(h.nodes.remoteCcBtn.style.left),
+          top: parseFloat(h.nodes.remoteCcBtn.style.top),
+          w: 34, h: 34,
+        };
+        const panelH = Math.min(320, parseFloat(h.nodes.remoteCc.style.maxHeight));
+        const panelRect = {
+          left: parseFloat(h.nodes.remoteCc.style.left),
+          top: parseFloat(h.nodes.remoteCc.style.top),
+          w: 268, h: panelH,
+        };
+        assert.equal(
+          rectsOverlap(btnRect, panelRect), false,
+          `${vp.name} ${edge}@${offset}: panel ${JSON.stringify(panelRect)} overlaps gear ${JSON.stringify(btnRect)}`
+        );
+
+        // Close panel via second click
+        h.nodes.remoteCcBtn.dispatch('mousedown', {clientX: 10, clientY: 10});
+        h.win.dispatch('mouseup', {clientX: 10, clientY: 10});
+        h.nodes.remoteCcBtn.dispatch('click', {});
+        assert.equal(h.nodes.remoteCc.classList.contains('hidden'), true, `${vp.name} ${edge}@${offset} should close`);
+      }
+    }
+  }
+}
+
+// 9. Dragging gear while panel is open follows pointer instead of snapping back mid-drag
+{
+  const h = loadHarness({war_cc_layout: JSON.stringify({edge: 'right', offset: 0})}, {w: 1000, h: 600});
+  h.nodes.remoteCcBtn.dispatch('click', {});
+  assert.equal(h.nodes.remoteCc.classList.contains('hidden'), false);
+  const startLeft = parseFloat(h.nodes.remoteCcBtn.style.left);
+  h.nodes.remoteCcBtn.dispatch('mousedown', {clientX: startLeft + 10, clientY: 20});
+  h.win.dispatch('mousemove', {clientX: startLeft - 200, clientY: 150});
+  const midLeft = parseFloat(h.nodes.remoteCcBtn.style.left);
+  assert.ok(midLeft < startLeft - 150, `expected gear to move mid-drag, got ${midLeft} (start ${startLeft})`);
+  h.win.dispatch('mouseup', {clientX: startLeft - 200, clientY: 150});
+}
+
 console.log('test_remote_overlay: all checks passed');
