@@ -684,6 +684,52 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                                     "message": win_logic::DISPLAY_ASLEEP_NOTICE,
                                 }).to_string());
                             }
+                            // 虚拟显示器（如 GameViewer DISPLAY9）上 DXGI 会反复
+                            // ACCESS_LOST 且唤醒无效，桌面其实活着。连续 3 次
+                            // 重建仍无帧就升级采集方式：先 WGC，失败切 GDI，
+                            // 不再无限 DXGI 重建黑屏。
+                            if rebuilds_without_frame >= 3 && wgc.is_none() && !use_gdi {
+                                eprintln!("DXGI asleep-loop x{rebuilds_without_frame}; trying WGC + HwRamEncoder");
+                                match wgc::WgcCapturer::new_primary() {
+                                    Ok(wc) => {
+                                        let rw = wc.width;
+                                        let rh = wc.height;
+                                        let (nw, nh) = compute_enc_dims(rw, rh, cur_max_width);
+                                        let nb = base_bitrate(nw as u32, nh as u32).max(1);
+                                        let ratio = qos.state.bitrate_kbps as f32 / nb as f32;
+                                        match make_hwram_encoder(nw, nh, ratio) {
+                                            Ok((enc, name)) => {
+                                                wgc = Some(wc);
+                                                encoder = enc;
+                                                encoder_name = name;
+                                                real_w = rw;
+                                                real_h = rh;
+                                                w = nw;
+                                                h = nh;
+                                                base = nb;
+                                                capture_mode = "wgc";
+                                                yuv.clear();
+                                                scaled_yuv.clear();
+                                                mid.clear();
+                                                repeat_counter = 0;
+                                                consecutive_capture_err = 0;
+                                                eprintln!("switched to WGC encoder={encoder_name} {real_w}x{real_h} -> {w}x{h}");
+                                                continue;
+                                            }
+                                            Err(ee) => {
+                                                eprintln!("WGC encoder init failed ({ee:#}); falling back to GDI");
+                                                use_gdi = true;
+                                                capture_mode = "gdi";
+                                            }
+                                        }
+                                    }
+                                    Err(we) => {
+                                        eprintln!("WGC unavailable ({we:#}); falling back to GDI + HwRamEncoder");
+                                        use_gdi = true;
+                                        capture_mode = "gdi";
+                                    }
+                                }
+                            }
                             let backoff = win_logic::rebuild_backoff(rebuilds_without_frame);
                             if win_logic::should_log_rebuild_failure(
                                 rebuilds_without_frame,
@@ -711,9 +757,9 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                                     mid.clear();
                                     repeat_counter = 0;
                                     consecutive_capture_err = 0;
-                                    asleep_notice_sent = false;
-                                    last_rebuild_wake = None;
-                                    last_rebuild_log = None;
+                                    // 注意：重建成功不等于出帧，不重置
+                                    // asleep_notice_sent / 唤醒节流，否则
+                                    // 睡眠通知每轮重发、前端提示常驻。
                                     eprintln!(
                                         "capturer rebuilt (gdi={use_gdi}) encoder={encoder_name} {real_w}x{real_h}"
                                     );
