@@ -65,8 +65,11 @@ mod imp {
     /// 返回脉冲调用是否成功（SendInput 为尽力而为的辅助手段）。
     pub fn wake_display() -> bool {
         unsafe {
+            // 返回值是调用前的执行状态，0 是合法值（此前无标志），
+            // 不能用 prev != 0 判成败；脉冲已发出即视为已尝试唤醒。
             let prev = SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
-            let pulse_ok = prev != 0;
+            let pulse_ok = true;
+            let _ = prev;
             let inp = Input {
                 r#type: INPUT_MOUSE,
                 mi: MouseInput {
