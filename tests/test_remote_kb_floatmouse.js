@@ -13,13 +13,14 @@ const adminHtml = fs.readFileSync(path.join(ROOT, 'admin.html'), 'utf8');
 // 1. Static HTML & CSS assertions
 assert(adminHtml.includes('id="remoteKbBtn"'), 'toolbar keyboard button required');
 assert(adminHtml.includes('id="remoteFloatMouseToggle"'), 'toolbar float mouse toggle required');
-assert(adminHtml.includes('/static/remote.css?v=0.8.2'), 'remote.css cache-bust updated');
-assert(adminHtml.includes('/static/remote.js?v=0.8.2'), 'remote.js cache-bust updated');
+assert(adminHtml.includes('/static/remote.css?v=0.8.3'), 'remote.css cache-bust updated');
+assert(adminHtml.includes('/static/remote.js?v=0.8.3'), 'remote.js cache-bust updated');
 assert(remoteCss.includes('#remoteFloatMouse'), 'floating mouse CSS required');
 assert(remoteCss.includes('#remoteKbBar'), 'mobile keyboard bar CSS required');
 assert(remoteCss.includes('#remoteKbFab'), 'fullscreen keyboard FAB CSS required');
+assert(remoteCss.includes('#remoteKbBar.hidden'), '#remoteKbBar.hidden must override display:flex');
 
-function makeHarness(maxTouchPoints = 5) {
+function makeHarness(maxTouchPoints = 5, opts = {}) {
   const queued = [];
   const toasts = [];
   let now = 1000;
@@ -103,6 +104,8 @@ function makeHarness(maxTouchPoints = 5) {
   els.remoteVideo = makeEl('remoteVideo', 'video');
   els.remoteInfo = makeEl('remoteInfo', 'span');
   els.remoteHost = makeEl('remoteHost', 'select');
+  els.remoteKbBtn = makeEl('remoteKbBtn', 'button');
+  els.remoteKbBtn.classList.add('hidden');
   els.remoteFloatMouseToggle = makeEl('remoteFloatMouseToggle', 'button');
   els.remoteFloatMouseToggle.classList.add('hidden');
 
@@ -134,9 +137,10 @@ function makeHarness(maxTouchPoints = 5) {
     localStorage: { getItem: () => null, setItem() {} },
     navigator: { maxTouchPoints, vibrate: () => true },
     screen: {},
+    innerWidth: opts.innerWidth || (maxTouchPoints > 0 ? 430 : 1440),
     innerHeight: 800,
     visualViewport: vv,
-    matchMedia: () => ({ matches: maxTouchPoints > 0 }),
+    matchMedia: q => ({ matches: q === '(pointer: coarse)' ? (opts.coarse ?? maxTouchPoints > 0) : q === '(hover: none)' ? (opts.noHover ?? maxTouchPoints > 0) : false, addEventListener() {} }),
     document: doc,
     window: null,
     $: id => els[id] || null,
@@ -148,7 +152,9 @@ function makeHarness(maxTouchPoints = 5) {
   sandbox.window.document = doc;
   sandbox.window.screen = {};
   sandbox.window.visualViewport = vv;
-  sandbox.window.addEventListener = () => {};
+  const winListeners = {};
+  sandbox.window.addEventListener = (t, fn) => { (winListeners[t] = winListeners[t] || []).push(fn); };
+  sandbox.__dispatchWin = t => (winListeners[t] || []).forEach(fn => fn());
 
   const ctx = vm.createContext(sandbox);
   vm.runInContext(remoteJs, ctx, { filename: 'remote.js' });
@@ -165,6 +171,32 @@ function makeHarness(maxTouchPoints = 5) {
   assert.strictEqual(h.els.remoteFloatMouse, undefined, 'desktop must not create floating mouse');
   assert(h.els.remoteFloatMouseToggle.classList.contains('hidden'), 'desktop must keep toggle hidden');
   assert.strictEqual(h.els.remoteKbFab, undefined, 'desktop must not show mobile keyboard FAB');
+  assert(h.els.remoteKbBtn.classList.contains('hidden'), 'desktop must keep toolbar keyboard button hidden');
+  assert(h.els.remoteKbBar.classList.contains('hidden'), 'desktop must keep bottom keyboard bar hidden');
+}
+
+// 2b. Windows touch laptop (fine pointer + wide screen) must stay in desktop mode; resize toggles cleanly
+{
+  const h = makeHarness(5, { innerWidth: 1440, coarse: false, noHover: false });
+  assert.strictEqual(h.els.remoteFloatMouse, undefined, 'touch laptop wide screen must hide float mouse');
+  assert(h.els.remoteKbBtn.classList.contains('hidden'), 'touch laptop wide screen must hide keyboard button');
+  assert(h.els.remoteKbBar.classList.contains('hidden'), 'touch laptop wide screen must hide keyboard bar');
+  assert(h.els.remoteFloatMouseToggle.classList.contains('hidden'), 'touch laptop wide screen must hide toggle');
+  // Shrink viewport <= 900 -> mobile UI appears
+  h.sandbox.innerWidth = 430;
+  h.sandbox.__dispatchWin('resize');
+  assert(h.els.remoteFloatMouse && !h.els.remoteFloatMouse.classList.contains('hidden'), 'narrow touch viewport shows float mouse');
+  assert(!h.els.remoteKbBtn.classList.contains('hidden'), 'narrow touch viewport shows keyboard button');
+  assert(!h.els.remoteKbFab.classList.contains('hidden'), 'narrow touch viewport shows keyboard FAB');
+  // Open keyboard, then widen back -> keyboard closes & mobile UI hides
+  h.sandbox.remoteToggleKeyboard();
+  assert(!h.els.remoteKbBar.classList.contains('hidden'));
+  h.sandbox.innerWidth = 1280;
+  h.sandbox.__dispatchWin('resize');
+  assert(h.els.remoteFloatMouse.classList.contains('hidden'), 'wide viewport hides float mouse');
+  assert(h.els.remoteKbBtn.classList.contains('hidden'), 'wide viewport hides keyboard button');
+  assert(h.els.remoteKbFab.classList.contains('hidden'), 'wide viewport hides keyboard FAB');
+  assert(h.els.remoteKbBar.classList.contains('hidden'), 'wide viewport closes keyboard bar');
 }
 
 // 3. Mobile keyboard: open, Chinese IME composition, Backspace, Enter, visualViewport shift, close

@@ -54,6 +54,19 @@ function remoteIsTouchDevice(){
     ('ontouchstart' in window) ||
     (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches);
 }
+function remoteIsMobileUi(){
+  const w = Number(window.innerWidth) || 0;
+  const hasMatch = typeof window.matchMedia === 'function';
+  const coarse = hasMatch && window.matchMedia('(pointer: coarse)').matches;
+  const noHover = hasMatch && window.matchMedia('(hover: none)').matches;
+  const touch = remoteIsTouchDevice();
+  // Primary touch/no-hover devices (phones & tablets), or narrow touch viewports.
+  // Desktops and touch-screen laptops (fine pointer + wide screen) stay in desktop mode.
+  if(coarse) return true;
+  if(touch && noHover) return true;
+  if(touch && w > 0 && w <= 900) return true;
+  return false;
+}
 async function remoteLockLandscape(){
   if(!remoteIsTouchDevice()) return;
   const ori = window.screen && window.screen.orientation;
@@ -1823,14 +1836,19 @@ function remoteAdjustForViewport(){
 function remoteEnsureKbUi(){
   const w = $('remoteWrap');
   if(!w) return null;
-  if(remoteIsTouchDevice() && !$('remoteKbFab')){
-    const fab = document.createElement('button');
+  const isMobile = remoteIsMobileUi();
+  let fab = $('remoteKbFab');
+  if(isMobile && !fab){
+    fab = document.createElement('button');
     fab.id = 'remoteKbFab';
     fab.type = 'button';
     fab.textContent = '⌨ 键盘';
     fab.addEventListener('click', ev=>{ ev.stopPropagation(); remoteToggleKeyboard(); });
     w.appendChild(fab);
   }
+  if(fab) fab.classList.toggle('hidden', !isMobile);
+  const kbBtn = $('remoteKbBtn');
+  if(kbBtn) kbBtn.classList.toggle('hidden', !isMobile);
   let bar = $('remoteKbBar');
   if(!bar){
     bar = document.createElement('div');
@@ -1968,7 +1986,7 @@ function remotePositionFloatMouse(){
 }
 
 function remoteSyncFloatMouseToNorm(nx, ny){
-  if(!remoteIsTouchDevice()) return;
+  if(!remoteIsMobileUi()) return;
   remoteFloatState.nx = Math.min(1, Math.max(0, nx));
   remoteFloatState.ny = Math.min(1, Math.max(0, ny));
   remotePositionFloatMouse();
@@ -1988,8 +2006,13 @@ function remoteSendFloatAction(type, extra){
 }
 
 function remoteEnsureFloatMouse(){
-  if(!remoteIsTouchDevice()) return null;
   const toggleBtn = $('remoteFloatMouseToggle');
+  const existing = $('remoteFloatMouse');
+  if(!remoteIsMobileUi()){
+    if(toggleBtn) toggleBtn.classList.add('hidden');
+    if(existing) existing.classList.add('hidden');
+    return null;
+  }
   if(toggleBtn){
     toggleBtn.classList.remove('hidden');
     toggleBtn.textContent = remoteFloatMouseHidden ? '显示悬浮鼠标' : '隐藏悬浮鼠标';
@@ -2135,9 +2158,29 @@ function remoteToggleFloatMouse(){
     window.visualViewport.addEventListener('resize', remoteAdjustForViewport);
     window.visualViewport.addEventListener('scroll', remoteAdjustForViewport);
   }
+  window.remoteSyncMobileUi = function remoteSyncMobileUi(){
+    remoteEnsureKbUi();
+    if(remoteIsMobileUi()){
+      remoteEnsureFloatMouse();
+      if(!remoteFloatMouseHidden) remotePositionFloatMouse();
+    }else{
+      remoteEnsureFloatMouse();
+      remoteCloseKeyboard();
+    }
+  };
   window.addEventListener('resize', ()=>{
-    if(remoteIsTouchDevice() && !remoteFloatMouseHidden) remotePositionFloatMouse();
+    window.remoteSyncMobileUi();
   });
-  remoteEnsureKbUi();
-  if(remoteIsTouchDevice()) remoteEnsureFloatMouse();
+  window.addEventListener('orientationchange', ()=>{
+    window.remoteSyncMobileUi();
+  });
+  if(typeof window.matchMedia === 'function'){
+    ['(pointer: coarse)', '(hover: none)'].forEach(q=>{
+      const mq = window.matchMedia(q);
+      if(mq && typeof mq.addEventListener === 'function'){
+        mq.addEventListener('change', ()=>window.remoteSyncMobileUi());
+      }
+    });
+  }
+  window.remoteSyncMobileUi();
 })();
