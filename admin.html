@@ -65,7 +65,7 @@ h2{font-size:16px;margin:0 0 14px}
 --sb-thumb-active:rgba(154,163,181,.62)}
 @media(prefers-color-scheme:light){:root{--sb-thumb:rgba(15,17,21,.22);
 --sb-thumb-hover:rgba(15,17,21,.38);--sb-thumb-active:rgba(15,17,21,.5)}}
-*{scrollbar-width:thin;scrollbar-color:var(--sb-thumb) transparent}
+@supports not selector(::-webkit-scrollbar){*{scrollbar-width:thin;scrollbar-color:var(--sb-thumb) transparent}}
 ::-webkit-scrollbar,.xterm-viewport::-webkit-scrollbar{width:7px;height:7px;background:transparent}
 ::-webkit-scrollbar-track,.xterm-viewport::-webkit-scrollbar-track{background:transparent;border:0}
 ::-webkit-scrollbar-thumb,.xterm-viewport::-webkit-scrollbar-thumb{background:var(--sb-thumb);
@@ -75,10 +75,11 @@ background-clip:content-box}
 ::-webkit-scrollbar-thumb:active,.xterm-viewport::-webkit-scrollbar-thumb:active{background:var(--sb-thumb-active);
 background-clip:content-box}
 ::-webkit-scrollbar-corner,.xterm-viewport::-webkit-scrollbar-corner{background:transparent}
-::-webkit-scrollbar-button,.xterm-viewport::-webkit-scrollbar-button{display:none;width:0;height:0}
+::-webkit-scrollbar-button{display:none!important;width:0!important;height:0!important}
+::-webkit-scrollbar-button:vertical:start:increment,::-webkit-scrollbar-button:vertical:end:decrement,::-webkit-scrollbar-button:horizontal:start:increment,::-webkit-scrollbar-button:horizontal:end:decrement{display:none!important}
 </style>
-<link rel="stylesheet" href="/static/remote.css?v=0.8.6">
-<link rel="stylesheet" href="/static/xterm.css?v=0.8.6">
+<link rel="stylesheet" href="/static/remote.css?v=0.8.7">
+<link rel="stylesheet" href="/static/xterm.css?v=0.8.7">
 </head>
 <body>
 <div id="login" class="card hidden">
@@ -1029,9 +1030,9 @@ $('pwChange').onclick = async ()=>{
   catch(e){ showLogin(); }
 })();
 </script>
-<script src="/static/xterm.js?v=0.8.6"></script>
-<script src="/static/xterm-addon-fit.js?v=0.8.6"></script>
-<script src="/static/terminal.js?v=0.8.6"></script>
-<script src="/static/remote.js?v=0.8.6"></script>
+<script src="/static/xterm.js?v=0.8.7"></script>
+<script src="/static/xterm-addon-fit.js?v=0.8.7"></script>
+<script src="/static/terminal.js?v=0.8.7"></script>
+<script src="/static/remote.js?v=0.8.7"></script>
 </body>
 </html>
