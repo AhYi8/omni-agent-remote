@@ -62,6 +62,9 @@ pub struct Args {
     pub max_bitrate_kbps: u32,
     pub max_fps: u32,
     pub prefer_udp: bool,
+    /// Pre-DPI-awareness logical primary screen size on Windows (for WHEP HTTP fallback input).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub logical_primary: Option<(i32, i32)>,
 }
 
 fn parse_args() -> anyhow::Result<Args> {
@@ -72,9 +75,10 @@ fn parse_args() -> anyhow::Result<Args> {
         max_width: 1920,
         fps: 15,
         bitrate_kbps: 800,
-        max_bitrate_kbps: 12000,
+        max_bitrate_kbps: 24000,
         max_fps: 60,
         prefer_udp: true,
+        logical_primary: None,
     };
     let argv: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -125,13 +129,17 @@ fn main() {
         println!("{{}}");
         return;
     }
-    let args = match parse_args() {
+    let mut args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
             status(serde_json::json!({"event":"error","message":e.to_string()}));
             std::process::exit(2);
         }
     };
+    #[cfg(target_os = "windows")]
+    {
+        args.logical_primary = win_display::enable_per_monitor_dpi_awareness();
+    }
     let (tx, rx) = mpsc::channel::<Command>();
     spawn_stdin(tx);
     #[cfg(target_os = "windows")]

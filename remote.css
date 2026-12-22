@@ -15,6 +15,8 @@ transform-origin:center center}
 #remoteWrap.is-pseudo-fs{position:fixed;inset:0;z-index:9999;width:100vw;
 height:100dvh;min-height:0;border:0;border-radius:0}
 #remoteWrap.is-pseudo-fs video{width:100%;height:100%}
+#remoteWrap.is-pixel-exact{overflow:auto;display:flex;align-items:center;justify-content:center}
+#remoteWrap.is-pixel-exact video{flex:0 0 auto;max-width:none;max-height:none}
 #remoteZoomBadge{position:absolute;bottom:14px;right:14px;z-index:6;
 padding:6px 12px;border-radius:999px;font-size:12px;font-weight:600;
 color:#eef2fa;background:rgba(10,13,20,.78);border:1px solid rgba(255,255,255,.22);
@@ -39,7 +41,7 @@ font-family:inherit;margin-bottom:2px}
 #remoteHud .hud-row{display:flex;justify-content:space-between;gap:14px}
 #remoteHud .hud-k{color:#aeb8cc}
 #remoteHud .lag-ok{color:#5ee39a}#remoteHud .lag-warn{color:#ffc45e}
-#remoteHud .lag-bad{color:#ff7a72}
+#remoteHud .lag-bad{color:#ff7a72}#remoteHud .hud-warn{color:#ffc45e;font-weight:650}
 #remoteWrap:fullscreen{width:100%;height:100%;border:0;border-radius:0}
 #remoteWrap:fullscreen video{width:100%;height:100%}
 #remoteCcBtn{position:absolute;top:8px;right:8px;z-index:7;display:inline-flex;align-items:center;

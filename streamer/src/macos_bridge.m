@@ -54,6 +54,9 @@ typedef struct {
 @property (nonatomic, assign) uint64_t queueOverflowSincePop;
 @property (nonatomic, strong) NSMutableData *audioPcm;
 @property (nonatomic, assign) os_unfair_lock audioLock;
+@property (nonatomic, assign) os_unfair_lock lastFrameLock;
+@property (nonatomic, assign) CVPixelBufferRef lastPixelBuffer;
+@property (nonatomic, assign) CMTime lastPts;
 @property (nonatomic, assign) BOOL audioEnabled;
 @property (nonatomic, assign) double audioPhase;
 @property (nonatomic, assign) BOOL stopped;
@@ -67,6 +70,8 @@ typedef struct {
 @property (nonatomic, strong) NSMutableArray<NSWindow *> *privacyWindows;
 @property (nonatomic, assign) BOOL privacyEnabled;
 @property (nonatomic, copy) NSString *lastError;
+- (int32_t)refineLastFrame;
+- (void)clearLastFrame;
 @end
 
 static void append_annexb(NSMutableData *out, const uint8_t *bytes, size_t len) {
@@ -162,6 +167,73 @@ static void vt_output_callback(
 
 @implementation MacCaptureEngine
 
+- (void)dealloc {
+    os_unfair_lock_lock(&_lastFrameLock);
+    if (_lastPixelBuffer) {
+        CVPixelBufferRelease(_lastPixelBuffer);
+        _lastPixelBuffer = NULL;
+    }
+    os_unfair_lock_unlock(&_lastFrameLock);
+}
+
+- (int32_t)refineLastFrame {
+    if (self.stopped || !self.encoder) return 0;
+    CVPixelBufferRef pb = NULL;
+    CMTime pts = kCMTimeInvalid;
+    os_unfair_lock_lock(&_lastFrameLock);
+    if (_lastPixelBuffer && CMTIME_IS_VALID(_lastPts)) {
+        pb = CVPixelBufferRetain(_lastPixelBuffer);
+        _lastPts = CMTimeAdd(_lastPts, CMTimeMake(16, 1000));
+        pts = _lastPts;
+    }
+    os_unfair_lock_unlock(&_lastFrameLock);
+    if (!pb) return 0;
+    OSStatus st = VTCompressionSessionEncodeFrame(
+        self.encoder,
+        pb,
+        pts,
+        kCMTimeInvalid,
+        NULL,
+        NULL,
+        NULL
+    );
+    CVPixelBufferRelease(pb);
+    return st == noErr ? 1 : 0;
+}
+
+- (void)clearLastFrame {
+    os_unfair_lock_lock(&_lastFrameLock);
+    if (_lastPixelBuffer) {
+        CVPixelBufferRelease(_lastPixelBuffer);
+        _lastPixelBuffer = NULL;
+    }
+    _lastPts = kCMTimeInvalid;
+    os_unfair_lock_unlock(&_lastFrameLock);
+}
+
+- (void)applyEncoderRateControl {
+    if (!self.encoder) return;
+    int32_t fps = self.fps > 0 ? self.fps : 30;
+    int32_t maxKey = fps * 2;
+    if (maxKey < 30) maxKey = 30;
+    if (maxKey > 180) maxKey = 180;
+    int64_t bps = (int64_t)(self.bitrateKbps > 0 ? self.bitrateKbps : 2000) * 1000LL;
+    int64_t limitBytesPerSec = (bps / 8LL) * 3LL / 2LL;
+    if (limitBytesPerSec < 65536LL) limitBytesPerSec = 65536LL;
+
+    CFNumberRef cfFps = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fps);
+    CFNumberRef cfBps = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &bps);
+    CFNumberRef cfKey = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &maxKey);
+    VTSessionSetProperty(self.encoder, kVTCompressionPropertyKey_ExpectedFrameRate, cfFps);
+    VTSessionSetProperty(self.encoder, kVTCompressionPropertyKey_AverageBitRate, cfBps);
+    VTSessionSetProperty(self.encoder, kVTCompressionPropertyKey_MaxKeyFrameInterval, cfKey);
+    NSArray *rateLimits = @[@(limitBytesPerSec), @(1.0)];
+    VTSessionSetProperty(self.encoder, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)rateLimits);
+    CFRelease(cfFps);
+    CFRelease(cfBps);
+    CFRelease(cfKey);
+}
+
 - (BOOL)setupEncoderWithWidth:(int32_t)w height:(int32_t)h fps:(int32_t)fps bitrateKbps:(int32_t)kbps error:(NSString **)outErr {
     if (self.encoder) {
         VTCompressionSessionInvalidate(self.encoder);
@@ -195,23 +267,22 @@ static void vt_output_callback(
     }
     VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
-    VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
+    // High Profile enables 8x8 DCT transforms + CABAC for sharper desktop text edges.
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel);
     VTSessionSetProperty(session, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CABAC);
+    // Zero frame delay reinforces low-latency baseline.
+    int32_t zeroDelay = 0;
+    CFNumberRef cfZero = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &zeroDelay);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxFrameDelayCount, cfZero);
+    CFRelease(cfZero);
+    // Explicit BT.709 colorimetry VUI matching ScreenCaptureKit colorMatrix.
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2);
 
-    int32_t maxKey = self.fps * 2;
-    int32_t bps = self.bitrateKbps * 1000;
-    CFNumberRef cfFps = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &_fps);
-    CFNumberRef cfBps = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bps);
-    CFNumberRef cfKey = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &maxKey);
-    VTSessionSetProperty(session, kVTCompressionPropertyKey_ExpectedFrameRate, cfFps);
-    VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, cfBps);
-    VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, cfKey);
-    CFRelease(cfFps);
-    CFRelease(cfBps);
-    CFRelease(cfKey);
-
-    VTCompressionSessionPrepareToEncodeFrames(session);
     self.encoder = session;
+    [self applyEncoderRateControl];
+    VTCompressionSessionPrepareToEncodeFrames(session);
     self.forceNextKey = YES;
     return YES;
 }
@@ -222,8 +293,13 @@ static void vt_output_callback(
     cfg.height = (size_t)self.encH;
     cfg.minimumFrameInterval = CMTimeMake(1, self.fps > 0 ? self.fps : 30);
     cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    cfg.colorSpaceName = kCGColorSpaceSRGB;
+    cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
     cfg.showsCursor = YES;
     cfg.queueDepth = 4;
+    if (@available(macOS 14.0, *)) {
+        cfg.captureResolution = SCCaptureResolutionBest;
+    }
     if (@available(macOS 13.0, *)) {
         cfg.capturesAudio = self.audioEnabled;
         cfg.excludesCurrentProcessAudio = YES;
@@ -443,6 +519,15 @@ static void vt_output_callback(
     if (!pb) return;
 
     CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+    // Retain latest frame for still-frame quality polish after screen motion stops.
+    os_unfair_lock_lock(&_lastFrameLock);
+    if (_lastPixelBuffer != pb) {
+        if (_lastPixelBuffer) CVPixelBufferRelease(_lastPixelBuffer);
+        _lastPixelBuffer = CVPixelBufferRetain(pb);
+    }
+    _lastPts = pts;
+    os_unfair_lock_unlock(&_lastFrameLock);
+
     NSDictionary *frameProps = nil;
     if (self.forceNextKey) {
         self.forceNextKey = NO;
@@ -724,8 +809,20 @@ int32_t mac_list_displays(MacDisplayInfo *out_buf, int32_t max_count) {
     for (uint32_t i = 0; i < count && written < max_count; i++) {
         CGDirectDisplayID did = ids[i];
         CGRect b = CGDisplayBounds(did);
+        // CGDisplayPixelsWide returns logical points on macOS Retina HiDPI displays;
+        // query CGDisplayModeGetPixelWidth/Height to get true physical backing pixels.
         size_t pw = CGDisplayPixelsWide(did);
         size_t ph = CGDisplayPixelsHigh(did);
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
+        if (mode) {
+            size_t mpw = CGDisplayModeGetPixelWidth(mode);
+            size_t mph = CGDisplayModeGetPixelHeight(mode);
+            if (mpw > 0 && mph > 0) {
+                pw = mpw;
+                ph = mph;
+            }
+            CGDisplayModeRelease(mode);
+        }
         out_buf[written].display_id = did;
         out_buf[written].origin_x = (int32_t)b.origin.x;
         out_buf[written].origin_y = (int32_t)b.origin.y;
@@ -758,6 +855,9 @@ void *mac_capture_start(
             eng.displayId = display_id ? display_id : CGMainDisplayID();
             eng.audioPcm = [NSMutableData dataWithCapacity:16384];
             eng.audioLock = OS_UNFAIR_LOCK_INIT;
+            eng.lastFrameLock = OS_UNFAIR_LOCK_INIT;
+            eng.lastPixelBuffer = NULL;
+            eng.lastPts = kCMTimeInvalid;
             eng.audioEnabled = NO;
             eng.audioPhase = 0.0;
             eng.captureQueue = dispatch_queue_create("com.omni.streamer.sck", DISPATCH_QUEUE_SERIAL);
@@ -848,8 +948,10 @@ void *mac_capture_start(
 void mac_capture_set_params(void *handle, int32_t fps, int32_t bitrate_kbps) {
     if (!handle) return;
     MacCaptureEngine *eng = (__bridge MacCaptureEngine *)handle;
+    BOOL changedEnc = NO;
     if (fps > 0 && fps != eng.fps) {
         eng.fps = fps;
+        changedEnc = YES;
         if (@available(macOS 12.3, *)) {
             if (eng.stream) {
                 SCStreamConfiguration *cfg = [eng buildStreamConfig];
@@ -857,12 +959,17 @@ void mac_capture_set_params(void *handle, int32_t fps, int32_t bitrate_kbps) {
             }
         }
     }
-    if (bitrate_kbps > 0 && bitrate_kbps != eng.bitrateKbps && eng.encoder) {
+    if (bitrate_kbps > 0 && bitrate_kbps != eng.bitrateKbps) {
+        int32_t prev = eng.bitrateKbps;
         eng.bitrateKbps = bitrate_kbps;
-        int32_t bps = bitrate_kbps * 1000;
-        CFNumberRef cfBps = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bps);
-        VTSessionSetProperty(eng.encoder, kVTCompressionPropertyKey_AverageBitRate, cfBps);
-        CFRelease(cfBps);
+        changedEnc = YES;
+        if (prev > 0 && bitrate_kbps > (prev * 12) / 10) {
+            // Immediate IDR when stepping up quality significantly so sharp text arrives right away.
+            eng.forceNextKey = YES;
+        }
+    }
+    if (changedEnc && eng.encoder) {
+        [eng applyEncoderRateControl];
     }
 }
 
@@ -954,7 +1061,15 @@ void mac_capture_force_idr(void *handle) {
     eng.forceNextKey = YES;
 }
 
-// Returns: 1 = got frame, 0 = timeout, -1 = stopped/error
+// Re-encode the last retained CVPixelBuffer for static-screen quality refinement
+// after SCStream goes quiet (motion stops). Returns 1 if submitted, 0 otherwise.
+int32_t mac_capture_refine_last_frame(void *handle) {
+    if (!handle) return 0;
+    MacCaptureEngine *eng = (__bridge MacCaptureEngine *)handle;
+    return [eng refineLastFrame];
+}
+
+// Returns: 1 = got frame, 0 = timeout or buffer too small (*out_len > out_cap), -1 = stopped/error
 int32_t mac_capture_pop_frame(
     void *handle,
     uint8_t *out_buf,
@@ -978,6 +1093,16 @@ int32_t mac_capture_pop_frame(
         return rc;
     }
     MacEncodedFrame *f = eng.queue.firstObject;
+    int32_t len = (int32_t)f.data.length;
+    if (out_buf && out_cap > 0 && out_cap < len) {
+        // Keep the frame at the head of the queue so caller can resize and retry
+        // without dropping a large Retina IDR keyframe.
+        *out_len = len;
+        *out_pts_ms = f.pts_ms;
+        *out_is_key = f.is_key;
+        [eng.cond unlock];
+        return 0;
+    }
     if (out_queue_sample) {
         uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         out_queue_sample->wait_us = (now >= f.enqueued_ns) ? (now - f.enqueued_ns) / 1000 : 0;
@@ -988,15 +1113,11 @@ int32_t mac_capture_pop_frame(
     [eng.queue removeObjectAtIndex:0];
     [eng.cond unlock];
 
-    int32_t len = (int32_t)f.data.length;
     *out_len = len;
     *out_pts_ms = f.pts_ms;
     *out_is_key = f.is_key;
     if (out_buf && out_cap >= len) {
         memcpy(out_buf, f.data.bytes, (size_t)len);
-    } else if (out_buf && out_cap > 0) {
-        // Buffer too small; signal needed length via out_len and return 0 so caller retries.
-        return 0;
     }
     return 1;
 }
@@ -1027,5 +1148,6 @@ void mac_capture_stop(void *handle) {
             CFRelease(eng.encoder);
             eng.encoder = NULL;
         }
+        [eng clearLastFrame];
     }
 }

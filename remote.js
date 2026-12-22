@@ -6,6 +6,7 @@ let remotePrefs = {
   quality: localStorage.getItem('war_cc_quality') || 'balanced',
   fps: parseInt(localStorage.getItem('war_cc_fps') || '30', 10) || 30,
   maxWidth: parseInt(localStorage.getItem('war_cc_maxw') || '1920', 10),
+  autoQos: localStorage.getItem('war_cc_auto_qos') !== '0',
   mouseMode: localStorage.getItem('war_cc_mouse') || 'remote',
   fitMode: localStorage.getItem('war_cc_fit') || 'contain',
 };
@@ -28,10 +29,10 @@ const REMOTE_LOCK_KEYS = Object.freeze([
   ...Array.from({length: 12}, (_, i) => 'F' + (i + 1)),
 ]);
 const QUALITY_PRESETS = {
-  smooth:   {bitrate_kbps: 800,   fps: 20, max_width: 1280},
-  balanced: {bitrate_kbps: 2500,  fps: 30, max_width: 1920},
-  hd:       {bitrate_kbps: 6000,  fps: 30, max_width: 1920},
-  orig:     {bitrate_kbps: 12000, fps: 60, max_width: 0},
+  smooth:   {bitrate_kbps: 1000,  fps: 20, max_width: 1280},
+  balanced: {bitrate_kbps: 4000,  fps: 30, max_width: 1920},
+  hd:       {bitrate_kbps: 10000, fps: 60, max_width: 1920},
+  orig:     {bitrate_kbps: 24000, fps: 60, max_width: 0},
 };
 function remoteStatus(msg){ $('remoteInfo').textContent = msg; }
 function remoteFocusVideo(){
@@ -261,9 +262,62 @@ function remoteResetMacModMap(){
   remoteSyncMacModUi();
   remoteSendMacModMap(false);
 }
+function remoteComputePixelExactCss(vw, vh, dpr){
+  const scale = (Number.isFinite(dpr) && dpr > 0) ? dpr : 1;
+  if(!(vw > 0 && vh > 0)) return null;
+  return {width: vw / scale, height: vh / scale};
+}
+function remoteComputeDisplayScale(videoEl, dpr){
+  if(!videoEl || !(videoEl.videoWidth > 0) || !(videoEl.videoHeight > 0)) return null;
+  if(typeof videoEl.getBoundingClientRect !== 'function') return null;
+  const r = videoEl.getBoundingClientRect();
+  if(!(r && r.width > 0 && r.height > 0)) return null;
+  const scale = (Number.isFinite(dpr) && dpr > 0) ? dpr : 1;
+  const fit = remotePrefs.fitMode || 'contain';
+  let dispCssW = r.width;
+  if(fit === 'contain'){
+    dispCssW = videoEl.videoWidth * Math.min(r.width / videoEl.videoWidth, r.height / videoEl.videoHeight);
+  }else if(fit === 'cover'){
+    dispCssW = videoEl.videoWidth * Math.max(r.width / videoEl.videoWidth, r.height / videoEl.videoHeight);
+  }
+  return (dispCssW * scale) / videoEl.videoWidth;
+}
+function remoteApplyFitMode(){
+  const v = $('remoteVideo');
+  const w = $('remoteWrap');
+  if(!v) return;
+  const fit = remotePrefs.fitMode || 'contain';
+  if(fit === 'none'){
+    if(w && w.classList) w.classList.add('is-pixel-exact');
+    const dpr = (typeof window !== 'undefined' && Number(window.devicePixelRatio)) || 1;
+    const exact = remoteComputePixelExactCss(v.videoWidth, v.videoHeight, dpr);
+    if(exact){
+      v.style.width = exact.width.toFixed(2) + 'px';
+      v.style.height = exact.height.toFixed(2) + 'px';
+      v.style.objectFit = 'fill';
+    }else{
+      v.style.width = '';
+      v.style.height = '';
+      v.style.objectFit = 'none';
+    }
+  }else{
+    if(w && w.classList) w.classList.remove('is-pixel-exact');
+    v.style.width = '';
+    v.style.height = '';
+    v.style.objectFit = fit;
+  }
+}
 function remoteSyncCcUi(){
+  const isAuto = remote ? (remote.autoQos !== false) : (remotePrefs.autoQos !== false);
+  const qb = $('ccQosBadge');
+  if(qb){
+    qb.textContent = isAuto ? '自动 QoS' : '手动锁档';
+    qb.className = 'cc-badge' + (isAuto ? '' : ' warn');
+  }
+  const ab = $('ccAutoQosBtn');
+  if(ab) ab.classList.toggle('active', isAuto);
   document.querySelectorAll('#remoteCc [data-q]').forEach(el=>
-    el.classList.toggle('active', el.dataset.q === remotePrefs.quality));
+    el.classList.toggle('active', !isAuto && el.dataset.q === remotePrefs.quality));
   document.querySelectorAll('#remoteCc [data-fps]').forEach(el=>
     el.classList.toggle('active', parseInt(el.dataset.fps,10) === remotePrefs.fps));
   document.querySelectorAll('#remoteCc [data-res]').forEach(el=>
@@ -272,9 +326,9 @@ function remoteSyncCcUi(){
     el.classList.toggle('active', el.dataset.mouse === remotePrefs.mouseMode));
   document.querySelectorAll('#remoteCc [data-fit]').forEach(el=>
     el.classList.toggle('active', el.dataset.fit === remotePrefs.fitMode));
+  remoteApplyFitMode();
   const v = $('remoteVideo');
   if(v){
-    v.style.objectFit = remotePrefs.fitMode;
     v.style.cursor = remotePrefs.mouseMode === 'local'
       ? 'default'
       : ((remote && remote.cursorShape) || 'default');
@@ -404,11 +458,12 @@ async function remoteApplyConfig(bitrate_kbps, fps, auto_qos=false, max_width=un
   const cur = remote;
   cur.feedbackEpoch = (cur.feedbackEpoch || 0) + 1;
   cur.autoQos = auto_qos;
+  cur.manualCongested = false;
   cur.manualTarget = auto_qos ? null : {
     fps: fps ?? cur.manualTarget?.fps ?? cur.fps,
     bitrate_kbps: bitrate_kbps ?? cur.manualTarget?.bitrate_kbps ?? cur.bitrate_kbps,
   };
-  if(cur.videoMetrics) cur.videoMetrics.lagBad = 0;
+  if(cur.videoMetrics){ cur.videoMetrics.lagBad = 0; cur.videoMetrics.manualLagBad = 0; }
   if(bitrate_kbps != null) remote.bitrate_kbps = bitrate_kbps;
   if(fps != null) remote.fps = fps;
   remoteHudUpdate();
@@ -419,7 +474,7 @@ async function remoteApplyConfig(bitrate_kbps, fps, auto_qos=false, max_width=un
   if(remote.p2pActive && remote.p2pDc && remote.p2pDc.readyState === 'open'){
     try{
       remote.p2pDc.send(JSON.stringify(payload));
-      const label = max_width === 0 ? '原画' : (max_width ? max_width+'px' : (bitrate_kbps+' kbps / '+fps+' fps'));
+      const label = auto_qos ? '自动画质（QoS）' : (max_width === 0 ? '原画' : (max_width ? max_width+'px' : (bitrate_kbps+' kbps / '+fps+' fps')));
       toast('已切换：'+label+'（P2P 直连即时生效）');
       return;
     }catch(_){}
@@ -436,9 +491,44 @@ async function remoteApplyConfig(bitrate_kbps, fps, auto_qos=false, max_width=un
     toast('切换失败：'+(e.message||e));
   }
 }
+function remoteApplySavedPrefsOnConnect(cur){
+  if(!cur || !cur.p2pDc || cur.p2pDc.readyState !== 'open') return;
+  if(remotePrefs.autoQos !== false) return;
+  const p = QUALITY_PRESETS[remotePrefs.quality] || QUALITY_PRESETS.balanced;
+  const bitrate = p.bitrate_kbps;
+  const fps = remotePrefs.fps || p.fps;
+  const maxWidth = Number.isFinite(remotePrefs.maxWidth) ? remotePrefs.maxWidth : p.max_width;
+  cur.feedbackEpoch = (cur.feedbackEpoch || 0) + 1;
+  cur.autoQos = false;
+  cur.manualCongested = false;
+  cur.manualTarget = {fps, bitrate_kbps: bitrate};
+  cur.fps = fps;
+  cur.bitrate_kbps = bitrate;
+  try{
+    cur.p2pDc.send(JSON.stringify({
+      type: 'config',
+      auto_qos: false,
+      bitrate_kbps: bitrate,
+      fps,
+      max_width: maxWidth,
+    }));
+  }catch(_){}
+  remoteSyncCcUi();
+}
+function remoteSetAutoQos(){
+  remotePrefs.autoQos = true;
+  try{ localStorage.setItem('war_cc_auto_qos', '1'); }catch(_){}
+  remoteSyncCcUi();
+  if(remote) remoteApplyConfig(null, null, true);
+  remoteFocusVideo();
+}
 function remoteSetMaxWidth(mw){
   remotePrefs.maxWidth = mw;
-  localStorage.setItem('war_cc_maxw', String(mw));
+  remotePrefs.autoQos = false;
+  try{
+    localStorage.setItem('war_cc_maxw', String(mw));
+    localStorage.setItem('war_cc_auto_qos', '0');
+  }catch(_){}
   remoteSyncCcUi();
   remoteApplyConfig(null, null, false, mw);
   remoteFocusVideo();
@@ -446,19 +536,27 @@ function remoteSetMaxWidth(mw){
 function remoteSetQuality(name){
   const p = QUALITY_PRESETS[name]; if(!p) return;
   remotePrefs.quality = name; remotePrefs.fps = p.fps; remotePrefs.maxWidth = p.max_width;
-  localStorage.setItem('war_cc_quality', name);
-  localStorage.setItem('war_cc_fps', String(p.fps));
-  localStorage.setItem('war_cc_maxw', String(p.max_width));
+  remotePrefs.autoQos = false;
+  try{
+    localStorage.setItem('war_cc_quality', name);
+    localStorage.setItem('war_cc_fps', String(p.fps));
+    localStorage.setItem('war_cc_maxw', String(p.max_width));
+    localStorage.setItem('war_cc_auto_qos', '0');
+  }catch(_){}
   remoteSyncCcUi();
   remoteApplyConfig(p.bitrate_kbps, p.fps, false, p.max_width);
   remoteFocusVideo();
 }
 function remoteSetFps(fps){
   remotePrefs.fps = fps;
-  localStorage.setItem('war_cc_fps', String(fps));
+  remotePrefs.autoQos = false;
+  try{
+    localStorage.setItem('war_cc_fps', String(fps));
+    localStorage.setItem('war_cc_auto_qos', '0');
+  }catch(_){}
   const p = QUALITY_PRESETS[remotePrefs.quality] || QUALITY_PRESETS.balanced;
   remoteSyncCcUi();
-  remoteApplyConfig(p.bitrate_kbps, fps);
+  remoteApplyConfig(p.bitrate_kbps, fps, false);
   remoteFocusVideo();
 }
 function remoteSetMouseMode(mode){
@@ -867,10 +965,17 @@ function remoteHudUpdate(){
   const sample = m?.sample;
   const target = remote.manualTarget || remote;
   const idleBadge = m?.route === 'p2p' && remote.idle ? ' · 节能' : '';
+  const congestedBadge = remote.autoQos === false && remote.manualCongested
+    ? ' <span class="hud-warn">· 网络吃紧</span>' : '';
   const rtt = m?.route === 'p2p' && remote.rttMs != null
     ? row('往返 RTT', unit(remote.rttMs, ' ms')) : '';
   const capEnc = m?.route === 'p2p' && remote.capture_ms != null && remote.encode_ms != null
     ? row('采/编', format(remote.capture_ms)+' / '+unit(remote.encode_ms, ' ms')) : '';
+  const dpr = (typeof window !== 'undefined' && Number(window.devicePixelRatio)) || 1;
+  const dispScale = remoteComputeDisplayScale($('remoteVideo'), dpr);
+  const scaleTag = Number.isFinite(dispScale)
+    ? ((dispScale >= 0.98 && dispScale <= 1.02) ? ' (1:1)' : (' ('+dispScale.toFixed(2)+'×)'))
+    : '';
   const shortChan = m?.route === 'p2p' ? 'P2P' :
     (m?.route === 'whep' ? '中继' : '等待');
   const shortFps = Number.isFinite(sample?.renderFps) ? format(sample.renderFps, 0)+'fps' :
@@ -884,7 +989,7 @@ function remoteHudUpdate(){
       '<span>· '+shortFps+shortRtt+'</span>'+
       '<span class="hud-caret">▾</span></div>'+
     '<div class="hud-detail">'+
-    '<div class="hud-chan"><span class="hud-chan-l"><span class="hud-dot"></span>'+chan+idleBadge+'</span><span class="hud-caret">▴</span></div>'+
+    '<div class="hud-chan"><span class="hud-chan-l"><span class="hud-dot"></span>'+chan+idleBadge+congestedBadge+'</span><span class="hud-caret">▴</span></div>'+
     row(remote.autoQos === false ? '锁档请求' : '目标',
         unit(target.fps, ' fps')+' / '+unit(Number.isFinite(target.bitrate_kbps) ?
         target.bitrate_kbps / 1000 : null, ' Mbps', 2))+
@@ -893,7 +998,7 @@ function remoteHudUpdate(){
     row('播放缓冲', unit(lag, ' ms'), lagCls)+
     row('卡顿（本窗）', unit(sample?.freezes, ' 次')+' / '+unit(sample?.freezeMs, ' ms'))+
     rtt+capEnc+
-    row('分辨率', format(remote.stream_w)+'×'+format(remote.stream_h))+
+    row('分辨率', format(remote.stream_w)+'×'+format(remote.stream_h)+scaleTag)+
     '</div>';
   if(hud.classList && typeof hud.classList.toggle === 'function'){
     hud.classList.toggle('is-collapsed', !!(typeof remoteHudLayout !== 'undefined' && remoteHudLayout.collapsed));
@@ -1148,10 +1253,37 @@ async function remoteCheckLag(){
     m.sample = sample;
     remoteHudUpdate();
     const lagMs = sample.lagMs;
-    if(!Number.isFinite(lagMs) || cur.autoQos === false || cur.feedbackEpoch !== epoch ||
+    if(!Number.isFinite(lagMs) || cur.feedbackEpoch !== epoch ||
        document.hidden || m.video.paused || m.video.ended ||
        cur.noticeCode === 'secure_desktop' || cur.noticeCode === 'display_asleep'){
       m.lagBad = 0;
+      m.manualLagBad = 0;
+      return;
+    }
+    if(cur.autoQos === false){
+      // Manual lock: never silently downgrade, but honestly warn when link cannot sustain preset.
+      m.lagBad = 0;
+      const congested = lagMs > 120 || (Number.isFinite(sample.freezes) && sample.freezes >= 2);
+      if(congested){
+        m.manualLagBad = (m.manualLagBad || 0) + 1;
+        if(m.manualLagBad >= 3){
+          if(!cur.manualCongested){
+            cur.manualCongested = true;
+            remoteHudUpdate();
+          }
+          const tNow = Date.now();
+          if(!m.lastManualWarn || tNow - m.lastManualWarn >= 30000){
+            m.lastManualWarn = tNow;
+            toast('当前锁档画质超出网络承载（缓冲 ' + Math.round(lagMs) + ' ms），可降低画质或点「恢复自动画质」');
+          }
+        }
+      }else if(lagMs < 80 && (!Number.isFinite(sample.freezes) || sample.freezes === 0)){
+        m.manualLagBad = 0;
+        if(cur.manualCongested){
+          cur.manualCongested = false;
+          remoteHudUpdate();
+        }
+      }
       return;
     }
     if(lagMs > 80){
@@ -1318,6 +1450,7 @@ async function remoteTryP2p(){
         cur.p2pDc = dc;
         cur.p2pActive = true;
         remoteVideoMetrics(cur);
+        remoteApplySavedPrefsOnConnect(cur);
         try{ dc.send(JSON.stringify({type:'force_idr'})); }catch(_){}
         remoteSendMacModMap(true);
         clearInterval(cur.pingTimer);
@@ -1611,6 +1744,10 @@ function remoteClampViewPan(){
 }
 function remoteNormFromRect(clientX, clientY, r, vw, vh, fitMode){
   vw = vw || 1920; vh = vh || 1200;
+  if(fitMode === 'fill' && r.width > 0 && r.height > 0){
+    return {nx: Math.min(1, Math.max(0, (clientX-r.left)/r.width)),
+            ny: Math.min(1, Math.max(0, (clientY-r.top)/r.height))};
+  }
   const scale = fitMode === 'cover'
     ? Math.max(r.width/vw, r.height/vh)
     : Math.min(r.width/vw, r.height/vh);
@@ -1637,6 +1774,9 @@ function remoteNorm(e){
   }
   const v = document.getElementById('remoteVideo');
   if(!v) return;
+  v.addEventListener('loadedmetadata', ()=>{ remoteApplyFitMode(); remoteHudUpdate(); });
+  v.addEventListener('resize', ()=>{ remoteApplyFitMode(); remoteHudUpdate(); });
+  window.addEventListener('resize', ()=>{ if(remotePrefs.fitMode === 'none') remoteApplyFitMode(); });
   let lastMove = 0;
   let lastTouchAt = 0;
   const isSyntheticMouse = () => (performance.now() - lastTouchAt) < 500;

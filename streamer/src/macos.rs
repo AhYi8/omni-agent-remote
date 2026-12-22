@@ -7,7 +7,7 @@ use crate::macos_logic::{self, DisplayChange, DisplaySnapshot, StartupDisplayAct
 use crate::p2p::{P2pControl, P2pHandle};
 use crate::qos::Qos;
 use crate::rtsp::Publisher;
-use crate::scale::compute_enc_dims;
+use crate::scale::{compute_enc_dims, StillPolish};
 use crate::{Args, InputEvent};
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void, CStr};
@@ -48,6 +48,7 @@ extern "C" {
     fn mac_capture_set_privacy(handle: *mut c_void, enabled: i32) -> i32;
     fn mac_pump_runloop();
     fn mac_capture_force_idr(handle: *mut c_void);
+    fn mac_capture_refine_last_frame(handle: *mut c_void) -> i32;
     fn mac_capture_pop_frame(
         handle: *mut c_void,
         out_buf: *mut u8,
@@ -387,7 +388,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
         "accessibility": ax_ok,
     }));
 
-    let mut frame_buf = vec![0u8; 2 * 1024 * 1024];
+    let mut frame_buf = vec![0u8; 4 * 1024 * 1024];
     let mut audio_pcm_buf = vec![0i16; 4096];
     let mut audio_enabled = false;
     let mut audio_chunker = crate::audio::AudioChunker::new();
@@ -406,6 +407,9 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
     let mut last_input = Instant::now();
     let mut last_frame_change = Instant::now();
     let mut idle_throttled = false;
+    let mut still_polish = StillPolish::new(Instant::now());
+    let mut pending_polish_frames: u8 = 0;
+    let mut was_p2p_connected = false;
     let mut need_rebuild = false;
     let mut rebuild_attempt: u32 = 0;
     let mut next_rebuild_at: Option<Instant> = None;
@@ -447,6 +451,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                                     capture = c;
                                     enc_w = w;
                                     enc_h = h;
+                                    still_polish.reset(Instant::now());
+                                    pending_polish_frames = 0;
                                     restore_stream_state(
                                         capture.0,
                                         audio_enabled,
@@ -557,6 +563,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                                     capture = c;
                                     enc_w = w;
                                     enc_h = h;
+                                    still_polish.reset(Instant::now());
+                                    pending_polish_frames = 0;
                                     restore_stream_state(
                                         capture.0,
                                         audio_enabled,
@@ -591,6 +599,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                                 capture = c;
                                 enc_w = w;
                                 enc_h = h;
+                                still_polish.reset(Instant::now());
+                                pending_polish_frames = 0;
                                 restore_stream_state(
                                     capture.0,
                                     audio_enabled,
@@ -712,6 +722,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     capture = c;
                     enc_w = w;
                     enc_h = h;
+                    still_polish.reset(Instant::now());
+                    pending_polish_frames = 0;
                     rebuild_attempt = 0;
                     need_rebuild = false;
                     next_rebuild_at = None;
@@ -839,35 +851,63 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                 encoded_queue.record_drops(queue_sample.overflow);
             }
             if rc == 0 && out_len as usize > frame_buf.len() {
-                // The bridge has already removed this frame from the queue.
-                encoded_queue_buffer_drops += 1;
+                // Bridge retains the oversized frame at queue head; resize and retry immediately.
                 frame_buf.resize(out_len as usize + 65536, 0);
                 continue;
+            }
+            if rc == 0 {
+                // Screen is quiet (SCStream emits no frames when static): emit up to 2
+                // still-frame polish passes so VideoToolbox refines text edge residuals.
+                let now = Instant::now();
+                if still_polish.should_polish(now) {
+                    still_polish.mark_polished(now);
+                    if unsafe { mac_capture_refine_last_frame(capture.0) } != 0 {
+                        pending_polish_frames = pending_polish_frames.saturating_add(1);
+                    }
+                }
             }
             if rc < 0 && !need_rebuild {
                 // SCStream 已停止（显示器睡眠/重配/插拔/驱动重置等）：不退出进程，自动重建
                 eprintln!("macOS capture stream stopped; scheduling rebuild");
+                still_polish.reset(Instant::now());
+                pending_polish_frames = 0;
                 need_rebuild = true;
                 next_rebuild_at = None;
             }
             if rc == 1 && out_len > 0 {
-                // SCStream 仅在画面内容变化时派发帧：帧到达即视为画面变化（节能恢复依据）
-                last_frame_change = Instant::now();
+                let now = Instant::now();
+                if pending_polish_frames > 0 {
+                    // Synthetic refinement frame: do not disturb idle power-save window.
+                    pending_polish_frames -= 1;
+                } else {
+                    // SCStream 仅在画面内容变化时派发帧：帧到达即视为画面变化（节能恢复依据）
+                    last_frame_change = now;
+                    still_polish.on_real_frame(now);
+                }
                 let nal = &frame_buf[..out_len as usize];
                 frames_sent += 1;
-                if p2p.is_connected() {
+                let p2p_now = p2p.is_connected();
+                if p2p_now {
                     p2p.send_frame(nal, (pts_ms.max(0) as u64) * 90);
-                }
-                if let Some(ref mut pub_client) = publisher {
-                    if let Err(e) = pub_client.send_frame(nal, pts_ms) {
-                        eprintln!("rtsp send failed: {e:#}");
-                        publisher = None;
-                    }
-                } else if last_reconnect.elapsed() > Duration::from_secs(3) {
-                    last_reconnect = Instant::now();
-                    if let Ok(p) = Publisher::connect(&args.rtsp_url, args.prefer_udp) {
+                    was_p2p_connected = true;
+                } else {
+                    if was_p2p_connected {
+                        was_p2p_connected = false;
                         unsafe { mac_capture_force_idr(capture.0) };
-                        publisher = Some(p);
+                    }
+                    // Only publish over RTSP when P2P is not active (saves ~50% uplink bandwidth,
+                    // matching Windows session.rs send_resilient).
+                    if let Some(ref mut pub_client) = publisher {
+                        if let Err(e) = pub_client.send_frame(nal, pts_ms) {
+                            eprintln!("rtsp send failed: {e:#}");
+                            publisher = None;
+                        }
+                    } else if last_reconnect.elapsed() > Duration::from_secs(3) {
+                        last_reconnect = Instant::now();
+                        if let Ok(p) = Publisher::connect(&args.rtsp_url, args.prefer_udp) {
+                            unsafe { mac_capture_force_idr(capture.0) };
+                            publisher = Some(p);
+                        }
                     }
                 }
             }
