@@ -166,6 +166,42 @@ pub fn should_send_asleep_notice(attempt: u32, already_sent: bool) -> bool {
     !already_sent && attempt >= REBUILD_LOG_INITIAL_ATTEMPTS
 }
 
+/// 将 DPI-unaware 逻辑坐标（WHEP HTTP 回退下 `agent.ps1` + 网关按未感知 DPI 的
+/// 主屏尺寸换算出的 x/y）按比例映射到 Per-Monitor DPI Aware 的物理像素坐标。
+/// 仅当逻辑尺寸与物理尺寸不同且均合法时缩放；键盘/文本事件原样保留。
+pub fn rescale_logical_input(
+    events: Vec<crate::InputEvent>,
+    logical: Option<(i32, i32)>,
+    physical: (i32, i32),
+) -> Vec<crate::InputEvent> {
+    let Some((lw, lh)) = logical else {
+        return events;
+    };
+    let (pw, ph) = physical;
+    if lw <= 1 || lh <= 1 || pw <= 1 || ph <= 1 || (lw == pw && lh == ph) {
+        return events;
+    }
+    let scale = |v: i32, src: i32, dst: i32| -> i32 {
+        let clamped = v.clamp(0, src - 1) as i64;
+        let mapped = (clamped * (dst - 1) as i64 + (src - 1) as i64 / 2) / (src - 1) as i64;
+        mapped.clamp(0, (dst - 1) as i64) as i32
+    };
+    events
+        .into_iter()
+        .map(|mut ev| {
+            if matches!(ev.kind.as_str(), "move" | "down" | "up" | "wheel") {
+                if let Some(x) = ev.x {
+                    ev.x = Some(scale(x, lw, pw));
+                }
+                if let Some(y) = ev.y {
+                    ev.y = Some(scale(y, lh, ph));
+                }
+            }
+            ev
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,5 +364,59 @@ mod tests {
         assert!(DISPLAY_ASLEEP_STARTUP_ERROR.contains("睡眠"));
         assert!(SECURE_DESKTOP_STARTUP_ERROR.contains("解锁"));
         assert_ne!(DISPLAY_ASLEEP_STARTUP_ERROR, SECURE_DESKTOP_STARTUP_ERROR);
+    }
+
+    #[test]
+    fn rescale_logical_input_maps_150pct_dpi_to_physical_pixels() {
+        let evs = vec![
+            crate::InputEvent {
+                kind: "move".into(),
+                x: Some(0),
+                y: Some(0),
+                button: None,
+                delta_x: None,
+                delta_y: None,
+                key: None,
+                text: None,
+            },
+            crate::InputEvent {
+                kind: "down".into(),
+                x: Some(1706),
+                y: Some(1066),
+                button: Some("left".into()),
+                delta_x: None,
+                delta_y: None,
+                key: None,
+                text: None,
+            },
+            crate::InputEvent {
+                kind: "move".into(),
+                x: Some(853),
+                y: Some(533),
+                button: None,
+                delta_x: None,
+                delta_y: None,
+                key: None,
+                text: None,
+            },
+            crate::InputEvent {
+                kind: "key_down".into(),
+                x: None,
+                y: None,
+                button: None,
+                delta_x: None,
+                delta_y: None,
+                key: Some("a".into()),
+                text: None,
+            },
+        ];
+        let out = rescale_logical_input(evs, Some((1707, 1067)), (2560, 1600));
+        assert_eq!((out[0].x, out[0].y), (Some(0), Some(0)));
+        assert_eq!((out[1].x, out[1].y), (Some(2559), Some(1599)));
+        assert_eq!((out[2].x, out[2].y), (Some(1280), Some(800)));
+        assert_eq!(out[3].key.as_deref(), Some("a"));
+        // 100% DPI (logical == physical) is a no-op.
+        let same = rescale_logical_input(out.clone(), Some((2560, 1600)), (2560, 1600));
+        assert_eq!((same[2].x, same[2].y), (Some(1280), Some(800)));
     }
 }

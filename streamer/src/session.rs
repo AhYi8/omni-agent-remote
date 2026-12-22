@@ -7,7 +7,7 @@ use crate::capture::{
 };
 use crate::control::{status, Command};
 use crate::input::InputEvent;
-use crate::scale::{compute_enc_dims, sample_frame_hash, scale_i420, scale_nv12};
+use crate::scale::{compute_enc_dims, sample_frame_hash, scale_i420, scale_nv12, StillPolish};
 use crate::win_display;
 use crate::win_logic::{self, DisplayBlockKind};
 use crate::{audio, input, p2p, privacy, qos, rtsp, scale, wgc, Args};
@@ -221,6 +221,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
     let mut capture_ms_total: u64 = 0;
     let mut last_frames: u64 = 0;
     let mut repeat_counter: u32 = 0;
+    let mut still_polish = StillPolish::new(Instant::now());
     let mut last_idr_nudge = Instant::now() - Duration::from_secs(1);
 
     loop {
@@ -269,6 +270,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                                     base = nb;
                                     scaled_yuv.clear();
                                     repeat_counter = 0;
+                                    still_polish.reset(Instant::now());
                                     eprintln!("wgc encoder resized to {w}x{h} ({encoder_name})");
                                 }
                             }
@@ -278,7 +280,16 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                 }
                 Command::Input { events } => {
                     if let Some(tx) = &input_guard.tx {
-                        let _ = tx.send(events);
+                        let mapped = if active_monitor_idx == 0 {
+                            win_logic::rescale_logical_input(
+                                events,
+                                args.logical_primary,
+                                (real_w as i32, real_h as i32),
+                            )
+                        } else {
+                            events
+                        };
+                        let _ = tx.send(mapped);
                     }
                 }
                 Command::WebrtcOffer { sdp } => match p2p.accept_offer(sdp) {
@@ -334,6 +345,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                                     base = nb;
                                     scaled_yuv.clear();
                                     repeat_counter = 0;
+                                    still_polish.reset(Instant::now());
                                     eprintln!("wgc encoder resized to {w}x{h} ({encoder_name})");
                                 }
                             }
@@ -380,6 +392,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                                     scaled_yuv.clear();
                                     mid.clear();
                                     repeat_counter = 0;
+                                    still_polish.reset(Instant::now());
                                     send_monitors_dc(&p2p, &monitors, active_monitor_idx);
                                     eprintln!("switched to monitor #{index} {} ({rw}x{rh}) -> {w}x{h}", mon.name);
                                 }
@@ -485,9 +498,14 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     encode_ms_total += enc_t0.elapsed().as_millis() as u64;
                     match enc_res {
                         Ok(vf) => {
+                            let mut emitted = false;
                             for f in vf.h264s().frames.iter() {
                                 send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &mut next_reconnect, &mut send_err);
                                 frames += 1;
+                                emitted = true;
+                            }
+                            if emitted {
+                                still_polish.on_real_frame(Instant::now());
                             }
                         }
                         Err(e) => {
@@ -500,8 +518,16 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     would_block += 1;
                     capture_ms_total += t0.elapsed().as_millis() as u64;
                     ensure_connected(&mut publisher, args, &p2p, &mut next_reconnect);
-                    if !encoder.latency_free() && repeat_counter < 2 && !scaled_yuv.is_empty() {
-                        repeat_counter += 1;
+                    let now = Instant::now();
+                    let do_latency_repeat = !encoder.latency_free() && repeat_counter < 2;
+                    let do_polish = still_polish.should_polish(now);
+                    if (do_latency_repeat || do_polish) && !scaled_yuv.is_empty() {
+                        if do_latency_repeat {
+                            repeat_counter += 1;
+                        }
+                        if do_polish {
+                            still_polish.mark_polished(now);
+                        }
                         let ms = start.elapsed().as_millis() as i64;
                         if let Ok(vf) = encoder.encode_to_message(scrap::EncodeInput::YUV(&scaled_yuv), ms) {
                             for f in vf.h264s().frames.iter() {
@@ -529,6 +555,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         scaled_yuv.clear();
                         mid.clear();
                         repeat_counter = 0;
+                        still_polish.reset(Instant::now());
                     } else {
                         return Err(anyhow::anyhow!("WGC failed ({e:#}) and GDI fallback failed"));
                     }
@@ -585,9 +612,14 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         encode_ms_total += enc_t0.elapsed().as_millis() as u64;
                         match enc_res {
                             Ok(vf) => {
+                                let mut emitted = false;
                                 for f in vf.h264s().frames.iter() {
                                     send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &mut next_reconnect, &mut send_err);
                                     frames += 1;
+                                    emitted = true;
+                                }
+                                if emitted {
+                                    still_polish.on_real_frame(Instant::now());
                                 }
                             }
                             Err(e) => {
@@ -601,10 +633,18 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     would_block += 1;
                     capture_ms_total += t0.elapsed().as_millis() as u64;
                     ensure_connected(&mut publisher, args, &p2p, &mut next_reconnect);
-                    if !encoder.latency_free() && repeat_counter < 2 {
-                        repeat_counter += 1;
+                    let now = Instant::now();
+                    let do_latency_repeat = !encoder.latency_free() && repeat_counter < 2;
+                    let do_polish = still_polish.should_polish(now);
+                    if do_latency_repeat || do_polish {
+                        if do_latency_repeat {
+                            repeat_counter += 1;
+                        }
+                        if do_polish {
+                            still_polish.mark_polished(now);
+                        }
                         let ms = start.elapsed().as_millis() as i64;
-                        // VRAM texture frames repeat via EncodeInput::Repeat;
+                        // VRAM texture frames repeat via EncodeInput::Repeat (zero-copy GPU polish);
                         // HWRAM repeats the last (possibly downscaled) YUV buffer.
                         let input = if !scaled_yuv.is_empty() && !encoder.input_texture() && (w < real_w || h < real_h) {
                             scrap::EncodeInput::YUV(&scaled_yuv)
@@ -712,6 +752,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                                                 scaled_yuv.clear();
                                                 mid.clear();
                                                 repeat_counter = 0;
+                                                still_polish.reset(Instant::now());
                                                 consecutive_capture_err = 0;
                                                 eprintln!("switched to WGC encoder={encoder_name} {real_w}x{real_h} -> {w}x{h}");
                                                 continue;
@@ -756,6 +797,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                                     scaled_yuv.clear();
                                     mid.clear();
                                     repeat_counter = 0;
+                                    still_polish.reset(Instant::now());
                                     consecutive_capture_err = 0;
                                     // 注意：重建成功不等于出帧，不重置
                                     // asleep_notice_sent / 唤醒节流，否则
@@ -803,6 +845,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                                                 scaled_yuv.clear();
                                                 mid.clear();
                                                 repeat_counter = 0;
+                                                still_polish.reset(Instant::now());
                                                 consecutive_capture_err = 0;
                                                 eprintln!(
                                                     "switched to WGC encoder={encoder_name} {real_w}x{real_h} -> {w}x{h}"
@@ -841,6 +884,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                                     scaled_yuv.clear();
                                     mid.clear();
                                     repeat_counter = 0;
+                                    still_polish.reset(Instant::now());
                                     consecutive_capture_err = 0;
                                     eprintln!(
                                         "capturer rebuilt (gdi={use_gdi}) encoder={encoder_name} {real_w}x{real_h}"

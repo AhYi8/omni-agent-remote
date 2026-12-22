@@ -220,12 +220,12 @@ background-clip:content-box}
         <button id="remoteCcBtn" type="button" title="控制中心（可拖动位置）" aria-label="控制中心">⚙</button>
         <div id="remoteCc" class="hidden">
           <div class="cc-sec">
-            <div class="cc-title"><span>画质与帧率（免重启热切）</span></div>
+            <div class="cc-title"><span>画质与帧率（免重启热切）</span><span class="cc-badge" id="ccQosBadge">自动 QoS</span></div>
             <div class="cc-grid">
               <button type="button" class="cc-btn" data-q="smooth" onclick="remoteSetQuality('smooth')">流畅 · 720p</button>
               <button type="button" class="cc-btn" data-q="balanced" onclick="remoteSetQuality('balanced')">均衡 · 1080p</button>
-              <button type="button" class="cc-btn" data-q="hd" onclick="remoteSetQuality('hd')">高清 · 6M</button>
-              <button type="button" class="cc-btn" data-q="orig" onclick="remoteSetQuality('orig')">原画 · 12M</button>
+              <button type="button" class="cc-btn" data-q="hd" onclick="remoteSetQuality('hd')">高清 · 10M</button>
+              <button type="button" class="cc-btn" data-q="orig" onclick="remoteSetQuality('orig')">原画 · 24M</button>
             </div>
             <div class="cc-grid3" style="margin-top:6px">
               <button type="button" class="cc-btn" data-fps="15" onclick="remoteSetFps(15)">15 fps</button>
@@ -237,6 +237,7 @@ background-clip:content-box}
               <button type="button" class="cc-btn" data-res="1920" onclick="remoteSetMaxWidth(1920)">1080p</button>
               <button type="button" class="cc-btn" data-res="0" onclick="remoteSetMaxWidth(0)">原画</button>
             </div>
+            <button type="button" class="cc-btn" id="ccAutoQosBtn" style="width:100%;margin-top:6px" onclick="remoteSetAutoQos()">恢复自动画质（QoS）</button>
           </div>
           <div class="cc-sec">
             <div class="cc-title"><span>鼠标模式</span></div>
@@ -252,7 +253,7 @@ background-clip:content-box}
             <div class="cc-grid3">
               <button type="button" class="cc-btn" data-fit="contain" onclick="remoteSetFit('contain')">适配</button>
               <button type="button" class="cc-btn" data-fit="fill" onclick="remoteSetFit('fill')">铺满</button>
-              <button type="button" class="cc-btn" data-fit="none" onclick="remoteSetFit('none')">原尺寸</button>
+              <button type="button" class="cc-btn" data-fit="none" onclick="remoteSetFit('none')">点对点 1:1</button>
             </div>
             <div class="cc-grid" style="margin-top:6px">
               <button type="button" class="cc-btn" onclick="remoteFullscreen()">全屏+锁键</button>

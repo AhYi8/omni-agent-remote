@@ -17,14 +17,22 @@ mod imp {
 
     const DESKTOP_READOBJECTS: u32 = 0x0000_0001;
     const UOI_NAME: i32 = 2;
+    const SM_CXSCREEN: i32 = 0;
+    const SM_CYSCREEN: i32 = 1;
+    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+    const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
 
     #[link(name = "kernel32")]
     extern "system" {
         fn SetThreadExecutionState(es_flags: u32) -> u32;
+        fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
     }
 
     #[link(name = "user32")]
     extern "system" {
+        fn GetSystemMetrics(n_index: i32) -> i32;
+        fn SetProcessDPIAware() -> i32;
         fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
         fn OpenInputDesktop(
             dw_flags: u32,
@@ -118,6 +126,43 @@ mod imp {
             // 桌面名不是 "Default"（如 "Winlogon"/"Screen-Saver"）→ 安全桌面
             let secure = name != "Default";
             (secure, format!("OpenInputDesktop ok, name={name:?}"))
+        }
+    }
+
+    /// 在进程启动最早期启用 Per-Monitor V2 DPI Awareness，避免 Windows 对
+    /// DXGI/WGC/GDI 采集尺寸做 DPI 虚拟化缩放（例如 2560x1600@150% 被缩成 1707x1067）。
+    ///
+    /// 返回调用前（DPI-unaware 状态）的主屏逻辑宽高，供 WHEP HTTP 回退路径把
+    /// DPI-unaware `agent.ps1` 发来的逻辑坐标精准映射到物理像素坐标系。
+    pub fn enable_per_monitor_dpi_awareness() -> Option<(i32, i32)> {
+        unsafe {
+            let log_w = GetSystemMetrics(SM_CXSCREEN);
+            let log_h = GetSystemMetrics(SM_CYSCREEN);
+            let mut mode = "none";
+            let user32 = GetModuleHandleA(b"user32.dll\0".as_ptr());
+            if !user32.is_null() {
+                let proc = GetProcAddress(user32, b"SetProcessDpiAwarenessContext\0".as_ptr());
+                if !proc.is_null() {
+                    type SetDpiCtxFn = unsafe extern "system" fn(isize) -> i32;
+                    let func: SetDpiCtxFn = std::mem::transmute(proc);
+                    if func(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != 0 {
+                        mode = "per_monitor_v2";
+                    }
+                }
+            }
+            if mode == "none" && SetProcessDPIAware() != 0 {
+                mode = "system_aware";
+            }
+            let phys_w = GetSystemMetrics(SM_CXSCREEN);
+            let phys_h = GetSystemMetrics(SM_CYSCREEN);
+            eprintln!(
+                "dpi awareness={mode} primary logical={log_w}x{log_h} -> physical={phys_w}x{phys_h}"
+            );
+            if log_w > 0 && log_h > 0 {
+                Some((log_w, log_h))
+            } else {
+                None
+            }
         }
     }
 }
