@@ -70,6 +70,8 @@ typedef struct {
 @property (nonatomic, strong) NSMutableArray<NSWindow *> *privacyWindows;
 @property (nonatomic, assign) BOOL privacyEnabled;
 @property (nonatomic, copy) NSString *lastError;
+- (int32_t)refineLastFrame;
+- (void)clearLastFrame;
 @end
 
 static void append_annexb(NSMutableData *out, const uint8_t *bytes, size_t len) {
@@ -171,6 +173,41 @@ static void vt_output_callback(
         CVPixelBufferRelease(_lastPixelBuffer);
         _lastPixelBuffer = NULL;
     }
+    os_unfair_lock_unlock(&_lastFrameLock);
+}
+
+- (int32_t)refineLastFrame {
+    if (self.stopped || !self.encoder) return 0;
+    CVPixelBufferRef pb = NULL;
+    CMTime pts = kCMTimeInvalid;
+    os_unfair_lock_lock(&_lastFrameLock);
+    if (_lastPixelBuffer && CMTIME_IS_VALID(_lastPts)) {
+        pb = CVPixelBufferRetain(_lastPixelBuffer);
+        _lastPts = CMTimeAdd(_lastPts, CMTimeMake(16, 1000));
+        pts = _lastPts;
+    }
+    os_unfair_lock_unlock(&_lastFrameLock);
+    if (!pb) return 0;
+    OSStatus st = VTCompressionSessionEncodeFrame(
+        self.encoder,
+        pb,
+        pts,
+        kCMTimeInvalid,
+        NULL,
+        NULL,
+        NULL
+    );
+    CVPixelBufferRelease(pb);
+    return st == noErr ? 1 : 0;
+}
+
+- (void)clearLastFrame {
+    os_unfair_lock_lock(&_lastFrameLock);
+    if (_lastPixelBuffer) {
+        CVPixelBufferRelease(_lastPixelBuffer);
+        _lastPixelBuffer = NULL;
+    }
+    _lastPts = kCMTimeInvalid;
     os_unfair_lock_unlock(&_lastFrameLock);
 }
 
@@ -1029,28 +1066,7 @@ void mac_capture_force_idr(void *handle) {
 int32_t mac_capture_refine_last_frame(void *handle) {
     if (!handle) return 0;
     MacCaptureEngine *eng = (__bridge MacCaptureEngine *)handle;
-    if (eng.stopped || !eng.encoder) return 0;
-    CVPixelBufferRef pb = NULL;
-    CMTime pts = kCMTimeInvalid;
-    os_unfair_lock_lock(&eng->_lastFrameLock);
-    if (eng->_lastPixelBuffer && CMTIME_IS_VALID(eng->_lastPts)) {
-        pb = CVPixelBufferRetain(eng->_lastPixelBuffer);
-        eng->_lastPts = CMTimeAdd(eng->_lastPts, CMTimeMake(16, 1000));
-        pts = eng->_lastPts;
-    }
-    os_unfair_lock_unlock(&eng->_lastFrameLock);
-    if (!pb) return 0;
-    OSStatus st = VTCompressionSessionEncodeFrame(
-        eng.encoder,
-        pb,
-        pts,
-        kCMTimeInvalid,
-        NULL,
-        NULL,
-        NULL
-    );
-    CVPixelBufferRelease(pb);
-    return st == noErr ? 1 : 0;
+    return [eng refineLastFrame];
 }
 
 // Returns: 1 = got frame, 0 = timeout or buffer too small (*out_len > out_cap), -1 = stopped/error
@@ -1132,11 +1148,6 @@ void mac_capture_stop(void *handle) {
             CFRelease(eng.encoder);
             eng.encoder = NULL;
         }
-        os_unfair_lock_lock(&eng->_lastFrameLock);
-        if (eng->_lastPixelBuffer) {
-            CVPixelBufferRelease(eng->_lastPixelBuffer);
-            eng->_lastPixelBuffer = NULL;
-        }
-        os_unfair_lock_unlock(&eng->_lastFrameLock);
+        [eng clearLastFrame];
     }
 }
