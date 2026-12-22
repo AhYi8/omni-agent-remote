@@ -39,6 +39,113 @@ enum P2pCmd {
     },
 }
 
+enum FileJob {
+    List(String),
+    Down { dir: String, name: String },
+    UpStart { id: u32, name: String, size: u64 },
+    UpChunk { id: u32, data: String },
+    UpEnd { id: u32 },
+}
+
+/// File IO runs on its own thread: on macOS, reading ~/Desktop or
+/// ~/Downloads can block indefinitely behind a TCC permission prompt.
+/// Doing that on the P2P thread froze video + DataChannel (black screen,
+/// then ICE disconnect). Responses go back through dc_out.
+fn spawn_file_worker(dc_out_tx: mpsc::SyncSender<String>) -> mpsc::Sender<FileJob> {
+    let (tx, rx) = mpsc::channel::<FileJob>();
+    std::thread::Builder::new()
+        .name("p2p-file-io".into())
+        .spawn(move || {
+            let mut active_upload: Option<crate::file_transfer::ActiveUpload> = None;
+            let mut out_file_id: u32 = 1;
+            let send = |msg: String| {
+                let _ = dc_out_tx.send(msg);
+            };
+            while let Ok(job) = rx.recv() {
+                match job {
+                    FileJob::List(dir) => {
+                        let msg = match crate::file_transfer::list_dir_entries_checked(&dir) {
+                            Ok(files) => serde_json::json!({
+                                "type": "file_list_res", "dir": dir, "files": files,
+                            }).to_string(),
+                            Err(e) => serde_json::json!({
+                                "type": "notice", "code": "file_list_err", "message": e,
+                            }).to_string(),
+                        };
+                        send(msg);
+                    }
+                    FileJob::Down { dir, name } => {
+                        match crate::file_transfer::read_file_chunks(&dir, &name) {
+                            Ok((fname, size, chunks)) => {
+                                let fid = out_file_id;
+                                out_file_id = out_file_id.wrapping_add(1).max(1);
+                                send(serde_json::json!({
+                                    "type": "file_down_start", "id": fid,
+                                    "name": fname, "size": size,
+                                }).to_string());
+                                for c in chunks {
+                                    send(serde_json::json!({
+                                        "type": "file_down_chunk", "id": fid, "data": c,
+                                    }).to_string());
+                                }
+                                send(serde_json::json!({
+                                    "type": "file_down_end", "id": fid,
+                                }).to_string());
+                            }
+                            Err(e) => send(serde_json::json!({
+                                "type": "notice", "code": "file_down_err",
+                                "message": format!("文件下载失败: {e}"),
+                            }).to_string()),
+                        }
+                    }
+                    FileJob::UpStart { id, name, size } => {
+                        active_upload = None;
+                        match crate::file_transfer::ActiveUpload::start(id, &name, size) {
+                            Ok(up) => active_upload = Some(up),
+                            Err(e) => send(serde_json::json!({
+                                "type": "file_up_err", "id": id, "error": e,
+                            }).to_string()),
+                        }
+                    }
+                    FileJob::UpChunk { id, data } => {
+                        let mut failed: Option<String> = None;
+                        if let Some(up) = active_upload.as_mut() {
+                            if up.id == id {
+                                if let Err(e) = up.write_b64(&data) {
+                                    failed = Some(e);
+                                }
+                            }
+                        }
+                        if let Some(e) = failed {
+                            active_upload = None;
+                            send(serde_json::json!({
+                                "type": "file_up_err", "id": id, "error": e,
+                            }).to_string());
+                        }
+                    }
+                    FileJob::UpEnd { id } => {
+                        if let Some(up) = active_upload.take() {
+                            if up.id == id {
+                                let msg = match up.finish() {
+                                    Ok((name, path, size)) => serde_json::json!({
+                                        "type": "file_up_done", "id": id,
+                                        "name": name, "path": path, "size": size,
+                                    }).to_string(),
+                                    Err(e) => serde_json::json!({
+                                        "type": "file_up_err", "id": id, "error": e,
+                                    }).to_string(),
+                                };
+                                send(msg);
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .expect("spawn p2p file io thread");
+    tx
+}
+
 struct P2pFrame {
     data: Vec<u8>,
     pts_90k: u64,
@@ -77,9 +184,10 @@ impl P2pHandle {
             .name("p2p-webrtc".into())
             .spawn(move || {
                 from_feature_flags().install_process_default();
+                let file_tx = spawn_file_worker(dc_out_tx.clone());
                 run_loop(
-                    cmd_rx, frame_rx, dc_out_rx, input_tx, ctrl_tx, conn_flag, kf_flag, dco_flag,
-                    thread_drops,
+                    cmd_rx, frame_rx, dc_out_rx, file_tx, input_tx, ctrl_tx, conn_flag, kf_flag,
+                    dco_flag, thread_drops,
                 );
             })
             .expect("spawn p2p thread");
@@ -150,6 +258,7 @@ fn run_loop(
     cmd_rx: mpsc::Receiver<P2pCmd>,
     frame_rx: mpsc::Receiver<P2pFrame>,
     dc_out_rx: mpsc::Receiver<String>,
+    file_tx: mpsc::Sender<FileJob>,
     input_tx: mpsc::Sender<Vec<InputEvent>>,
     ctrl_tx: mpsc::Sender<P2pControl>,
     conn_flag: Arc<AtomicBool>,
@@ -168,8 +277,6 @@ fn run_loop(
     let mut out_img_id: u32 = 1;
     let mut in_img_id: u32 = 0;
     let mut in_img_b64 = String::new();
-    let mut active_upload: Option<crate::file_transfer::ActiveUpload> = None;
-    let mut out_file_id: u32 = 1;
     let mut queue_window = QueueWindow::default();
     let mut queue_log_at = Instant::now();
 
@@ -437,131 +544,23 @@ fn run_loop(
                         DcAction::ModifierMap { meta, alt, control } => {
                             let _ = ctrl_tx.send(P2pControl::ModifierMap { meta, alt, control });
                         }
+                        // File IO is dispatched to a worker thread: on macOS
+                        // it can block behind a TCC prompt and must never
+                        // stall video/DataChannel on this thread.
                         DcAction::FileList(dir) => {
-                            if let Some(id) = sess.dc_id.or(Some(cd.id)) {
-                                if let Some(mut ch) = sess.rtc.channel(id) {
-                                    match crate::file_transfer::list_dir_entries_checked(&dir) {
-                                        Ok(files) => {
-                                            let msg = serde_json::json!({
-                                                "type": "file_list_res",
-                                                "dir": dir,
-                                                "files": files,
-                                            }).to_string();
-                                            let _ = ch.write(false, msg.as_bytes());
-                                        }
-                                        Err(e) => {
-                                            let msg = serde_json::json!({
-                                                "type": "notice",
-                                                "code": "file_list_err",
-                                                "message": e,
-                                            }).to_string();
-                                            let _ = ch.write(false, msg.as_bytes());
-                                        }
-                                    }
-                                }
-                            }
+                            let _ = file_tx.send(FileJob::List(dir));
                         }
                         DcAction::FileUpStart { id, name, size } => {
-                            active_upload = None;
-                            match crate::file_transfer::ActiveUpload::start(id, &name, size) {
-                                Ok(up) => {
-                                    active_upload = Some(up);
-                                }
-                                Err(e) => {
-                                    if let Some(dcid) = sess.dc_id.or(Some(cd.id)) {
-                                        if let Some(mut ch) = sess.rtc.channel(dcid) {
-                                            let msg = serde_json::json!({"type":"file_up_err","id":id,"error":e}).to_string();
-                                            let _ = ch.write(false, msg.as_bytes());
-                                        }
-                                    }
-                                }
-                            }
+                            let _ = file_tx.send(FileJob::UpStart { id, name, size });
                         }
                         DcAction::FileUpChunk { id, data } => {
-                            let mut failed: Option<String> = None;
-                            if let Some(up) = active_upload.as_mut() {
-                                if up.id == id {
-                                    if let Err(e) = up.write_b64(&data) {
-                                        failed = Some(e);
-                                    }
-                                }
-                            }
-                            if let Some(e) = failed {
-                                active_upload = None;
-                                if let Some(dcid) = sess.dc_id.or(Some(cd.id)) {
-                                    if let Some(mut ch) = sess.rtc.channel(dcid) {
-                                        let msg = serde_json::json!({"type":"file_up_err","id":id,"error":e}).to_string();
-                                        let _ = ch.write(false, msg.as_bytes());
-                                    }
-                                }
-                            }
+                            let _ = file_tx.send(FileJob::UpChunk { id, data });
                         }
                         DcAction::FileUpEnd { id } => {
-                            if let Some(up) = active_upload.take() {
-                                if up.id == id {
-                                    let msg = match up.finish() {
-                                        Ok((name, path, size)) => serde_json::json!({
-                                            "type": "file_up_done",
-                                            "id": id,
-                                            "name": name,
-                                            "path": path,
-                                            "size": size,
-                                        }).to_string(),
-                                        Err(e) => serde_json::json!({
-                                            "type": "file_up_err",
-                                            "id": id,
-                                            "error": e,
-                                        }).to_string(),
-                                    };
-                                    if let Some(dcid) = sess.dc_id.or(Some(cd.id)) {
-                                        if let Some(mut ch) = sess.rtc.channel(dcid) {
-                                            let _ = ch.write(false, msg.as_bytes());
-                                        }
-                                    }
-                                }
-                            }
+                            let _ = file_tx.send(FileJob::UpEnd { id });
                         }
                         DcAction::FileDownReq { dir, name } => {
-                            if let Some(dcid) = sess.dc_id.or(Some(cd.id)) {
-                                match crate::file_transfer::read_file_chunks(&dir, &name) {
-                                    Ok((fname, size, chunks)) => {
-                                        let fid = out_file_id;
-                                        out_file_id = out_file_id.wrapping_add(1).max(1);
-                                        if let Some(mut ch) = sess.rtc.channel(dcid) {
-                                            let st = serde_json::json!({
-                                                "type": "file_down_start",
-                                                "id": fid,
-                                                "name": fname,
-                                                "size": size,
-                                            }).to_string();
-                                            let _ = ch.write(false, st.as_bytes());
-                                            for c in chunks {
-                                                let cm = serde_json::json!({
-                                                    "type": "file_down_chunk",
-                                                    "id": fid,
-                                                    "data": c,
-                                                }).to_string();
-                                                let _ = ch.write(false, cm.as_bytes());
-                                            }
-                                            let en = serde_json::json!({
-                                                "type": "file_down_end",
-                                                "id": fid,
-                                            }).to_string();
-                                            let _ = ch.write(false, en.as_bytes());
-                                        }
-                                    }
-                                    Err(e) => {
-                                        if let Some(mut ch) = sess.rtc.channel(dcid) {
-                                            let msg = serde_json::json!({
-                                                "type": "notice",
-                                                "code": "file_down_err",
-                                                "message": format!("文件下载失败: {e}"),
-                                            }).to_string();
-                                            let _ = ch.write(false, msg.as_bytes());
-                                        }
-                                    }
-                                }
-                            }
+                            let _ = file_tx.send(FileJob::Down { dir, name });
                         }
                         DcAction::Unknown => {}
                     },

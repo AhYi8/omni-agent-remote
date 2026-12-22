@@ -1434,6 +1434,11 @@ async function remoteTryP2p(){
       if(!remote || remote.gen !== gen) return;
       clearInterval(cur.pingTimer); cur.pingTimer = null;
       cur.p2pActive = false; cur.p2pDc = null; cur.rttMs = null;
+      if(cur.whepStream){
+        const v = $('remoteVideo');
+        if(v && v.srcObject !== cur.whepStream) v.srcObject = cur.whepStream;
+      }
+      remoteVideoMetrics(cur);
       remoteHudUpdate();
     };
     pc.ontrack = ev=>{
@@ -1445,7 +1450,7 @@ async function remoteTryP2p(){
     };
     pc.onconnectionstatechange = ()=>{
       if(remote !== cur || cur.p2pPc !== pc) return;
-      if(pc.connectionState === 'failed' || pc.connectionState === 'closed'){
+      if(pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed'){
         clearInterval(cur.pingTimer); cur.pingTimer = null;
         cur.p2pActive = false; cur.p2pDc = null; cur.rttMs = null;
         if(cur.whepStream){
