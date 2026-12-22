@@ -158,7 +158,7 @@ pub(crate) fn discover_stun_srflx(socket: &UdpSocket) -> Option<SocketAddr> {
         .unwrap_or_default()
         .as_nanos();
     for (i, b) in tid.iter_mut().enumerate() {
-        *b = ((nanos >> ((i % 8) * 8)) as u8).wrapping_add(i as u8 * 37);
+        *b = ((nanos >> ((i % 8) * 8)) as u8).wrapping_add((i as u8).wrapping_mul(37));
     }
     let req = build_stun_binding_request(&tid);
 
