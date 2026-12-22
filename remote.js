@@ -10,6 +10,23 @@ let remotePrefs = {
   fitMode: localStorage.getItem('war_cc_fit') || 'contain',
 };
 let remoteKeysLocked = false;
+let remoteKeysLockMode = 'off'; // 'off' | 'full' | 'escape' | 'unsupported' | 'denied'
+// Physical KeyboardEvent.code list covering all Win/Meta, Ctrl, Alt, Shift combinations,
+// letters, digits, navigation, punctuation, and function keys (no single-key special cases).
+const REMOTE_LOCK_KEYS = Object.freeze([
+  'MetaLeft', 'MetaRight',
+  'ControlLeft', 'ControlRight',
+  'AltLeft', 'AltRight',
+  'ShiftLeft', 'ShiftRight',
+  'Escape', 'Tab', 'Enter', 'Space', 'Backspace', 'Delete', 'Insert',
+  'Home', 'End', 'PageUp', 'PageDown', 'CapsLock',
+  'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+  'Minus', 'Equal', 'BracketLeft', 'BracketRight', 'Backslash',
+  'Semicolon', 'Quote', 'Backquote', 'Comma', 'Period', 'Slash',
+  ...Array.from({length: 26}, (_, i) => 'Key' + String.fromCharCode(65 + i)),
+  ...Array.from({length: 10}, (_, i) => 'Digit' + i),
+  ...Array.from({length: 12}, (_, i) => 'F' + (i + 1)),
+]);
 const QUALITY_PRESETS = {
   smooth:   {bitrate_kbps: 800,   fps: 20, max_width: 1280},
   balanced: {bitrate_kbps: 2500,  fps: 30, max_width: 1920},
@@ -21,26 +38,70 @@ function remoteFocusVideo(){
   setTimeout(()=>{ const v=$('remoteVideo'); if(v) v.focus(); }, 60);
 }
 function remoteUpdateLockBadge(){
-  const b = $('ccLockBadge'); if(!b) return;
-  if(remoteKeysLocked){ b.textContent = '已锁键'; b.classList.remove('off'); }
-  else { b.textContent = '未锁键'; b.classList.add('off'); }
+  const b = $('ccLockBadge');
+  const note = $('ccLockNote');
+  const unsupported = !navigator.keyboard || typeof navigator.keyboard.lock !== 'function';
+  if(b){
+    if(remoteKeysLockMode === 'full'){
+      b.textContent = '已锁键'; b.classList.remove('off');
+    }else if(remoteKeysLockMode === 'escape'){
+      b.textContent = '仅锁Esc'; b.classList.add('off');
+    }else if(remoteKeysLockMode === 'unsupported' || (unsupported && remoteKeysLockMode === 'off')){
+      b.textContent = '不支持'; b.classList.add('off');
+    }else if(remoteKeysLockMode === 'denied'){
+      b.textContent = '未生效'; b.classList.add('off');
+    }else{
+      b.textContent = '未锁键'; b.classList.add('off');
+    }
+  }
+  if(note){
+    if(remoteKeysLockMode === 'full'){
+      note.textContent = '全屏锁键已开启，按下的 Win 等组合键会按你的映射发往远端（长按 Esc 2秒退出全屏；Win+L / Ctrl+Alt+Del 为系统保留无法拦截）。';
+    }else if(remoteKeysLockMode === 'escape'){
+      note.textContent = '当前仅锁住 Esc，部分 Win 组合键可能仍被本机拦截（长按 Esc 2秒退出全屏）。';
+    }else if(remoteKeysLockMode === 'unsupported' || (unsupported && remoteKeysLockMode === 'off')){
+      note.textContent = '当前浏览器不支持全屏锁键，Win 组合键会被本机拦截；建议使用 Chrome 或 Edge。';
+    }else if(remoteKeysLockMode === 'denied'){
+      note.textContent = '全屏锁键未生效，请重试全屏或检查浏览器权限；未锁键时 Win 组合键会被本机拦截。';
+    }else{
+      note.textContent = '全屏后可用 Win 组合键（非全屏时会被本机拦截，长按 Esc 2秒退出全屏）。';
+    }
+  }
 }
 async function remoteLockKeys(){
-  if(!navigator.keyboard || !navigator.keyboard.lock){
-    remoteKeysLocked = false; remoteUpdateLockBadge(); return;
+  if(!navigator.keyboard || typeof navigator.keyboard.lock !== 'function'){
+    remoteKeysLocked = false;
+    remoteKeysLockMode = 'unsupported';
+    remoteUpdateLockBadge();
+    return;
   }
   try{
-    await navigator.keyboard.lock();
+    await navigator.keyboard.lock(REMOTE_LOCK_KEYS.slice());
     remoteKeysLocked = true;
+    remoteKeysLockMode = 'full';
   }catch(_){
-    try{ await navigator.keyboard.lock(['Escape']); remoteKeysLocked = true; }
-    catch(__){ remoteKeysLocked = false; }
+    try{
+      await navigator.keyboard.lock();
+      remoteKeysLocked = true;
+      remoteKeysLockMode = 'full';
+    }catch(__){
+      try{
+        await navigator.keyboard.lock(['Escape']);
+        remoteKeysLocked = false;
+        remoteKeysLockMode = 'escape';
+      }catch(___){
+        remoteKeysLocked = false;
+        remoteKeysLockMode = 'denied';
+      }
+    }
   }
   remoteUpdateLockBadge();
 }
 function remoteUnlockKeys(){
   try{ if(navigator.keyboard && navigator.keyboard.unlock) navigator.keyboard.unlock(); }catch(_){}
   remoteKeysLocked = false;
+  remoteKeysLockMode = (!navigator.keyboard || typeof navigator.keyboard.lock !== 'function')
+    ? 'unsupported' : 'off';
   remoteUpdateLockBadge();
 }
 let remotePseudoFs = false;
@@ -331,6 +392,7 @@ function remoteToggleCc(){
   const cc = $('remoteCc'); if(!cc) return;
   cc.classList.toggle('hidden');
   remoteSyncCcUi();
+  remoteUpdateLockBadge();
   if(!cc.classList.contains('hidden')){
     if(typeof remotePositionCcPanel === 'function') remotePositionCcPanel();
   }else{
