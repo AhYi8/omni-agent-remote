@@ -61,7 +61,7 @@ h2{font-size:16px;margin:0 0 14px}
 .term-tab i{font-style:normal;margin-left:8px;opacity:.75}
 .term-pane{height:62vh;background:#0b0e14;border:1px solid var(--border);border-radius:10px;padding:8px;margin-top:8px}
 </style>
-<link rel="stylesheet" href="/static/remote.css?v=0.8.2">
+<link rel="stylesheet" href="/static/remote.css?v=0.8.3">
 <link rel="stylesheet" href="/static/xterm.css?v=0.8.2">
 </head>
 <body>
@@ -177,7 +177,7 @@ h2{font-size:16px;margin:0 0 14px}
         <button id="remoteStartBtn" onclick="remoteStart()">连接并操控</button>
         <button class="ghost" onclick="remoteStop()">断开</button>
         <button class="ghost" onclick="remoteFullscreen()">全屏</button>
-        <button class="ghost" id="remoteKbBtn" type="button" onclick="remoteToggleKeyboard()">键盘</button>
+        <button class="ghost hidden" id="remoteKbBtn" type="button" onclick="remoteToggleKeyboard()">键盘</button>
         <button class="ghost hidden" id="remoteFloatMouseToggle" type="button" onclick="remoteToggleFloatMouse()">悬浮鼠标</button>
         <label class="hud-switch"><input type="checkbox" id="remoteHudToggle" checked onchange="remoteHudVisible()">状态框</label>
       </div>
@@ -1016,6 +1016,6 @@ $('pwChange').onclick = async ()=>{
 <script src="/static/xterm.js?v=0.8.2"></script>
 <script src="/static/xterm-addon-fit.js?v=0.8.2"></script>
 <script src="/static/terminal.js?v=0.8.2"></script>
-<script src="/static/remote.js?v=0.8.2"></script>
+<script src="/static/remote.js?v=0.8.3"></script>
 </body>
 </html>

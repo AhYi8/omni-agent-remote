@@ -131,3 +131,5 @@ border-right:1px solid rgba(255,255,255,.12)}
 #remoteFloatMouse .fm-mid .fm-btn{flex:1;font-size:11px;
 border-bottom:1px solid rgba(255,255,255,.1)}
 #remoteFloatMouse .fm-mid .fm-btn:last-child{border-bottom:0}
+#remoteKbBar.hidden,#remoteKbFab.hidden,#remoteFloatMouse.hidden,
+#remoteKbBtn.hidden,#remoteFloatMouseToggle.hidden{display:none}
