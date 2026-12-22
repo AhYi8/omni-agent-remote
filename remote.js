@@ -331,7 +331,11 @@ function remoteToggleCc(){
   const cc = $('remoteCc'); if(!cc) return;
   cc.classList.toggle('hidden');
   remoteSyncCcUi();
-  if(cc.classList.contains('hidden')) remoteFocusVideo();
+  if(!cc.classList.contains('hidden')){
+    if(typeof remotePositionCcPanel === 'function') remotePositionCcPanel();
+  }else{
+    remoteFocusVideo();
+  }
 }
 async function remoteApplyConfig(bitrate_kbps, fps, auto_qos=false, max_width=undefined){
   if(!remote){ toast('请先连接远程桌面'); return; }
@@ -805,8 +809,20 @@ function remoteHudUpdate(){
     ? row('往返 RTT', unit(remote.rttMs, ' ms')) : '';
   const capEnc = m?.route === 'p2p' && remote.capture_ms != null && remote.encode_ms != null
     ? row('采/编', format(remote.capture_ms)+' / '+unit(remote.encode_ms, ' ms')) : '';
+  const shortChan = m?.route === 'p2p' ? 'P2P' :
+    (m?.route === 'whep' ? '中继' : '等待');
+  const shortFps = Number.isFinite(sample?.renderFps) ? format(sample.renderFps, 0)+'fps' :
+    (Number.isFinite(sample?.decodeFps) ? format(sample.decodeFps, 0)+'fps' :
+    (Number.isFinite(target.fps) ? format(target.fps, 0)+'fps' : '--'));
+  const shortRtt = m?.route === 'p2p' && Number.isFinite(remote.rttMs)
+    ? ' · '+format(remote.rttMs, 0)+'ms' : '';
   hud.innerHTML =
-    '<div class="hud-chan"><span class="hud-dot"></span>'+chan+idleBadge+'</div>'+
+    '<div class="hud-compact"><span class="hud-dot"></span>'+
+      '<span>'+shortChan+(idleBadge ? '·节' : '')+'</span>'+
+      '<span>· '+shortFps+shortRtt+'</span>'+
+      '<span class="hud-caret">▾</span></div>'+
+    '<div class="hud-detail">'+
+    '<div class="hud-chan"><span class="hud-chan-l"><span class="hud-dot"></span>'+chan+idleBadge+'</span><span class="hud-caret">▴</span></div>'+
     row(remote.autoQos === false ? '锁档请求' : '目标',
         unit(target.fps, ' fps')+' / '+unit(Number.isFinite(target.bitrate_kbps) ?
         target.bitrate_kbps / 1000 : null, ' Mbps', 2))+
@@ -815,9 +831,16 @@ function remoteHudUpdate(){
     row('播放缓冲', unit(lag, ' ms'), lagCls)+
     row('卡顿（本窗）', unit(sample?.freezes, ' 次')+' / '+unit(sample?.freezeMs, ' ms'))+
     rtt+capEnc+
-    row('分辨率', format(remote.stream_w)+'×'+format(remote.stream_h));
+    row('分辨率', format(remote.stream_w)+'×'+format(remote.stream_h))+
+    '</div>';
+  if(hud.classList && typeof hud.classList.toggle === 'function'){
+    hud.classList.toggle('is-collapsed', !!(typeof remoteHudLayout !== 'undefined' && remoteHudLayout.collapsed));
+  }
   hud.classList.remove('hidden');
   remoteHudVisible();
+  if(typeof remotePositionOverlay === 'function' && typeof remoteHudLayout !== 'undefined'){
+    remotePositionOverlay(hud, remoteHudLayout);
+  }
 }
 function remoteTierTxt(t){
   return '画质档位 '+(t.tier??0)+'：'+(t.stream_w||'?')+'×'+
@@ -2153,6 +2176,290 @@ function remoteToggleFloatMouse(){
   remoteEnsureFloatMouse();
 }
 
+
+// ---- Draggable & edge-snapping overlays (HUD & Control Center button) ----
+const OVERLAY_EDGE_MARGIN = 8;
+const OVERLAY_DRAG_THRESHOLD = 5;
+const OVERLAY_HUD_KEY = 'war_hud_layout';
+const OVERLAY_CC_KEY = 'war_cc_layout';
+const OVERLAY_DEFAULT_HUD = {edge: 'left', offset: 0, collapsed: true};
+const OVERLAY_DEFAULT_CC = {edge: 'right', offset: 0};
+
+function remoteClampNum(val, min, max){
+  if(!Number.isFinite(val)) return min;
+  if(max < min) return min;
+  return Math.min(max, Math.max(min, val));
+}
+function remoteLoadOverlayLayout(key, defaults){
+  const base = Object.assign({}, defaults);
+  try{
+    const raw = localStorage.getItem(key);
+    if(!raw) return base;
+    const obj = JSON.parse(raw);
+    if(obj && typeof obj === 'object'){
+      if(['left','right','top','bottom'].includes(obj.edge)) base.edge = obj.edge;
+      if(Number.isFinite(obj.offset)) base.offset = remoteClampNum(obj.offset, 0, 1);
+      if(typeof defaults.collapsed === 'boolean' && typeof obj.collapsed === 'boolean'){
+        base.collapsed = obj.collapsed;
+      }
+    }
+  }catch(_){}
+  return base;
+}
+function remoteSaveOverlayLayout(key, layout){
+  try{ localStorage.setItem(key, JSON.stringify(layout)); }catch(_){}
+}
+let remoteHudLayout = remoteLoadOverlayLayout(OVERLAY_HUD_KEY, OVERLAY_DEFAULT_HUD);
+let remoteCcLayout = remoteLoadOverlayLayout(OVERLAY_CC_KEY, OVERLAY_DEFAULT_CC);
+
+function remoteSnapToEdge(left, top, elW, elH, wrapW, wrapH, margin = OVERLAY_EDGE_MARGIN){
+  const minX = margin, maxX = Math.max(margin, wrapW - elW - margin);
+  const minY = margin, maxY = Math.max(margin, wrapH - elH - margin);
+  const cx = remoteClampNum(left, minX, maxX);
+  const cy = remoteClampNum(top, minY, maxY);
+  const dLeft = cx - minX;
+  const dRight = maxX - cx;
+  const dTop = cy - minY;
+  const dBottom = maxY - cy;
+  const m = Math.min(dLeft, dRight, dTop, dBottom);
+  const spanX = Math.max(1, maxX - minX);
+  const spanY = Math.max(1, maxY - minY);
+  if(m === dLeft) return {edge: 'left', offset: remoteClampNum((cy - minY) / spanY, 0, 1)};
+  if(m === dRight) return {edge: 'right', offset: remoteClampNum((cy - minY) / spanY, 0, 1)};
+  if(m === dTop) return {edge: 'top', offset: remoteClampNum((cx - minX) / spanX, 0, 1)};
+  return {edge: 'bottom', offset: remoteClampNum((cx - minX) / spanX, 0, 1)};
+}
+function remoteEdgeLayoutToPx(layout, elW, elH, wrapW, wrapH, margin = OVERLAY_EDGE_MARGIN){
+  const minX = margin, maxX = Math.max(margin, wrapW - elW - margin);
+  const minY = margin, maxY = Math.max(margin, wrapH - elH - margin);
+  const spanX = Math.max(0, maxX - minX);
+  const spanY = Math.max(0, maxY - minY);
+  const off = remoteClampNum(layout && layout.offset, 0, 1);
+  const edge = (layout && layout.edge) || 'left';
+  let left = minX, top = minY;
+  if(edge === 'left'){ left = minX; top = minY + off * spanY; }
+  else if(edge === 'right'){ left = maxX; top = minY + off * spanY; }
+  else if(edge === 'top'){ left = minX + off * spanX; top = minY; }
+  else if(edge === 'bottom'){ left = minX + off * spanX; top = maxY; }
+  return {
+    left: Math.round(remoteClampNum(left, minX, maxX)),
+    top: Math.round(remoteClampNum(top, minY, maxY)),
+  };
+}
+function remoteCcPanelPosition(btnPos, btnW, btnH, panelW, panelH, wrapW, wrapH, margin = OVERLAY_EDGE_MARGIN){
+  const gap = 6;
+  const btnCenterX = btnPos.left + btnW / 2;
+  const btnCenterY = btnPos.top + btnH / 2;
+  let left = btnCenterX < wrapW / 2 ? btnPos.left : (btnPos.left + btnW - panelW);
+  left = remoteClampNum(left, margin, Math.max(margin, wrapW - panelW - margin));
+  const openBelow = btnCenterY <= wrapH / 2;
+  let top, maxHeight;
+  if(openBelow){
+    top = btnPos.top + btnH + gap;
+    maxHeight = Math.max(120, wrapH - top - margin);
+  }else{
+    const availAbove = Math.max(120, btnPos.top - gap - margin);
+    maxHeight = availAbove;
+    const h = Math.min(panelH || availAbove, availAbove);
+    top = Math.max(margin, btnPos.top - gap - h);
+  }
+  top = remoteClampNum(top, margin, Math.max(margin, wrapH - margin - Math.min(panelH || 0, maxHeight)));
+  return {left: Math.round(left), top: Math.round(top), maxHeight: Math.round(maxHeight)};
+}
+function remoteGetWrapSize(){
+  const w = $('remoteWrap');
+  if(!w) return null;
+  const cw = w.clientWidth || 0, ch = w.clientHeight || 0;
+  if(cw <= 0 || ch <= 0) return null;
+  return {wrapW: cw, wrapH: ch};
+}
+function remotePositionOverlay(el, layout){
+  if(!el || !el.style || (el.classList && el.classList.contains && el.classList.contains('hidden'))) return null;
+  const sz = remoteGetWrapSize();
+  if(!sz) return null;
+  const elW = el.offsetWidth || 0;
+  const elH = el.offsetHeight || 0;
+  const pos = remoteEdgeLayoutToPx(layout, elW, elH, sz.wrapW, sz.wrapH, OVERLAY_EDGE_MARGIN);
+  el.style.left = pos.left + 'px';
+  el.style.top = pos.top + 'px';
+  el.style.right = 'auto';
+  el.style.bottom = 'auto';
+  return pos;
+}
+function remotePositionCcPanel(){
+  const btn = $('remoteCcBtn'), cc = $('remoteCc');
+  if(!btn || !cc || !cc.style || (cc.classList && cc.classList.contains && cc.classList.contains('hidden'))) return null;
+  const sz = remoteGetWrapSize();
+  if(!sz) return null;
+  const btnPos = remotePositionOverlay(btn, remoteCcLayout) || {
+    left: parseFloat(btn.style.left) || OVERLAY_EDGE_MARGIN,
+    top: parseFloat(btn.style.top) || OVERLAY_EDGE_MARGIN,
+  };
+  const pos = remoteCcPanelPosition(
+    btnPos, btn.offsetWidth || 34, btn.offsetHeight || 34,
+    cc.offsetWidth || 268, cc.offsetHeight || 300,
+    sz.wrapW, sz.wrapH, OVERLAY_EDGE_MARGIN
+  );
+  cc.style.left = pos.left + 'px';
+  cc.style.top = pos.top + 'px';
+  cc.style.right = 'auto';
+  cc.style.bottom = 'auto';
+  cc.style.maxHeight = pos.maxHeight + 'px';
+  return pos;
+}
+function remotePositionOverlays(){
+  remotePositionOverlay($('remoteHud'), remoteHudLayout);
+  remotePositionOverlay($('remoteCcBtn'), remoteCcLayout);
+  remotePositionCcPanel();
+}
+function remoteBindDraggableOverlay(el, getLayout, saveKey, onTap, onAfterMove){
+  if(!el || !el.addEventListener || el._oarDraggableBound) return;
+  el._oarDraggableBound = true;
+  let drag = null;
+  let suppressClick = false;
+  const stopBubble = ev=>{ if(ev && ev.stopPropagation) ev.stopPropagation(); };
+  const start = (clientX, clientY)=>{
+    const sz = remoteGetWrapSize();
+    if(!sz) return;
+    const layout = getLayout();
+    const cur = remoteEdgeLayoutToPx(layout, el.offsetWidth || 0, el.offsetHeight || 0, sz.wrapW, sz.wrapH, OVERLAY_EDGE_MARGIN);
+    const left = Number.isFinite(parseFloat(el.style.left)) ? parseFloat(el.style.left) : cur.left;
+    const top = Number.isFinite(parseFloat(el.style.top)) ? parseFloat(el.style.top) : cur.top;
+    drag = {x0: clientX, y0: clientY, left0: left, top0: top, moved: false};
+  };
+  const move = (clientX, clientY)=>{
+    if(!drag) return;
+    const dx = clientX - drag.x0, dy = clientY - drag.y0;
+    if(!drag.moved && Math.hypot(dx, dy) < OVERLAY_DRAG_THRESHOLD) return;
+    if(!drag.moved){
+      drag.moved = true;
+      if(el.classList && el.classList.add) el.classList.add('is-dragging');
+    }
+    const sz = remoteGetWrapSize();
+    if(!sz) return;
+    const elW = el.offsetWidth || 0, elH = el.offsetHeight || 0;
+    const nx = remoteClampNum(drag.left0 + dx, OVERLAY_EDGE_MARGIN, Math.max(OVERLAY_EDGE_MARGIN, sz.wrapW - elW - OVERLAY_EDGE_MARGIN));
+    const ny = remoteClampNum(drag.top0 + dy, OVERLAY_EDGE_MARGIN, Math.max(OVERLAY_EDGE_MARGIN, sz.wrapH - elH - OVERLAY_EDGE_MARGIN));
+    el.style.left = Math.round(nx) + 'px';
+    el.style.top = Math.round(ny) + 'px';
+    el.style.right = 'auto';
+    el.style.bottom = 'auto';
+    if(onAfterMove) onAfterMove();
+  };
+  const end = (fromTouch)=>{
+    if(!drag) return;
+    const d = drag; drag = null;
+    if(el.classList && el.classList.remove) el.classList.remove('is-dragging');
+    if(d.moved){
+      suppressClick = true;
+      const sz = remoteGetWrapSize();
+      if(sz){
+        const curLeft = parseFloat(el.style.left);
+        const curTop = parseFloat(el.style.top);
+        const snapped = remoteSnapToEdge(
+          Number.isFinite(curLeft) ? curLeft : d.left0,
+          Number.isFinite(curTop) ? curTop : d.top0,
+          el.offsetWidth || 0, el.offsetHeight || 0,
+          sz.wrapW, sz.wrapH, OVERLAY_EDGE_MARGIN
+        );
+        const layout = getLayout();
+        layout.edge = snapped.edge;
+        layout.offset = snapped.offset;
+        remoteSaveOverlayLayout(saveKey, layout);
+        remotePositionOverlay(el, layout);
+        if(onAfterMove) onAfterMove();
+      }
+      setTimeout(()=>{ suppressClick = false; }, 120);
+    }else if(fromTouch){
+      suppressClick = true;
+      if(onTap) onTap();
+      setTimeout(()=>{ suppressClick = false; }, 350);
+    }
+  };
+
+  el.addEventListener('mousedown', ev=>{
+    stopBubble(ev);
+    if(ev.button !== undefined && ev.button !== 0) return;
+    if(ev.preventDefault) ev.preventDefault();
+    start(ev.clientX, ev.clientY);
+    const onWinMove = mev=>{ stopBubble(mev); move(mev.clientX, mev.clientY); };
+    const onWinUp = uev=>{
+      stopBubble(uev);
+      window.removeEventListener('mousemove', onWinMove);
+      window.removeEventListener('mouseup', onWinUp);
+      end(false);
+    };
+    window.addEventListener('mousemove', onWinMove);
+    window.addEventListener('mouseup', onWinUp);
+  });
+  el.addEventListener('touchstart', ev=>{
+    stopBubble(ev);
+    if(ev.preventDefault) ev.preventDefault();
+    if(ev.touches && ev.touches[0]) start(ev.touches[0].clientX, ev.touches[0].clientY);
+  }, {passive: false});
+  el.addEventListener('touchmove', ev=>{
+    stopBubble(ev);
+    if(ev.preventDefault) ev.preventDefault();
+    if(ev.touches && ev.touches[0]) move(ev.touches[0].clientX, ev.touches[0].clientY);
+  }, {passive: false});
+  el.addEventListener('touchend', ev=>{
+    stopBubble(ev);
+    if(ev.preventDefault) ev.preventDefault();
+    end(true);
+  }, {passive: false});
+  el.addEventListener('touchcancel', ev=>{
+    stopBubble(ev);
+    end(false);
+  }, {passive: false});
+  el.addEventListener('click', ev=>{
+    stopBubble(ev);
+    if(suppressClick){
+      suppressClick = false;
+      if(ev.preventDefault) ev.preventDefault();
+      return;
+    }
+    if(onTap) onTap();
+  });
+}
+function remoteToggleHudCollapse(){
+  const hud = $('remoteHud');
+  remoteHudLayout.collapsed = !remoteHudLayout.collapsed;
+  remoteSaveOverlayLayout(OVERLAY_HUD_KEY, remoteHudLayout);
+  if(hud && hud.classList && typeof hud.classList.toggle === 'function'){
+    hud.classList.toggle('is-collapsed', !!remoteHudLayout.collapsed);
+  }
+  remotePositionOverlay(hud, remoteHudLayout);
+}
+function remoteResetOverlayPositions(){
+  remoteHudLayout = Object.assign({}, OVERLAY_DEFAULT_HUD);
+  remoteCcLayout = Object.assign({}, OVERLAY_DEFAULT_CC);
+  try{
+    localStorage.removeItem(OVERLAY_HUD_KEY);
+    localStorage.removeItem(OVERLAY_CC_KEY);
+  }catch(_){}
+  const hud = $('remoteHud');
+  if(hud && hud.classList && typeof hud.classList.toggle === 'function'){
+    hud.classList.toggle('is-collapsed', !!remoteHudLayout.collapsed);
+  }
+  remotePositionOverlays();
+  if(typeof toast === 'function') toast('已恢复状态框和控制中心到默认位置');
+}
+function remoteInitOverlays(){
+  const hud = $('remoteHud');
+  const ccBtn = $('remoteCcBtn');
+  if(hud){
+    hud.title = '点击展开/收起指标，拖动可调整位置';
+    if(hud.classList && typeof hud.classList.toggle === 'function'){
+      hud.classList.toggle('is-collapsed', !!remoteHudLayout.collapsed);
+    }
+    remoteBindDraggableOverlay(hud, ()=>remoteHudLayout, OVERLAY_HUD_KEY, remoteToggleHudCollapse);
+  }
+  if(ccBtn){
+    remoteBindDraggableOverlay(ccBtn, ()=>remoteCcLayout, OVERLAY_CC_KEY, remoteToggleCc, remotePositionCcPanel);
+  }
+  remotePositionOverlays();
+}
+
 (function(){
   if(window.visualViewport && typeof window.visualViewport.addEventListener === 'function'){
     window.visualViewport.addEventListener('resize', remoteAdjustForViewport);
@@ -2170,10 +2477,15 @@ function remoteToggleFloatMouse(){
   };
   window.addEventListener('resize', ()=>{
     window.remoteSyncMobileUi();
+    remotePositionOverlays();
   });
   window.addEventListener('orientationchange', ()=>{
     window.remoteSyncMobileUi();
+    remotePositionOverlays();
   });
+  if(typeof document !== 'undefined' && typeof document.addEventListener === 'function'){
+    document.addEventListener('fullscreenchange', ()=>{ remotePositionOverlays(); });
+  }
   if(typeof window.matchMedia === 'function'){
     ['(pointer: coarse)', '(hover: none)'].forEach(q=>{
       const mq = window.matchMedia(q);
@@ -2183,4 +2495,5 @@ function remoteToggleFloatMouse(){
     });
   }
   window.remoteSyncMobileUi();
+  remoteInitOverlays();
 })();

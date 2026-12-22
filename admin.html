@@ -217,7 +217,7 @@ background-clip:content-box}
       <div id="remoteWrap">
         <video id="remoteVideo" autoplay playsinline muted tabindex="0"></video>
         <div id="remoteHud" class="hidden"></div>
-        <button id="remoteCcBtn" type="button" onclick="remoteToggleCc()">控制中心</button>
+        <button id="remoteCcBtn" type="button" title="控制中心（可拖动位置）" aria-label="控制中心">⚙</button>
         <div id="remoteCc" class="hidden">
           <div class="cc-sec">
             <div class="cc-title"><span>画质与帧率（免重启热切）</span></div>
@@ -366,6 +366,7 @@ background-clip:content-box}
               <button type="button" class="cc-btn" onclick="remoteAction('lock_screen')">锁屏被控端</button>
               <button type="button" class="cc-btn" id="ccRestartExplorerBtn" onclick="remoteAction('restart_explorer')">重启资源管理器</button>
               <button type="button" class="cc-btn" onclick="remoteAction('force_idr')">刷新关键帧</button>
+              <button type="button" class="cc-btn" onclick="remoteResetOverlayPositions()">复位悬浮窗位置</button>
             </div>
           </div>
         </div>
