@@ -27,6 +27,7 @@ use str0m::media::{MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 
+use crate::video_queue::{note_failed_send, take_keyframe_request, QueueWindow, LOG_INTERVAL};
 use crate::InputEvent;
 use dc::{parse_dc_message, DcAction};
 use stun::{discover_stun_srflx, enumerate_local_ipv4s, select_local_ipv4};
@@ -41,6 +42,7 @@ enum P2pCmd {
 struct P2pFrame {
     data: Vec<u8>,
     pts_90k: u64,
+    queued_at: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -51,6 +53,7 @@ pub struct P2pHandle {
     connected: Arc<AtomicBool>,
     keyframe_req: Arc<AtomicBool>,
     dc_opened: Arc<AtomicBool>,
+    full_drops: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl P2pHandle {
@@ -65,6 +68,8 @@ impl P2pHandle {
         let connected = Arc::new(AtomicBool::new(false));
         let keyframe_req = Arc::new(AtomicBool::new(false));
         let dc_opened = Arc::new(AtomicBool::new(false));
+        let full_drops = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let thread_drops = Arc::clone(&full_drops);
         let conn_flag = Arc::clone(&connected);
         let kf_flag = Arc::clone(&keyframe_req);
         let dco_flag = Arc::clone(&dc_opened);
@@ -72,7 +77,10 @@ impl P2pHandle {
             .name("p2p-webrtc".into())
             .spawn(move || {
                 from_feature_flags().install_process_default();
-                run_loop(cmd_rx, frame_rx, dc_out_rx, input_tx, ctrl_tx, conn_flag, kf_flag, dco_flag);
+                run_loop(
+                    cmd_rx, frame_rx, dc_out_rx, input_tx, ctrl_tx, conn_flag, kf_flag, dco_flag,
+                    thread_drops,
+                );
             })
             .expect("spawn p2p thread");
         Self {
@@ -82,6 +90,7 @@ impl P2pHandle {
             connected,
             keyframe_req,
             dc_opened,
+            full_drops,
         }
     }
 
@@ -89,8 +98,8 @@ impl P2pHandle {
         self.connected.load(Ordering::Relaxed)
     }
 
-    pub fn take_keyframe_request(&self) -> bool {
-        self.keyframe_req.swap(false, Ordering::Relaxed)
+    pub fn take_keyframe_request(&self, ready: bool) -> bool {
+        take_keyframe_request(&self.keyframe_req, ready)
     }
 
     pub fn take_dc_opened(&self) -> bool {
@@ -111,13 +120,14 @@ impl P2pHandle {
     }
 
     pub fn send_frame(&self, data: &[u8], pts_90k: u64) {
-        if self.frame_tx.try_send(P2pFrame {
-            data: data.to_vec(),
+        let bytes = data.to_vec();
+        let result = self.frame_tx.try_send(P2pFrame {
+            data: bytes,
             pts_90k,
-        }).is_err() && self.is_connected() {
-            // Queue overflow dropped a frame; ask encoder for a clean IDR so
-            // the viewer doesn't stay smeared on broken P-frame references.
-            self.keyframe_req.store(true, Ordering::Relaxed);
+            queued_at: self.is_connected().then(Instant::now),
+        });
+        if let Err(e) = result {
+            note_failed_send(e, self.is_connected(), &self.full_drops, &self.keyframe_req);
         }
     }
 }
@@ -145,6 +155,7 @@ fn run_loop(
     conn_flag: Arc<AtomicBool>,
     kf_flag: Arc<AtomicBool>,
     dco_flag: Arc<AtomicBool>,
+    full_drops: Arc<std::sync::atomic::AtomicU64>,
 ) {
     let mut session: Option<Session> = None;
     let mut buf = vec![0u8; 2048];
@@ -159,6 +170,8 @@ fn run_loop(
     let mut in_img_b64 = String::new();
     let mut active_upload: Option<crate::file_transfer::ActiveUpload> = None;
     let mut out_file_id: u32 = 1;
+    let mut queue_window = QueueWindow::default();
+    let mut queue_log_at = Instant::now();
 
     loop {
         // Handle pending offers.
@@ -189,8 +202,25 @@ fn run_loop(
 
         // Drain encoded frames (discard when no connected peer).
         let mut latest_frames = Vec::new();
+        let mut observed_batch = 0;
+        let observe = session.as_ref().is_some_and(|s| s.connected);
         while let Ok(f) = frame_rx.try_recv() {
+            if let Some(queued_at) = f.queued_at.filter(|_| observe) {
+                queue_window.record_wait(queued_at.elapsed());
+                observed_batch += 1;
+            }
             latest_frames.push(f);
+        }
+        // std::mpsc does not expose occupancy. A drain batch can include
+        // concurrent arrivals; log it as a batch, not a queue length.
+        queue_window.record_load(observed_batch);
+        if queue_log_at.elapsed() >= LOG_INTERVAL {
+            queue_log_at = Instant::now();
+            let drops = full_drops.swap(0, Ordering::Relaxed);
+            queue_window.record_drops(drops);
+            if let Some(line) = std::mem::take(&mut queue_window).summary("p2p", "drain_batch_peak", 8) {
+                eprintln!("{line}");
+            }
         }
         // Drain outbound control JSON messages.
         let mut dc_msgs = Vec::new();

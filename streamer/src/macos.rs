@@ -55,9 +55,19 @@ extern "C" {
         out_len: *mut i32,
         out_pts_ms: *mut i64,
         out_is_key: *mut i32,
+        out_queue_sample: *mut MacFrameQueueSample,
         timeout_ms: i32,
     ) -> i32;
     fn mac_capture_stop(handle: *mut c_void);
+}
+
+// Private, same-binary bridge ABI; no wire format changes.
+#[repr(C)]
+#[derive(Default)]
+struct MacFrameQueueSample {
+    wait_us: u64,
+    overflow: u64,
+    depth: u32,
 }
 
 struct CaptureGuard(*mut c_void);
@@ -385,6 +395,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
     let mut privacy_p2p_active = false;
     let mut last_status = Instant::now();
     let mut last_dc_stats = Instant::now();
+    let mut encoded_queue = crate::video_queue::QueueWindow::default();
+    let mut encoded_queue_buffer_drops: u64 = 0;
     let mut frames_sent: u64 = 0;
     let mut last_dc_frames: u64 = 0;
     let mut last_reconnect = Instant::now();
@@ -510,7 +522,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                 );
             }
         }
-        if p2p.take_keyframe_request() {
+        if p2p.take_keyframe_request(true) {
             unsafe { mac_capture_force_idr(capture.0) };
         }
         while let Ok(events) = input_rx.try_recv() {
@@ -808,6 +820,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
             let mut out_len: i32 = 0;
             let mut pts_ms: i64 = 0;
             let mut is_key: i32 = 0;
+            let mut queue_sample = MacFrameQueueSample::default();
             let rc = unsafe {
                 mac_capture_pop_frame(
                     capture.0,
@@ -816,10 +829,18 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     &mut out_len,
                     &mut pts_ms,
                     &mut is_key,
+                    &mut queue_sample,
                     30,
                 )
             };
+            if queue_sample.depth > 0 {
+                encoded_queue.record_wait(Duration::from_micros(queue_sample.wait_us));
+                encoded_queue.record_load(queue_sample.depth as usize);
+                encoded_queue.record_drops(queue_sample.overflow);
+            }
             if rc == 0 && out_len as usize > frame_buf.len() {
+                // The bridge has already removed this frame from the queue.
+                encoded_queue_buffer_drops += 1;
                 frame_buf.resize(out_len as usize + 65536, 0);
                 continue;
             }
@@ -941,8 +962,13 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
             );
         }
 
-        if last_status.elapsed() > Duration::from_secs(5) {
+        if last_status.elapsed() >= crate::video_queue::LOG_INTERVAL {
             last_status = Instant::now();
+            let window = std::mem::take(&mut encoded_queue);
+            let short = std::mem::take(&mut encoded_queue_buffer_drops);
+            if let Some(line) = window.summary("mac_encoded", "pop_depth_peak", 8) {
+                eprintln!("{line} output_buffer_drops={short}");
+            }
             status(serde_json::json!({
                 "event": "status",
                 "fps": qos.state.fps,
