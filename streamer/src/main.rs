@@ -25,6 +25,8 @@ mod file_transfer;
 mod input;
 mod privacy;
 mod qos;
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
+mod video_queue;
 mod rtsp;
 mod scale;
 #[cfg(any(target_os = "windows", target_os = "macos"))]

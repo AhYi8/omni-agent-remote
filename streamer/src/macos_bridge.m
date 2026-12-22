@@ -14,6 +14,7 @@
 #import <os/lock.h>
 #import <stdint.h>
 #import <string.h>
+#import <time.h>
 #import <unistd.h>
 
 typedef struct {
@@ -27,10 +28,17 @@ typedef struct {
     int32_t is_primary;
 } MacDisplayInfo;
 
+typedef struct {
+    uint64_t wait_us;
+    uint64_t overflow;
+    uint32_t depth;
+} MacFrameQueueSample;
+
 @interface MacEncodedFrame : NSObject
 @property (nonatomic, strong) NSData *data;
 @property (nonatomic, assign) int64_t pts_ms;
 @property (nonatomic, assign) int32_t is_key;
+@property (nonatomic, assign) uint64_t enqueued_ns;
 @end
 
 @implementation MacEncodedFrame
@@ -43,6 +51,7 @@ typedef struct {
 @property (nonatomic, strong) dispatch_queue_t audioQueue;
 @property (nonatomic, strong) NSCondition *cond;
 @property (nonatomic, strong) NSMutableArray<MacEncodedFrame *> *queue;
+@property (nonatomic, assign) uint64_t queueOverflowSincePop;
 @property (nonatomic, strong) NSMutableData *audioPcm;
 @property (nonatomic, assign) os_unfair_lock audioLock;
 @property (nonatomic, assign) BOOL audioEnabled;
@@ -143,7 +152,9 @@ static void vt_output_callback(
     if (eng.queue.count >= 8) {
         // Drop oldest queued frame to keep latency low.
         [eng.queue removeObjectAtIndex:0];
+        eng.queueOverflowSincePop += 1;
     }
+    frame.enqueued_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     [eng.queue addObject:frame];
     [eng.cond signal];
     [eng.cond unlock];
@@ -951,6 +962,7 @@ int32_t mac_capture_pop_frame(
     int32_t *out_len,
     int64_t *out_pts_ms,
     int32_t *out_is_key,
+    MacFrameQueueSample *out_queue_sample,
     int32_t timeout_ms
 ) {
     if (!handle || !out_len || !out_pts_ms || !out_is_key) return -1;
@@ -966,6 +978,13 @@ int32_t mac_capture_pop_frame(
         return rc;
     }
     MacEncodedFrame *f = eng.queue.firstObject;
+    if (out_queue_sample) {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        out_queue_sample->wait_us = (now >= f.enqueued_ns) ? (now - f.enqueued_ns) / 1000 : 0;
+        out_queue_sample->overflow = eng.queueOverflowSincePop;
+        out_queue_sample->depth = (uint32_t)eng.queue.count;
+        eng.queueOverflowSincePop = 0;
+    }
     [eng.queue removeObjectAtIndex:0];
     [eng.cond unlock];
 

@@ -432,7 +432,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
         }
         // Honor PLI/FIR or viewer-requested keyframe nudge (QSV emits IDR on set_quality).
         // Cooldown prevents PLI bursts from spamming keyframes and spiking bandwidth.
-        if p2p.take_keyframe_request() && last_idr_nudge.elapsed() >= Duration::from_millis(250) {
+        if p2p.take_keyframe_request(last_idr_nudge.elapsed() >= Duration::from_millis(250)) {
             last_idr_nudge = Instant::now();
             let ratio = qos.state.bitrate_kbps as f32 / base.max(1) as f32;
             let _ = encoder.set_quality(ratio);
