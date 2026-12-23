@@ -156,6 +156,7 @@ function makeHarness(opts = {}) {
   els.ccClipText = makeEl('ccClipText', 'textarea');
   els.ccClipText.value = 'hello remote';
   els.ccFileStatus = makeEl('ccFileStatus', 'div');
+  els.ccFileList = makeEl('ccFileList', 'div');
   els.ccMonitorsSec = makeEl('ccMonitorsSec', 'div');
   els.ccMonitorsGrid = makeEl('ccMonitorsGrid', 'div');
   els.ccPrivacyBadge = makeEl('ccPrivacyBadge', 'span', ['off']);
@@ -398,6 +399,10 @@ async function main() {
     assert.ok(adminHtml.includes('id="ccModeWatchBtn"') && adminHtml.includes("remoteSetMode('watch')"),
       'Control Center must have watch mode button');
     assert.ok(adminHtml.includes('id="ccModeBadge"'), 'Control Center must have mode badge');
+    assert.ok(adminHtml.includes('class="cc-btn cc-control-only" onclick="remoteListFiles(\'downloads\')"'),
+      'downloads file list button must carry .cc-control-only');
+    assert.ok(adminHtml.includes('class="cc-btn cc-control-only" onclick="remoteListFiles(\'desktop\')"'),
+      'desktop file list button must carry .cc-control-only');
     assert.ok(remoteCss.includes('#remoteWrap.is-watch-mode'), 'watch mode CSS styling required');
     assert.ok(remoteCss.includes('#remoteHud .hud-watch'), 'HUD watch badge CSS required');
   }
@@ -747,6 +752,81 @@ async function main() {
     await vm.runInContext(getOnclick('remoteStartBtn'), h.ctx);
     await new Promise(r => setImmediate(r));
     assert.equal(h.getMode(), 'control');
+  }
+
+  // 7. remoteRetryMacTcc preserves current mode when P2P is not open, and keeps check_tcc when P2P is open
+  {
+    const h = makeHarness({ host: 'yy' });
+    await h.sandbox.remoteStart('watch');
+    await new Promise(r => setImmediate(r));
+    assert.equal(h.getMode(), 'watch');
+
+    // P2P open -> sends read-only check_tcc without reconnecting and stays in watch mode
+    h.clearLogs();
+    const sidOpen = h.getRemote().session_id;
+    h.sandbox.remoteRetryMacTcc();
+    assert.equal(h.getRemote().session_id, sidOpen);
+    assert.equal(h.getMode(), 'watch');
+    assert.ok(h.parsedDc().some(m => m.type === 'action' && m.name === 'check_tcc'),
+      'P2P open remoteRetryMacTcc should keep read-only check_tcc');
+
+    // P2P not ready -> remoteRetryMacTcc reconnects while preserving watch mode
+    h.getRemote().p2pDc = null;
+    h.clearLogs();
+    h.sandbox.remoteRetryMacTcc();
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+    assert.notEqual(h.getRemote().session_id, sidOpen, 'should reconnect when P2P DC is not open');
+    assert.equal(h.getMode(), 'watch', 'remoteRetryMacTcc in watch mode must stay in watch mode');
+    assert.equal(h.els.ccModeWatchBtn.classList.contains('active'), true);
+
+    // Control mode with P2P not ready -> remoteRetryMacTcc preserves control mode
+    h.sandbox.remoteSetMode('control');
+    const sidCtrl = h.getRemote().session_id;
+    h.getRemote().p2pDc = null;
+    h.sandbox.remoteRetryMacTcc();
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+    assert.notEqual(h.getRemote().session_id, sidCtrl);
+    assert.equal(h.getMode(), 'control', 'remoteRetryMacTcc in control mode must stay in control mode');
+  }
+
+  // 8. Watch mode blocks remote file listing (file_list) and file download clicks (file_down_req); control mode restores both
+  {
+    const h = makeHarness();
+    await h.sandbox.remoteStart('control');
+    await new Promise(r => setImmediate(r));
+
+    // Render a file list while in control mode so items exist before switching to watch mode
+    h.sandbox.remoteRenderFileList('downloads', [
+      { name: 'report.pdf', size: 4096 },
+      { name: 'notes.txt', size: 512 },
+    ]);
+    assert.equal(h.els.ccFileList.children.length, 2);
+    assert.ok(h.els.ccFileList.children[0].className.includes('cc-control-only'),
+      'rendered file list item should carry cc-control-only');
+
+    // Switch to watch mode -> remoteListFiles and clicking rendered items must emit zero DC messages
+    h.sandbox.remoteSetMode('watch');
+    h.clearLogs();
+    h.sandbox.remoteListFiles('downloads');
+    h.sandbox.remoteListFiles('desktop');
+    h.els.ccFileList.children[0].click();
+    h.els.ccFileList.children[1].click();
+    assert.equal(h.dcSent.length, 0, 'watch mode must block file_list and file_down_req');
+    assert.ok(h.toasts.some(t => t.includes('观看模式禁止浏览被控端文件')));
+    assert.ok(h.toasts.some(t => t.includes('观看模式禁止下载被控端文件')));
+
+    // Switch back to control mode -> both listing and downloading work again
+    h.sandbox.remoteSetMode('control');
+    h.clearLogs();
+    h.sandbox.remoteListFiles('downloads');
+    h.els.ccFileList.children[0].click();
+    const sent = h.parsedDc();
+    assert.ok(sent.some(m => m.type === 'file_list' && m.dir === 'downloads'),
+      'file_list should resume after switching back to control mode');
+    assert.ok(sent.some(m => m.type === 'file_down_req' && m.dir === 'downloads' && m.name === 'report.pdf'),
+      'file_down_req should resume after switching back to control mode');
   }
 
   console.log('test_remote_watch_mode: all checks passed');

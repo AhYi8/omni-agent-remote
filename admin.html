@@ -356,8 +356,8 @@ background-clip:content-box}
             <div class="cc-title"><span>文件传输（支持拖拽到画面）</span></div>
             <div class="cc-grid3">
               <button type="button" class="cc-btn cc-control-only" onclick="if(remoteIsWatchMode()){toast('观看模式禁止上传文件');return;}$('ccFileUpload').click()">上传文件</button>
-              <button type="button" class="cc-btn" onclick="remoteListFiles('downloads')">下载目录</button>
-              <button type="button" class="cc-btn" onclick="remoteListFiles('desktop')">桌面文件</button>
+              <button type="button" class="cc-btn cc-control-only" onclick="remoteListFiles('downloads')">下载目录</button>
+              <button type="button" class="cc-btn cc-control-only" onclick="remoteListFiles('desktop')">桌面文件</button>
             </div>
             <input id="ccFileUpload" type="file" style="display:none" onchange="remoteUploadFile(this.files[0]);this.value=''">
             <div class="cc-note" id="ccFileStatus">上传自动保存到被控端 Downloads 目录（单文件上限 100 MB）。</div>

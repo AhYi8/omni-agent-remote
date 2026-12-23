@@ -565,7 +565,7 @@ function remoteRetryMacTcc(){
     remote.p2pDc.send(JSON.stringify({type:'action', name:'check_tcc'}));
     toast('正在重新检测 Mac 权限…');
   } else {
-    remoteStart();
+    remoteStart(remoteGetMode());
   }
 }
 function remoteToggleCc(){
@@ -705,6 +705,7 @@ function remoteForceIdr(){
   remoteFocusVideo();
 }
 function remoteListFiles(dir){
+  if(remoteIsWatchMode()){ toast('观看模式禁止浏览被控端文件'); return; }
   if(!(remote && remote.p2pDc && remote.p2pDc.readyState === 'open')){
     toast('需要 P2P 直连后才能浏览文件'); return;
   }
@@ -722,11 +723,12 @@ function remoteRenderFileList(dir, files){
   files.forEach(f=>{
     const b = document.createElement('button');
     b.type = 'button';
-    b.className = 'cc-btn';
+    b.className = 'cc-btn cc-control-only';
     b.style.cssText = 'text-align:left;display:flex;justify-content:space-between;gap:6px;padding:4px 6px';
     const kb = f.size >= 1048576 ? (f.size/1048576).toFixed(1)+'M' : Math.max(1,Math.round(f.size/1024))+'K';
     b.innerHTML = '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+f.name+'</span><span style="opacity:.7;flex:0 0 auto">'+kb+'</span>';
     b.onclick = ()=>{
+      if(remoteIsWatchMode()){ toast('观看模式禁止下载被控端文件'); return; }
       if(remote && remote.p2pDc && remote.p2pDc.readyState === 'open'){
         remote.p2pDc.send(JSON.stringify({type:'file_down_req', dir, name:f.name}));
       }
