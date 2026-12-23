@@ -15,7 +15,7 @@ from gateway_auth import summarize_args
 from gateway_common import (
     STARTED_AT, STATE_LOCK, VERSION, atomic_write_json, log)
 from gateway_remote import (
-    REMOTE_DIRECT_FPS, REMOTE_DIRECT_KBPS, REMOTE_RELAY_FPS, REMOTE_RELAY_KBPS, REMOTE_STREAM_H, REMOTE_STREAM_W, REMOTE_TIERS, choose_remote_channel, clean_remote_events, normalize_remote_mode, remote_session_allows_control, remote_session_mode, remote_tier)
+    REMOTE_DIRECT_FPS, REMOTE_DIRECT_KBPS, REMOTE_RELAY_FPS, REMOTE_RELAY_KBPS, REMOTE_STREAM_H, REMOTE_STREAM_W, REMOTE_TIERS, choose_remote_channel, clean_remote_events, normalize_remote_mode, remote_session_allows_control, remote_session_mode, remote_session_mode_version, remote_tier)
 from gateway_tools import LOCAL_TOOLS, MAX_BODY, TOOL_GROUPS
 
 
@@ -66,6 +66,7 @@ class AdminRoutes:
                 "mode": remote_session_mode(rec),
                 "capability": normalize_remote_mode(
                     rec.get("capability")),
+                "mode_version": remote_session_mode_version(rec),
             }, timeout=10) or {}
         except Exception:
             return False
@@ -549,6 +550,7 @@ class AdminRoutes:
                     "session_id": rec["id"],
                     "mode": rec["mode"],
                     "capability": rec["capability"],
+                    "mode_version": rec["mode_version"],
                     "publish_key": rec["publish_key"],
                     "path": rec["path"],
                 }, timeout=300)
@@ -586,6 +588,7 @@ class AdminRoutes:
                          "host": name, "channel": channel,
                          "mode": rec["mode"],
                          "capability": rec["capability"],
+                         "mode_version": rec["mode_version"],
                          "permission_enforced": permission_enforced,
                          "fps": fps, "bitrate_kbps": kbps,
                          "encoder": str((out or {}).get("encoder", ""))})
@@ -601,6 +604,7 @@ class AdminRoutes:
                 "bitrate_kbps": kbps, "tier": tier,
                 "stream_w": stream_w, "stream_h": stream_h,
                 "mode": rec["mode"], "capability": rec["capability"],
+                "mode_version": rec["mode_version"],
                 "permission_enforced": permission_enforced,
             })
         elif path == "/admin/api/remote/progress" and method == "POST":
@@ -619,7 +623,8 @@ class AdminRoutes:
             if rec is None:
                 self._send_json(404, {"error": "会话不存在或已过期"})
                 return
-            status = {"ok": True, "tier": rec.get("tier", 0),
+            status = {"ok": True, "session_id": rec["id"],
+                      "tier": rec.get("tier", 0),
                       "stream_w": rec.get("stream_w", 0),
                       "stream_h": rec.get("stream_h", 0),
                       "fps": rec.get("fps", 0),
@@ -629,6 +634,8 @@ class AdminRoutes:
                       "mode": remote_session_mode(rec),
                       "capability": normalize_remote_mode(
                           rec.get("capability")),
+                      "mode_version":
+                          remote_session_mode_version(rec),
                       "reason": rec.get("reason", "")}
             if self.registry is not None:
                 _, agent = self.registry.agent_for_name(rec["host"])
@@ -743,6 +750,7 @@ class AdminRoutes:
                     "mode": remote_session_mode(rec),
                     "capability": normalize_remote_mode(
                         rec.get("capability")),
+                    "mode_version": remote_session_mode_version(rec),
                 }, timeout=15) or {}
             except Exception as e:
                 self._send_json(502, {"error": f"webrtc offer failed: {e}"})
@@ -750,7 +758,13 @@ class AdminRoutes:
             if not out.get("ok") or not out.get("sdp"):
                 self._send_json(502, {"error": str(out.get("error") or "no answer")})
                 return
-            self._send_json(200, {"ok": True, "sdp": out["sdp"]})
+            self._send_json(200, {
+                "ok": True, "sdp": out["sdp"],
+                "session_id": rec["id"],
+                "mode": remote_session_mode(rec),
+                "capability": normalize_remote_mode(
+                    rec.get("capability")),
+                "mode_version": remote_session_mode_version(rec)})
         elif path == "/admin/api/terminal/webrtc_offer" and method == "POST":
             # Terminal P2P signaling only: gateway never sees the
             # DataChannel bytes. Session must be a live terminal
@@ -810,7 +824,10 @@ class AdminRoutes:
                     "capability": "watch", "requested": mode})
                 self._send_json(403, {
                     "error": "只读会话不能切换为操控模式",
-                    "mode": "watch", "capability": "watch"})
+                    "session_id": rec["id"],
+                    "mode": "watch", "capability": "watch",
+                    "mode_version":
+                        remote_session_mode_version(rec)})
                 return
             permission_enforced = False
             if self.registry is not None:
@@ -819,10 +836,13 @@ class AdminRoutes:
             self.audit.write({
                 "event": "remote_mode", "ip": ip, "host": rec["host"],
                 "mode": rec["mode"], "capability": rec["capability"],
+                "mode_version": remote_session_mode_version(rec),
                 "permission_enforced": permission_enforced})
             self._send_json(200, {
-                "ok": True, "mode": rec["mode"],
+                "ok": True, "session_id": rec["id"],
+                "mode": rec["mode"],
                 "capability": rec["capability"],
+                "mode_version": remote_session_mode_version(rec),
                 "permission_enforced": permission_enforced})
         elif path == "/admin/api/remote/set" and method == "POST":
             rec = self.remote.get(body.get("session_id", ""))

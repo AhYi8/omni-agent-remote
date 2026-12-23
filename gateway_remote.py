@@ -79,6 +79,23 @@ def remote_session_allows_control(rec):
     return remote_session_mode(rec) == "control"
 
 
+def remote_session_mode_version(rec):
+    """Monotonic mode version within one session (starts at 1).
+
+    Every actual mode switch increments it, so a reconnecting
+    frontend can tell a stale response (older version, same
+    session_id) from the current server state and ignore it.
+    A new session restarts at 1; versions are only comparable
+    together with their session_id.
+    """
+    if not isinstance(rec, dict):
+        return 1
+    try:
+        return max(1, int(rec.get("mode_version") or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
 def remote_path(host_id):
     return "desktop-" + re.sub(r"[^A-Za-z0-9_-]", "-", str(host_id))
 
@@ -166,6 +183,8 @@ class RemoteSessions:
                         rec["capability"] = normalize_remote_mode(
                             rec.get("capability"))
                         rec["mode"] = remote_session_mode(rec)
+                        rec["mode_version"] = \
+                            remote_session_mode_version(rec)
         except Exception:
             pass
         self._prune()
@@ -200,6 +219,7 @@ class RemoteSessions:
             rec = {
                 "id": sid, "host": host_name, "host_id": host_id,
                 "capability": capability, "mode": mode,
+                "mode_version": 1,
                 "path": remote_path(host_id),
                 "publish_key": secrets.token_urlsafe(32),
                 "view_key": secrets.token_urlsafe(32),
@@ -242,7 +262,13 @@ class RemoteSessions:
             if (normalize_remote_mode(rec.get("capability")) == "watch"
                     and mode == "control"):
                 return dict(rec), "watch_capability"
-            rec["mode"] = mode
+            if rec.get("mode") != mode:
+                rec["mode"] = mode
+                rec["mode_version"] = \
+                    remote_session_mode_version(rec) + 1
+            else:
+                rec["mode_version"] = \
+                    remote_session_mode_version(rec)
             self._save()
             return dict(rec), None
 

@@ -461,6 +461,12 @@ function remoteSetMode(mode){
       .then(res=>{
         if(seq !== remoteModeSeq || remote !== cur) return;
         cur.modePending = false;
+        // Server mode_version is monotonic within a session: a
+        // stale response must not override a newer switch.
+        if(res && typeof res.mode_version === 'number'){
+          if(res.mode_version < (cur.modeVersion || 0)) return;
+          cur.modeVersion = res.mode_version;
+        }
         if(res && res.mode && res.mode !== next){
           remoteMode = res.mode;
           cur.mode = res.mode;
@@ -1677,6 +1683,7 @@ async function remoteStart(mode = 'control', opts = {}){
                timer:null, flushing:false, flushPromise:null,
                mode: (s.mode === 'watch' || s.mode === 'control') ? s.mode : targetMode,
                capability: s.capability || 'control',
+               modeVersion: s.mode_version || 0,
                permissionEnforced: !!s.permission_enforced,
                heldKeys: new Set(), heldButtons: new Map(), comboTimers: new Set(),
                real_w:s.real_w, real_h:s.real_h, tier:s.tier,
@@ -1711,9 +1718,13 @@ async function remoteStart(mode = 'control', opts = {}){
       // Server mode wins if it drifted (e.g. another tab switched);
       // never fight an in-flight switch of our own.
       if((t.mode === 'watch' || t.mode === 'control') &&
-         !cur.modePending && t.mode !== cur.mode){
+         !cur.modePending && t.mode !== cur.mode &&
+         !(typeof t.mode_version === 'number' &&
+           t.mode_version < (cur.modeVersion || 0))){
         cur.mode = t.mode;
         remoteMode = t.mode;
+        if(typeof t.mode_version === 'number')
+          cur.modeVersion = t.mode_version;
         if(t.capability) cur.capability = t.capability;
         remoteSyncCcUi();
         remoteHudUpdate();

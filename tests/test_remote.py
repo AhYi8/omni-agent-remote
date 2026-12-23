@@ -202,15 +202,26 @@ def unit_tests():
                                 capability="watch")
     assert watch_rec["mode"] == "watch"
     assert watch_rec["capability"] == "watch"
+    assert watch_rec["mode_version"] == 1
     assert not gw.remote_session_allows_control(watch_rec)
     rec, err = sessions.set_mode(watch_rec["id"], "control")
     assert err == "watch_capability" and rec["mode"] == "watch"
+    assert rec["mode_version"] == 1  # denied switch does not bump
     ctrl_rec = sessions.create("pc", "host1", mode="watch",
                                capability="control")
     assert ctrl_rec["mode"] == "watch"
+    assert ctrl_rec["mode_version"] == 1
     rec, err = sessions.set_mode(ctrl_rec["id"], "control")
     assert err is None and rec["mode"] == "control"
+    assert rec["mode_version"] == 2
     assert gw.remote_session_allows_control(rec)
+    # re-setting the same mode is not a switch: no version bump
+    rec, err = sessions.set_mode(ctrl_rec["id"], "control")
+    assert err is None and rec["mode_version"] == 2
+    rec, err = sessions.set_mode(ctrl_rec["id"], "watch")
+    assert err is None and rec["mode_version"] == 3
+    assert gw.remote_session_mode_version(rec) == 3
+    assert gw.remote_session_mode_version({}) == 1
     rec, err = sessions.set_mode(ctrl_rec["id"], "bogus")
     assert err == "bad mode"
     # channel fallback decision
@@ -436,6 +447,7 @@ def main():
         assert sess["tier"] == 2 and sess["stream_w"] == 1280, sess
         assert sess["mode"] == "control", sess
         assert sess["capability"] == "control", sess
+        assert sess["mode_version"] == 1, sess
         assert sess["permission_enforced"] is True, sess
         # status endpoint reflects adaptive downgrade from client
         st, _, body = req("POST", "/admin/api/remote/status",
@@ -443,6 +455,10 @@ def main():
         assert st == 200, body
         status = json.loads(body)
         assert status["tier"] == 3 and status["fps"] == 15, status
+        assert status["session_id"] == sess["session_id"], status
+        assert status["mode"] == "control", status
+        assert status["capability"] == "control", status
+        assert status["mode_version"] == 1, status
         assert "自动降低画质" in status["reason"], status
         # tunnel: wrong publish key denied
         sessions = json.loads(
@@ -514,6 +530,9 @@ def main():
         assert st == 200, body
         mode_res = json.loads(body)
         assert mode_res["mode"] == "watch", mode_res
+        assert mode_res["session_id"] == sess["session_id"], mode_res
+        assert mode_res["capability"] == "control", mode_res
+        assert mode_res["mode_version"] == 2, mode_res
         assert mode_res["permission_enforced"] is True, mode_res
         sets = [p for m, p in RECEIVED if m == "stream_set"]
         assert sets and sets[-1]["mode"] == "watch", sets
@@ -549,7 +568,11 @@ def main():
         st, _, body = req("POST", "/admin/api/remote/mode", {
             "session_id": sess["session_id"], "mode": "control"},
             cookie, csrf)
-        assert st == 200 and json.loads(body)["mode"] == "control", body
+        assert st == 200, body
+        mode_res = json.loads(body)
+        assert mode_res["mode"] == "control", mode_res
+        assert mode_res["session_id"] == sess["session_id"], mode_res
+        assert mode_res["mode_version"] == 3, mode_res
         st, _, body = req("POST", "/admin/api/remote/input", {
             "session_id": sess["session_id"], "events": [
                 {"type": "move", "nx": 0.1, "ny": 0.1}]}, cookie, csrf)

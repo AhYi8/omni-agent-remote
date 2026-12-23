@@ -41,7 +41,7 @@ from gateway_remote import (  # noqa: E402,F401
     REMOTE_TIERS, RemoteSessions, choose_remote_channel,
     clean_remote_events, map_remote_coord, normalize_remote_mode,
     remote_path, remote_session_allows_control, remote_session_mode,
-    remote_tier)
+    remote_session_mode_version, remote_tier)
 
 
 def bootstrap(cfg):
