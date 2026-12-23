@@ -102,3 +102,51 @@
 - `gateway.py` 本地改动后执行 `python -m py_compile gateway.py` 校验语法。
 - `agent.ps1` 启动原生推流时会自动校验 `manifest.json` 的 `streamer_sha256` 并热更新 `streamer.exe`。
 - 不要将密钥、密码或临时文件提交进仓库。
+
+## 交接：本地 Agent 暂代 Muse（2026-12-23，煤老板交代）
+
+Muse 额度将尽，本地 Agent 暂接替其工作（网关/客户端/部署发版/审查核验，唯一发版经理）。以下为接手必读，均为已核实事实；与上文冲突时以本节为准。
+
+### 当前状态（2026-12-23）
+- 正式版 **v0.8.12** 已发布（2026-12-23，画质版）：GitHub Release + GHCR `ghcr.io/ahyi8/omni-agent-remote:0.8.12`/`:latest`，匿名拉取验证 200。生产即此版，无待部署改动。
+- 生产组件：gateway 0.8.12、Windows 客户端 0.6.24、Mac/Linux 客户端 0.2.7、Windows streamer 0.1.42、Mac streamer 0.1.42（双架构，固定自签证书，标识 `com.ahyi8.omni.streamer-mac`）、termrtc 0.1.2（Mac 标识 `com.ahyi8.omni.termrtc-mac`）。
+- 入口：https://mcp.21zys.com （后台 /admin，MCP /mcp，清单 /downloads/manifest.json）。网关在野草云 Docker（`/opt/mcp-gateway-docker/`，容器 mcp-gateway + MediaMTX）。
+- 设备：lenovo（家里 Windows，默认设备）、dell（第二台 Windows，仅出站 80/443，UU远程可人工兜底）、yy（Mac）、yecaoyun + tengxunyun（Linux 服务器）、agents（lenovo Docker 容器，Gemini/Dot 工作区）、muse-mine（Muse 自己的 VM）。dot-agent/muse-yy 为离线残留记录，可在后台吊销，无害。
+- 近期已完成并经煤老板实测：网页终端三端 P2P 直连、手机触屏/键盘按钮/悬浮鼠标、桌面端隐藏手机控件、站内细滚动条、HUD 小胶囊+悬浮组件可拖动吸边、全屏键盘锁（Win 组合直达被控端；Win+L、Ctrl+Alt+Del 系统保留截不到）、⚙ 按钮层级修复、Mac 点「桌面文件」权限框冻屏修复、画质攻坚（原画 12M→24M、高清 6M→10M、物理分辨率采集、静止精修、1:1 显示）。
+
+### 分工与派活
+- Antigravity：`streamer/` + 远控前端，攻坚专用（额度少）。经 lenovo 上 agy CLI 无头派活（`agy -p`，单次上限 60 分钟，超时读进度续跑不从零来）；核验 agy-dart 真生效（看真实工具调用），不只看启用状态。
+- DSH：明确问题，`dsh/*` 分支，与 Antigravity 同区时同一时间只派一家。DSH 派活走网关 `dsh` 工具（prompt 已异步，勿改回同步——曾堵死客户端）。
+- Gemini / Dot：agents 容器内 `/workspace-gemini`、`/workspace-dot`，分支 `gemini/*`、`dot/*`，只推分支不合 main 不部署。任务单写各自 `handoff/inbox/`，交付报告在 `handoff/outbox/`，验收后归档 `handoff/done/`；文件名 `YYYYMMDD-HHMM-主题.md`。Dot 交付只推 `dot/*` 分支（git bundle 会触发执行风险拦截）。
+- agents 容器三挂载：`/HOME`（凭据/Rust/gh，HOME=/HOME）、`/workspace-gemini`、`/workspace-dot`；无 `/workspace` 软链，不要重建。宿主机数据在 `D:\ProgramFiles\Docker\Data\<容器名>`。容器发布 40123/udp 给 termrtc，注入 lenovo 局域网候选地址——lenovo 局域网 IP 变了要同步更新。
+- 派活后 **5 分钟查一次**，没进展静默，交付/失败/需用户操作立即报告。并行任务先划边界（同文件不并行改），逐个审查合入。
+
+### 部署与发布规矩
+- 部署前：核对生产版本 + 未合并分支（曾有并行部署覆盖生产事故）。只同步代码文件（保持 CRLF、644），**绝不覆盖生产 `docker-compose.yml` 与 `mediamtx.yml`**。构建复用 ffmpeg 缓存 `--build-arg FFMPEG_ZIP_URL=''`。部署后验证 manifest/healthz/设备在线。
+- **部署供测试 ≠ 正式发布**：先部署、煤老板实测通过并明确说发布，才打 Release + GHCR。让他复测前先查日志确认真走新版本/新路径（曾多次静默走旧路径烧测试轮次），更新好主动通知，不要等他问。
+- 不轻信任何 Agent 报告：独立看 diff、重跑测试、核对 Release 资产 sha256、查实机日志，再下结论。一次调用失败不等于设备离线，换第二条路径核实再报。
+- 测试：Python 9 套 + JS 6~7 套须全绿；`?v=` 缓存版本与 gateway VERSION 自动对齐（测试已改为自动跟随，勿写死）。
+- Mac 签名证书私钥在 GitHub Secrets，**不要删**（丢了要换证 + 所有 Mac 删权限重加）；到期前续期。更新 streamer-mac 保持同一标识，否则 TCC 屏幕录制/辅助功能权限失效。
+
+### 禁区（硬边界）
+- mcp.21zys.com 的证书/站点/反代煤老板自管，**勿碰**（除非他当次明确授权具体改动）。
+- token 明文存储是煤老板决定（state 文件 600），不要改回哈希；token/密码值不入聊天、记忆、日志、仓库。后台管理员密码是煤老板自己的，不要索要、不要提议改。
+- lenovo 旧 SSH 隧道长期保留救急，不要删。只授权 lenovo 本机，不碰家里局域网其他设备。别把云服务器和本地电脑整坏；客户端必须隐藏运行，永不弹空白控制台。
+- 用户配什么快捷键就是什么：不要用替代键（如 Alt+V 代 Win+V），全屏锁键截全部 Win 组合。
+- lenovo 装软件：一步一步先请批（装哪、要什么权限、加不加 PATH/环境变量），主体放 `D:\ProgramFiles`，Rust 项目放 `D:\ProgramFiles\Code\Rust`。他说「教我配置」只教方法不代配。
+- 清理范围：Administrator/ayi 用户目录永不列入清理；只清 D 盘删除后的系统层失效文件；勿动 ProgramData\Lenovo、Package Cache、Winstep、系统 CLSID、Recovery/pagefile。删除逐项批准。
+
+### 未决事项（等煤老板拍板，勿催勿擅自开工）
+- 自动弹键盘（被控端焦点检测 Win UIA / Mac AX）：手动键盘已上线，自动版排队。
+- Windows 睡眠唤醒真机复测：代码已上线，无可供睡眠的 Windows 设备，远程关屏测试方案已提未用。
+- Linux DO 发帖稿更新到新版再发（旧稿 v0.8.7 已过时）。
+- Freefall 是否集成、parallel-mcp 是否引入、dsh-im 改 Muse 专属、本地反控任务投递箱：均未选。
+- dsh-webapi 绑定改回 127.0.0.1：煤老板自己改，改完帮他核验连通。
+- 画质下一步：色彩格式（4:2:0）是剩余大头，攻坚前先报方案。
+
+### 与煤老板沟通
+- 中文，叫他「煤老板」，直接干活少废话；慢任务给 interim 进展，别沉默。
+- 普通用户看的文字（界面/日志/更新日志/发帖）只写大白话，核心功能靠前，不堆术语。
+- 推荐开源工具先实时搜索核实星数/版本，不凭记忆；万星级优先，星少别推；先找成熟参考，不重复造轮子。偏好开源免费本地自托管、少依赖、界面现代、局域网隐私。
+- 方案选择是他的：先给多种可行方案让他选，选完执行不反复。来源写可点击链接、来源名作链接文字。
+- 他质疑「你确定…？」时用实测回答或直说不确定，错了当场更正不辩护。路径/版本先实机确认再说，不猜。
