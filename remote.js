@@ -3,6 +3,8 @@
 // ---- remote desktop: WHEP playback + mouse/keyboard control ----
 let remote = null; // {session_id, pc, queue, timer, ...}
 let remoteMode = 'control'; // 'control' | 'watch'
+let remoteStartSeq = 0;
+let remoteStarting = false;
 let remoteResetTouchState = null;
 const REMOTE_WATCH_SAFE_ACTIONS = new Set(['force_idr', 'check_tcc']);
 function remoteIsWatchMode(){
@@ -37,6 +39,7 @@ let remotePrefs = {
 };
 let remoteKeysLocked = false;
 let remoteKeysLockMode = 'off'; // 'off' | 'full' | 'escape' | 'unsupported' | 'denied'
+let remoteLockEpoch = 0;
 // Physical KeyboardEvent.code list covering all Win/Meta, Ctrl, Alt, Shift combinations,
 // letters, digits, navigation, punctuation, and function keys (no single-key special cases).
 const REMOTE_LOCK_KEYS = Object.freeze([
@@ -108,6 +111,30 @@ async function remoteLockKeys(){
     remoteUnlockKeys();
     return;
   }
+  const epoch = ++remoteLockEpoch;
+  const w = $('remoteWrap');
+  const startedInFs = !!(w && (document.fullscreenElement === w || document.webkitFullscreenElement === w));
+  const isValid = () => {
+    if(epoch !== remoteLockEpoch || remoteIsWatchMode()) return false;
+    if(startedInFs){
+      const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+      if(!w || fsEl !== w) return false;
+    }
+    return true;
+  };
+  const abortLock = (acquired) => {
+    const curFs = document.fullscreenElement || document.webkitFullscreenElement;
+    const stillFs = !w || curFs === w;
+    if(acquired && (remoteIsWatchMode() || !stillFs || !remoteKeysLocked)){
+      try{ if(navigator.keyboard && navigator.keyboard.unlock) navigator.keyboard.unlock(); }catch(_){}
+    }
+    if(remoteIsWatchMode() || epoch === remoteLockEpoch){
+      remoteKeysLocked = false;
+      remoteKeysLockMode = (!navigator.keyboard || typeof navigator.keyboard.lock !== 'function')
+        ? 'unsupported' : 'off';
+      remoteUpdateLockBadge();
+    }
+  };
   if(!navigator.keyboard || typeof navigator.keyboard.lock !== 'function'){
     remoteKeysLocked = false;
     remoteKeysLockMode = 'unsupported';
@@ -116,27 +143,35 @@ async function remoteLockKeys(){
   }
   try{
     await navigator.keyboard.lock(REMOTE_LOCK_KEYS.slice());
+    if(!isValid()){ abortLock(true); return; }
     remoteKeysLocked = true;
     remoteKeysLockMode = 'full';
   }catch(_){
+    if(!isValid()){ abortLock(false); return; }
     try{
       await navigator.keyboard.lock();
+      if(!isValid()){ abortLock(true); return; }
       remoteKeysLocked = true;
       remoteKeysLockMode = 'full';
     }catch(__){
+      if(!isValid()){ abortLock(false); return; }
       try{
         await navigator.keyboard.lock(['Escape']);
+        if(!isValid()){ abortLock(true); return; }
         remoteKeysLocked = false;
         remoteKeysLockMode = 'escape';
       }catch(___){
+        if(!isValid()){ abortLock(false); return; }
         remoteKeysLocked = false;
         remoteKeysLockMode = 'denied';
       }
     }
   }
+  if(!isValid()){ abortLock(remoteKeysLocked); return; }
   remoteUpdateLockBadge();
 }
 function remoteUnlockKeys(){
+  remoteLockEpoch++;
   try{ if(navigator.keyboard && navigator.keyboard.unlock) navigator.keyboard.unlock(); }catch(_){}
   remoteKeysLocked = false;
   remoteKeysLockMode = (!navigator.keyboard || typeof navigator.keyboard.lock !== 'function')
@@ -759,39 +794,60 @@ async function remoteUploadFile(file){
     toast('需要 P2P 直连后才能上传文件'); return;
   }
   if(file.size > 100 * 1024 * 1024){ toast('单文件上限 100 MB'); return; }
-  const dc = remote.p2pDc;
-  const id = Date.now() & 0xfffffff;
+  const cur = remote;
+  const dc = cur.p2pDc;
+  const gen = cur.gen;
   const st = $('ccFileStatus');
-  if(st) st.textContent = '准备上传：' + file.name + '…';
-  dc.send(JSON.stringify({type:'file_up_start', id, name:file.name, size:file.size}));
-  const buf = new Uint8Array(await file.arrayBuffer());
-  const chunkSz = 16384;
-  for(let off = 0; off < buf.length; off += chunkSz){
-    while(dc.bufferedAmount > 2 * 1024 * 1024 && dc.readyState === 'open' && !remoteIsWatchMode()){
-      await new Promise(r=>setTimeout(r, 20));
-    }
+  const canSend = () => {
     if(remoteIsWatchMode()){
       if(st) st.textContent = '上传已取消：已切换为观看模式';
       toast('已切换为观看模式，停止文件上传');
-      return;
+      return false;
     }
-    if(dc.readyState !== 'open'){
+    if(!remote || remote !== cur || remote.gen !== gen ||
+       remote.p2pDc !== dc || dc.readyState !== 'open'){
       if(st) st.textContent = '上传中断：P2P 连接已断开';
       toast('上传中断：连接已断开');
-      return;
+      return false;
     }
+    return true;
+  };
+  if(st) st.textContent = '准备上传：' + file.name + '…';
+  let buf;
+  try{
+    buf = new Uint8Array(await file.arrayBuffer());
+  }catch(_){
+    if(st) st.textContent = '上传失败：读取文件失败';
+    toast('读取文件失败');
+    return;
+  }
+  if(!canSend()) return;
+  const id = Date.now() & 0xfffffff;
+  dc.send(JSON.stringify({type:'file_up_start', id, name:file.name, size:file.size}));
+  const chunkSz = 16384;
+  for(let off = 0; off < buf.length; off += chunkSz){
+    while(dc.bufferedAmount > 2 * 1024 * 1024 && dc.readyState === 'open' &&
+          !remoteIsWatchMode() && remote === cur && remote.gen === gen && remote.p2pDc === dc){
+      await new Promise(r=>setTimeout(r, 20));
+    }
+    if(!canSend()) return;
     const slice = buf.subarray(off, off + chunkSz);
     let bin = '';
     for(let i=0;i<slice.length;i+=4096){
       bin += String.fromCharCode.apply(null, slice.subarray(i, i+4096));
     }
+    if(!canSend()) return;
     dc.send(JSON.stringify({type:'file_up_chunk', id, data:btoa(bin)}));
     if(st){
       const pct = Math.min(100, Math.round(((off + slice.length) * 100) / Math.max(1, buf.length)));
       st.textContent = '正在上传 ' + file.name + '：' + pct + '%';
     }
-    if((off / chunkSz) % 8 === 7) await new Promise(r=>setTimeout(r, 8));
+    if((off / chunkSz) % 8 === 7){
+      await new Promise(r=>setTimeout(r, 8));
+      if(!canSend()) return;
+    }
   }
+  if(!canSend()) return;
   dc.send(JSON.stringify({type:'file_up_end', id}));
 }
 (function(){
@@ -1472,7 +1528,11 @@ async function remoteStart(mode = 'control'){
   const targetMode = (mode === 'watch') ? 'watch' : 'control';
   const host = $('remoteHost').value;
   if(!host){ toast('先选一台电脑'); return; }
-  await remoteStop(true);
+  const attempt = ++remoteStartSeq;
+  const isStale = () => attempt !== remoteStartSeq;
+  await remoteStop(true, {keepAttempt: true});
+  if(isStale()) return;
+  remoteStarting = true;
   remoteMode = targetMode;
   remoteSyncCcUi();
   if(typeof window.remoteSyncMobileUi === 'function') window.remoteSyncMobileUi();
@@ -1483,10 +1543,10 @@ async function remoteStart(mode = 'control'){
   const fmtSpeed = bps => bps>=1048576 ? (bps/1048576).toFixed(1)+' MB/s' : Math.round(bps/1024)+' KB/s';
   let startDone = false;
   const progTimer = setInterval(async ()=>{
-    if(startDone) return;
+    if(startDone || isStale()){ clearInterval(progTimer); return; }
     try{
       const p = await api('/admin/api/remote/progress', {host});
-      if(startDone || !p || !p.phase || p.phase==='idle') return;
+      if(startDone || isStale() || !p || !p.phase || p.phase==='idle') return;
       const ver = p.version ? ' v'+p.version : '';
       const fn = p.file || '推流组件';
       if(p.phase==='downloading'){
@@ -1507,6 +1567,7 @@ async function remoteStart(mode = 'control'){
   let s;
   try{ s = await api('/admin/api/remote/start', {host}); }
   catch(e){
+    if(isStale()) return;
     const msg = String(e && e.message || e);
     if(msg.includes('tcc_screen_recording')){
       remoteTcc.screen = false;
@@ -1524,7 +1585,18 @@ async function remoteStart(mode = 'control'){
     if(typeof window.remoteSyncMobileUi === 'function') window.remoteSyncMobileUi();
     return;
   }
-  finally{ startDone = true; clearInterval(progTimer); }
+  finally{
+    startDone = true;
+    clearInterval(progTimer);
+    if(!isStale()) remoteStarting = false;
+  }
+  if(isStale()){
+    // 本次启动已被断开或更新的启动取代，清理服务端已建会话，不触碰当前状态
+    if(s && s.session_id){
+      api('/admin/api/remote/stop', {session_id: s.session_id}).catch(()=>{});
+    }
+    return;
+  }
   if(remoteIsMacHost()){
     remoteTcc.screen = true;
     remoteRenderTccUi();
@@ -1534,30 +1606,33 @@ async function remoteStart(mode = 'control'){
     ' · '+remoteTierTxt(s)+
     (s.encoder?' · 编码 '+remoteEncoderTxt(s.encoder):'')+
     (s.real_w?' · 屏幕 '+s.real_w+'×'+s.real_h:'');
-  remote = {session_id:s.session_id, pc:null, queue:[], timer:null,
-            mode: remoteMode,
-            heldKeys: new Set(), heldButtons: new Map(), comboTimers: new Set(),
-            real_w:s.real_w, real_h:s.real_h, tier:s.tier,
-            fps:s.fps, bitrate_kbps:s.bitrate_kbps,
-            stream_w:s.stream_w, stream_h:s.stream_h,
-            whep_url:s.whep_url, view_user:s.view_user,
-            view_key:s.view_key, chanTxt, gen:Date.now(),
-            reconnecting:false, lastReconnect:0, autoQos:true,
-            lastFrameAt:0, lastVideoTime:-1,
-            p2pPc:null, p2pDc:null, p2pActive:false, p2pStream:null,
-            statusTimer:null, stallTimer:null, reconnectTimer:null};
+  remoteMode = targetMode;
+  const cur = {session_id:s.session_id, pc:null, queue:[], releaseQueue:[],
+               timer:null, flushing:false, flushPromise:null,
+               mode: targetMode,
+               heldKeys: new Set(), heldButtons: new Map(), comboTimers: new Set(),
+               real_w:s.real_w, real_h:s.real_h, tier:s.tier,
+               fps:s.fps, bitrate_kbps:s.bitrate_kbps,
+               stream_w:s.stream_w, stream_h:s.stream_h,
+               whep_url:s.whep_url, view_user:s.view_user,
+               view_key:s.view_key, chanTxt, gen:attempt,
+               reconnecting:false, lastReconnect:0, autoQos:true,
+               lastFrameAt:0, lastVideoTime:-1,
+               p2pPc:null, p2pDc:null, p2pActive:false, p2pStream:null,
+               statusTimer:null, stallTimer:null, reconnectTimer:null};
+  remote = cur;
   remoteSyncCcUi();
   if(typeof window.remoteSyncMobileUi === 'function') window.remoteSyncMobileUi();
   await remoteConnectWhep('');
-  if(!remote) return;
+  if(isStale() || remote !== cur) return;
   remoteTryP2p();
   const v = $('remoteVideo');
   if(v) v.focus();
   remoteHudUpdate();
-  remoteWatchVideoFrames(remote, v);
-  remote.stallTimer = setInterval(()=>{ remoteWatchStall();
+  remoteWatchVideoFrames(cur, v);
+  cur.stallTimer = setInterval(()=>{ remoteWatchStall();
     remoteCheckLag(); }, 1000);
-  remote.statusTimer = setInterval(async ()=>{
+  cur.statusTimer = setInterval(async ()=>{
     const cur = remote;
     if(!cur) return;
     const epoch = cur.feedbackEpoch;
@@ -1781,58 +1856,76 @@ async function remoteTryP2p(){
   }
 }
 function remoteReleaseHeldKeys(){
-  if(!remote || remoteIsWatchMode() || !remote.heldKeys || !remote.heldKeys.size) return;
-  const keys = Array.from(remote.heldKeys);
-  remote.heldKeys.clear();
-  for(const k of keys) remoteQueue({type:'key_up', key:k});
-  remoteFlush();
+  remoteReleaseActiveInputs({unlockKeys: false, closeKeyboard: false});
 }
-function remoteReleaseActiveInputs(){
-  if(!remote) return;
-  if(remote.comboTimers && remote.comboTimers.size){
-    for(const tid of remote.comboTimers) clearTimeout(tid);
-    remote.comboTimers.clear();
+function remoteReleaseActiveInputs(opts = {}){
+  const unlockKeys = opts.unlockKeys !== false;
+  const closeKeyboard = opts.closeKeyboard !== false;
+  const cur = remote;
+  if(!cur){
+    if(typeof remoteResetTouchState === 'function') remoteResetTouchState(false);
+    if(closeKeyboard && typeof remoteCloseKeyboard === 'function') remoteCloseKeyboard();
+    if(unlockKeys) remoteUnlockKeys();
+    return;
   }
-  clearTimeout(remote.timer);
-  remote.timer = null;
-  if(Array.isArray(remote.queue)) remote.queue.length = 0;
+  if(remoteIsWatchMode()){
+    // 观看模式下只做本地清理，绝不外发任何控制或释放事件
+    if(typeof remoteResetTouchState === 'function') remoteResetTouchState(false);
+    if(closeKeyboard && typeof remoteCloseKeyboard === 'function') remoteCloseKeyboard();
+    if(unlockKeys) remoteUnlockKeys();
+    return;
+  }
+  if(cur.comboTimers && cur.comboTimers.size){
+    for(const tid of cur.comboTimers) clearTimeout(tid);
+    cur.comboTimers.clear();
+  }
+  clearTimeout(cur.timer);
+  cur.timer = null;
+  const releases = [];
+  // 保留队列里已排队的 key_up / up 释放事件，丢弃尚未发出的普通输入（move/down/key_down/wheel/text）
+  if(Array.isArray(cur.queue) && cur.queue.length){
+    for(const ev of cur.queue){
+      if(ev && (ev.type === 'key_up' || ev.type === 'up')){
+        releases.push(ev);
+      }
+    }
+    cur.queue.length = 0;
+  }
   if(typeof remoteResetTouchState === 'function'){
-    remoteResetTouchState(true);
+    const touchRelease = remoteResetTouchState(true);
+    if(touchRelease) releases.push(touchRelease);
   }
-  if(remote.heldKeys && remote.heldKeys.size){
-    const keys = Array.from(remote.heldKeys);
-    remote.heldKeys.clear();
-    for(const k of keys) remoteQueue({type:'key_up', key:k});
+  if(cur.heldKeys && cur.heldKeys.size){
+    const keys = Array.from(cur.heldKeys);
+    cur.heldKeys.clear();
+    for(const k of keys) releases.push({type:'key_up', key:k});
   }
-  if(remote.heldButtons && remote.heldButtons.size){
-    const btns = Array.from(remote.heldButtons.entries());
-    remote.heldButtons.clear();
+  if(cur.heldButtons && cur.heldButtons.size){
+    const btns = Array.from(cur.heldButtons.entries());
+    cur.heldButtons.clear();
     for(const [button, pt] of btns){
-      remoteQueue({type:'up', button, nx: pt.nx, ny: pt.ny});
+      releases.push({type:'up', button, nx: pt.nx, ny: pt.ny});
     }
   }
-  remoteFlush();
-  // 若 HTTP fallback 正在传输中导致队列未立即排空，补发一次释放事件避免远端卡键
-  if(remote.queue && remote.queue.length){
-    const leftover = remote.queue.splice(0, remote.queue.length);
-    if(remote.p2pActive && remote.p2pDc && remote.p2pDc.readyState === 'open' &&
-       remote.real_w && remote.real_h){
-      try{
-        remote.p2pDc.send(JSON.stringify(
-          remoteMapEventsForP2p(leftover, remote.real_w, remote.real_h)));
-      }catch(_){}
-    }else{
-      api('/admin/api/remote/input', {session_id: remote.session_id, events: leftover}).catch(()=>{});
-    }
+  if(releases.length){
+    if(!Array.isArray(cur.releaseQueue)) cur.releaseQueue = [];
+    cur.releaseQueue.push(...releases);
+    remoteFlush();
   }
-  if(typeof remoteCloseKeyboard === 'function') remoteCloseKeyboard();
-  remoteUnlockKeys();
+  if(closeKeyboard && typeof remoteCloseKeyboard === 'function') remoteCloseKeyboard();
+  if(unlockKeys) remoteUnlockKeys();
 }
-async function remoteStop(notify=true){
+async function remoteStop(notify=true, opts = {}){
+  if(!opts || !opts.keepAttempt) remoteStartSeq++;
+  const wasStarting = remoteStarting;
+  if(!opts || !opts.keepAttempt) remoteStarting = false;
   if(!remote){
+    if(typeof remoteResetTouchState === 'function') remoteResetTouchState(false);
+    remoteUnlockKeys();
     remoteMode = 'control';
     remoteSyncCcUi();
     if(typeof window.remoteSyncMobileUi === 'function') window.remoteSyncMobileUi();
+    if(notify && wasStarting && (!opts || !opts.keepAttempt)) remoteStatus('已断开');
     return;
   }
   if(remoteIsWatchMode()){
@@ -1899,28 +1992,45 @@ function remoteMapEventsForP2p(events, rw, rh){
   });
 }
 async function remoteFlush(){
-  if(!remote || remote.flushing || remoteIsWatchMode()) return;
-  clearTimeout(remote.timer); remote.timer = null;
-  const events = remote.queue.splice(0, remote.queue.length);
+  const cur = remote;
+  if(!cur || cur.flushing) return cur && cur.flushPromise;
+  clearTimeout(cur.timer); cur.timer = null;
+  // 观看模式下只允许排空切入前登记的安全释放队列，绝不发送普通输入队列
+  const allowNormal = !remoteIsWatchMode();
+  const events = [];
+  if(Array.isArray(cur.releaseQueue) && cur.releaseQueue.length){
+    events.push(...cur.releaseQueue.splice(0, cur.releaseQueue.length));
+  }
+  if(allowNormal && Array.isArray(cur.queue) && cur.queue.length){
+    events.push(...cur.queue.splice(0, cur.queue.length));
+  }
   if(!events.length) return;
-  if(remote.p2pActive && remote.p2pDc && remote.p2pDc.readyState==='open' &&
-     remote.real_w && remote.real_h){
+  if(cur.p2pActive && cur.p2pDc && cur.p2pDc.readyState==='open' &&
+     cur.real_w && cur.real_h){
     try{
-      remote.p2pDc.send(JSON.stringify(
-        remoteMapEventsForP2p(events, remote.real_w, remote.real_h)));
+      cur.p2pDc.send(JSON.stringify(
+        remoteMapEventsForP2p(events, cur.real_w, cur.real_h)));
       return;
     }catch(e){}
   }
-  remote.flushing = true;
-  try{ await api('/admin/api/remote/input',
-    {session_id:remote.session_id, events}); }
-  catch(e){ remoteStatus('操控失败：'+e.message); }
-  finally{
-    if(remote){
-      remote.flushing = false;
-      if(remote.queue.length && !remoteIsWatchMode()) remoteFlush();
+  cur.flushing = true;
+  const p = (async ()=>{
+    try{
+      await api('/admin/api/remote/input', {session_id:cur.session_id, events});
+    }catch(e){
+      if(remote === cur && !remoteIsWatchMode()) remoteStatus('操控失败：'+(e && e.message || e));
+    }finally{
+      cur.flushing = false;
+      if(cur.flushPromise === p) cur.flushPromise = null;
+      if(remote === cur){
+        const hasRelease = Array.isArray(cur.releaseQueue) && cur.releaseQueue.length > 0;
+        const hasNormal = !remoteIsWatchMode() && Array.isArray(cur.queue) && cur.queue.length > 0;
+        if(hasRelease || hasNormal) remoteFlush();
+      }
     }
-  }
+  })();
+  cur.flushPromise = p;
+  return p;
 }
 let remoteView = {scale: 1, tx: 0, ty: 0};
 function remoteApplyView(){
@@ -2051,14 +2161,15 @@ function remoteNorm(e){
   }
   remoteResetTouchState = function(releaseDrag){
     clearLongPress();
+    let releaseEv = null;
     if(releaseDrag && remote && touchState.mode === 'drag'){
       const pt = remoteNorm({clientX: touchState.lastX, clientY: touchState.lastY});
       if(remote.heldButtons) remote.heldButtons.delete('left');
-      remoteQueue({type:'move', ...pt});
-      remoteQueue({type:'up', button:'left', ...pt});
+      releaseEv = {type:'up', button:'left', ...pt};
     }
     touchState.mode = 'idle';
     touchState.pinchActive = false;
+    return releaseEv;
   };
   function touchDist(t1, t2){
     const dx = t2.clientX - t1.clientX, dy = t2.clientY - t1.clientY;

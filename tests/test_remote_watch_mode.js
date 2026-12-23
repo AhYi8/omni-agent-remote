@@ -232,6 +232,10 @@ function makeHarness(opts = {}) {
 
   let sessionSeq = 0;
   let startShouldFail = false;
+  let apiHook = null;
+  let kbLockHook = null;
+  const intervals = new Map();
+  let nextIntervalId = 1;
 
   const sandbox = {
     console, Math, Date, JSON, Set, Map, Promise, Number, Object, Array, String,
@@ -244,8 +248,12 @@ function makeHarness(opts = {}) {
       return id;
     },
     clearTimeout(id) { timers.delete(id); },
-    setInterval: () => 0,
-    clearInterval: () => {},
+    setInterval(fn, ms) {
+      const id = nextIntervalId++;
+      intervals.set(id, { fn, ms });
+      return id;
+    },
+    clearInterval(id) { intervals.delete(id); },
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     navigator: {
       maxTouchPoints: opts.mobile ? 5 : 0,
@@ -255,7 +263,10 @@ function makeHarness(opts = {}) {
         writeText: async () => {},
       },
       keyboard: {
-        lock: async list => { kbCalls.push({ type: 'lock', list }); },
+        lock: async list => {
+          kbCalls.push({ type: 'lock', list });
+          if (kbLockHook) return await kbLockHook(list);
+        },
         unlock: () => { kbCalls.push({ type: 'unlock' }); },
       },
     },
@@ -296,6 +307,10 @@ function makeHarness(opts = {}) {
     toast: msg => toasts.push(msg),
     api: async (url, body) => {
       apiCalls.push({ url, body });
+      if (apiHook) {
+        const res = apiHook(url, body);
+        if (res !== undefined) return await res;
+      }
       if (url === '/admin/api/remote/start') {
         if (startShouldFail) throw new Error('boom');
         sessionSeq++;
@@ -374,14 +389,18 @@ function makeHarness(opts = {}) {
   }
 
   return {
-    ctx, sandbox, els, doc, toasts, apiCalls, dcSent, kbCalls, downloads,
+    ctx, sandbox, els, doc, toasts, apiCalls, dcSent, kbCalls, downloads, intervals,
     advance, dispatchWin, clearLogs, parsedDc, inputApiCalls,
     getConfirmCalls: () => confirmCalls,
     getFetchCalls: () => fetchCalls,
+    resetFetchCalls: () => { fetchCalls = 0; },
     setStartShouldFail: v => { startShouldFail = v; },
+    setApiHook: fn => { apiHook = fn; },
+    setKbLockHook: fn => { kbLockHook = fn; },
     getRemote: () => vm.runInContext('remote', ctx),
     getMode: () => vm.runInContext('remoteGetMode()', ctx),
     isWatch: () => vm.runInContext('remoteIsWatchMode()', ctx),
+    isKeysLocked: () => vm.runInContext('remoteKeysLocked', ctx),
   };
 }
 
@@ -703,7 +722,7 @@ async function main() {
     assert.equal(h.els.remoteWrap.classList.contains('is-watch-mode'), false);
   }
 
-  // 6. Wire onclick attributes from admin.html + HTTP fallback in-flight release safety
+  // 6. Wire onclick attributes from admin.html + serialized HTTP fallback in-flight release
   {
     const getOnclick = id => {
       const m = adminHtml.match(new RegExp(`id="${id}"[^>]*onclick="([^"]+)"`));
@@ -722,33 +741,51 @@ async function main() {
     assert.equal(h.getMode(), 'control');
     assert.equal(h.els.ccModeControlBtn.classList.contains('active'), true);
 
-    // Simulate HTTP fallback with in-flight flush while holding a key & mouse button
+    // Simulate HTTP fallback with a real deferred in-flight flush while holding a key & mouse button
     const cur = h.getRemote();
     cur.p2pActive = false;
     cur.p2pDc = null;
-    cur.flushing = true;
-    cur.heldKeys.add('Shift');
-    cur.heldButtons.set('left', { nx: 0.5, ny: 0.5 });
+    const pending = [];
+    h.setApiHook(url => {
+      if (url === '/admin/api/remote/input') {
+        let resolve, reject;
+        const p = new Promise((res, rej) => { resolve = res; reject = rej; });
+        pending.push({ resolve, reject });
+        return p;
+      }
+    });
     h.clearLogs();
+    h.advance(600);
+    h.els.remoteVideo.dispatch('mousedown', { button: 0, clientX: 400, clientY: 300 });
+    h.dispatchWin('keydown', { code: 'ShiftLeft', key: 'Shift' });
+    assert.equal(h.inputApiCalls().length, 1, 'mousedown should trigger initial HTTP flush');
 
-    // Click #ccModeWatchBtn onclick handler from admin.html
+    // Click #ccModeWatchBtn onclick handler from admin.html while req #1 is still in flight
     vm.runInContext(getOnclick('ccModeWatchBtn'), h.ctx);
     assert.equal(h.getMode(), 'watch');
     assert.equal(h.els.ccModeWatchBtn.classList.contains('active'), true);
-    const httpInputs = h.inputApiCalls();
-    assert.equal(httpInputs.length, 1, 'must flush release events over HTTP even when flushing=true');
-    const releasedEvs = httpInputs[0].body.events;
+    // Must NOT fire concurrent req #2 while req #1 is still pending
+    assert.equal(h.inputApiCalls().length, 1, 'no concurrent HTTP release request while first flush is in flight');
+
+    // Resolve req #1 -> req #2 fires in strict order with both Shift key_up and left up
+    pending[0].resolve({ ok: true });
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+    assert.equal(h.inputApiCalls().length, 2, 'release batch should flush right after in-flight request settles');
+    const releasedEvs = h.inputApiCalls()[1].body.events;
     assert.ok(releasedEvs.some(e => e.type === 'key_up' && e.key === 'Shift'));
     assert.ok(releasedEvs.some(e => e.type === 'up' && e.button === 'left'));
+    pending[1].resolve({ ok: true });
+    await new Promise(r => setImmediate(r));
 
     // Further HTTP input in watch mode must be blocked
     h.clearLogs();
-    cur.flushing = false;
     h.sandbox.remoteQueue({ type: 'key_down', key: 'x' });
     h.sandbox.remoteFlush();
     assert.equal(h.inputApiCalls().length, 0);
 
     // Click #remoteStartBtn onclick handler from admin.html -> reconnects in control mode
+    h.setApiHook(null);
     await vm.runInContext(getOnclick('remoteStartBtn'), h.ctx);
     await new Promise(r => setImmediate(r));
     assert.equal(h.getMode(), 'control');
@@ -827,6 +864,464 @@ async function main() {
       'file_list should resume after switching back to control mode');
     assert.ok(sent.some(m => m.type === 'file_down_req' && m.dir === 'downloads' && m.name === 'report.pdf'),
       'file_down_req should resume after switching back to control mode');
+  }
+
+  // 9. P1-1: HTTP fallback serialized release (queued key_up/up, held mousedown, touch drag, first-req failure, disconnect isolation, resume)
+  {
+    const makeDeferred = () => {
+      let resolve, reject;
+      const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+      return { promise, resolve, reject };
+    };
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+    };
+
+    // 9a: key_down flushed in flight, key_up queued (heldKeys now empty) -> switch watch -> no concurrent req; req #2 carries key_up
+    {
+      const h = makeHarness();
+      await h.sandbox.remoteStart('control');
+      await flushMicrotasks();
+      const cur = h.getRemote();
+      cur.p2pActive = false; cur.p2pDc = null;
+      const defs = [];
+      h.setApiHook(url => {
+        if (url === '/admin/api/remote/input') {
+          const d = makeDeferred(); defs.push(d); return d.promise;
+        }
+      });
+      h.clearLogs();
+
+      h.dispatchWin('keydown', { code: 'KeyA', key: 'a' });
+      h.advance(20); // triggers first HTTP flush for key_down('a')
+      assert.equal(h.inputApiCalls().length, 1);
+      assert.deepEqual(JSON.parse(JSON.stringify(h.inputApiCalls()[0].body.events)), [{ type: 'key_down', key: 'a' }]);
+
+      // User releases 'a' while req #1 is still in flight -> heldKeys is cleared, key_up sits in queue
+      h.dispatchWin('keyup', { code: 'KeyA', key: 'a' });
+      assert.equal(cur.heldKeys.size, 0);
+      assert.equal(h.inputApiCalls().length, 1, 'no concurrent HTTP request during in-flight flush');
+
+      // Switch to watch mode while req #1 is still in flight
+      h.sandbox.remoteSetMode('watch');
+      assert.equal(h.inputApiCalls().length, 1, 'switching to watch must not launch concurrent HTTP request');
+
+      // Resolve req #1 -> req #2 fires in order with queued key_up('a')
+      defs[0].resolve({ ok: true });
+      await flushMicrotasks();
+      assert.equal(h.inputApiCalls().length, 2);
+      assert.deepEqual(JSON.parse(JSON.stringify(h.inputApiCalls()[1].body.events)), [{ type: 'key_up', key: 'a' }]);
+      defs[1].resolve({ ok: true });
+      await flushMicrotasks();
+
+      // Steady watch mode emits nothing further; switching back to control resumes flush
+      h.dispatchWin('keydown', { code: 'KeyB', key: 'b' });
+      h.advance(50);
+      assert.equal(h.inputApiCalls().length, 2);
+      h.sandbox.remoteSetMode('control');
+      h.dispatchWin('keydown', { code: 'KeyC', key: 'c' });
+      h.advance(20);
+      assert.equal(h.inputApiCalls().length, 3);
+      assert.deepEqual(JSON.parse(JSON.stringify(h.inputApiCalls()[2].body.events)), [{ type: 'key_down', key: 'c' }]);
+      defs[2].resolve({ ok: true });
+      await flushMicrotasks();
+    }
+
+    // 9b: mousedown flushed in flight -> switch watch -> req #2 releases up; + queued down/up while in flight preserves up
+    {
+      const h = makeHarness();
+      await h.sandbox.remoteStart('control');
+      await flushMicrotasks();
+      const cur = h.getRemote();
+      cur.p2pActive = false; cur.p2pDc = null;
+      const defs = [];
+      h.setApiHook(url => {
+        if (url === '/admin/api/remote/input') {
+          const d = makeDeferred(); defs.push(d); return d.promise;
+        }
+      });
+      h.clearLogs();
+      h.advance(600);
+
+      // Flush right mousedown immediately (req #1 in flight)
+      h.els.remoteVideo.dispatch('mousedown', { button: 2, clientX: 200, clientY: 200 });
+      assert.equal(h.inputApiCalls().length, 1);
+      assert.equal(h.inputApiCalls()[0].body.events[0].type, 'down');
+      assert.equal(h.inputApiCalls()[0].body.events[0].button, 'right');
+
+      // While req #1 is in flight, left down+up are both queued
+      h.els.remoteVideo.dispatch('mousedown', { button: 0, clientX: 250, clientY: 250 });
+      h.dispatchWin('mouseup', { button: 0, clientX: 250, clientY: 250 });
+      assert.equal(h.inputApiCalls().length, 1);
+
+      h.sandbox.remoteSetMode('watch');
+      assert.equal(h.inputApiCalls().length, 1);
+      defs[0].resolve({ ok: true });
+      await flushMicrotasks();
+      assert.equal(h.inputApiCalls().length, 2);
+      const evs = h.inputApiCalls()[1].body.events;
+      assert.ok(evs.some(e => e.type === 'up' && e.button === 'left'), 'queued up(left) must not be lost');
+      assert.ok(evs.some(e => e.type === 'up' && e.button === 'right'), 'held right button must be released');
+      assert.equal(evs.some(e => e.type === 'down'), false, 'unsent down must not leak after switching to watch');
+      defs[1].resolve({ ok: true });
+      await flushMicrotasks();
+    }
+
+    // 9c: touch drag release merged in order after in-flight req #1, even if req #1 REJECTS
+    {
+      const h = makeHarness();
+      await h.sandbox.remoteStart('control');
+      await flushMicrotasks();
+      const cur = h.getRemote();
+      cur.p2pActive = false; cur.p2pDc = null;
+      const defs = [];
+      h.setApiHook(url => {
+        if (url === '/admin/api/remote/input') {
+          const d = makeDeferred(); defs.push(d); return d.promise;
+        }
+      });
+      h.clearLogs();
+
+      // Start touch drag -> emits move + down(left) as req #1 (in flight)
+      h.els.remoteVideo.dispatch('touchstart', { touches: [{ clientX: 100, clientY: 200 }] });
+      h.advance(20);
+      h.els.remoteVideo.dispatch('touchmove', { touches: [{ clientX: 160, clientY: 200 }] });
+      assert.equal(h.inputApiCalls().length, 1);
+
+      h.sandbox.remoteSetMode('watch');
+      assert.equal(h.inputApiCalls().length, 1);
+
+      // Reject req #1 -> req #2 MUST still fire to release touch drag up(left)
+      defs[0].reject(new Error('network blip'));
+      await flushMicrotasks();
+      assert.equal(h.inputApiCalls().length, 2, 'must still send release batch after first request fails');
+      const evs = h.inputApiCalls()[1].body.events;
+      assert.ok(evs.some(e => e.type === 'up' && e.button === 'left'), 'touch drag release up(left) sent in order');
+      defs[1].resolve({ ok: true });
+      await flushMicrotasks();
+    }
+
+    // 9d: if disconnected while req #1 is in flight, settling req #1 must NOT send to old session
+    {
+      const h = makeHarness();
+      await h.sandbox.remoteStart('control');
+      await flushMicrotasks();
+      const cur = h.getRemote();
+      cur.p2pActive = false; cur.p2pDc = null;
+      const defs = [];
+      h.setApiHook(url => {
+        if (url === '/admin/api/remote/input') {
+          const d = makeDeferred(); defs.push(d); return d.promise;
+        }
+      });
+      h.clearLogs();
+      h.advance(600);
+      h.els.remoteVideo.dispatch('mousedown', { button: 0, clientX: 100, clientY: 100 });
+      assert.equal(h.inputApiCalls().length, 1);
+      h.sandbox.remoteSetMode('watch');
+      await h.sandbox.remoteStop(true);
+      defs[0].resolve({ ok: true });
+      await flushMicrotasks();
+      assert.equal(h.inputApiCalls().length, 1, 'must not send release events to disconnected old session');
+    }
+  }
+
+  // 10. P1-2: remoteUploadFile checks mode/session after every await (arrayBuffer & final 8ms throttle)
+  {
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+    };
+
+    // 10a: switch to watch while file.arrayBuffer() is pending -> ZERO DC frames (no file_up_start)
+    {
+      const h = makeHarness();
+      await h.sandbox.remoteStart('control');
+      await flushMicrotasks();
+      h.clearLogs();
+
+      let resolveBuf;
+      const fakeFile = {
+        name: 'doc.bin',
+        size: 1024,
+        arrayBuffer: () => new Promise(res => { resolveBuf = res; }),
+      };
+      const upPromise = h.sandbox.remoteUploadFile(fakeFile);
+      assert.equal(h.dcSent.length, 0, 'file_up_start must not be sent before arrayBuffer resolves');
+
+      h.sandbox.remoteSetMode('watch');
+      resolveBuf(new Uint8Array(1024).buffer);
+      await upPromise;
+      assert.equal(h.dcSent.length, 0, 'switching to watch during arrayBuffer must emit zero DC frames');
+      assert.match(h.els.ccFileStatus.textContent, /观看模式/);
+    }
+
+    // 10b: 8-chunk (128 KiB) file hits 8ms throttle on final chunk -> switch watch during throttle -> no file_up_end
+    {
+      const h = makeHarness();
+      await h.sandbox.remoteStart('control');
+      await flushMicrotasks();
+      h.clearLogs();
+
+      const size = 16384 * 8;
+      const fakeFile = {
+        name: 'eight-chunks.bin',
+        size,
+        arrayBuffer: async () => new Uint8Array(size).buffer,
+      };
+      const upPromise = h.sandbox.remoteUploadFile(fakeFile);
+      await flushMicrotasks();
+      // 1 start + 8 chunks sent; currently paused inside the 8ms throttle before file_up_end
+      const beforeSwitch = h.parsedDc();
+      assert.equal(beforeSwitch[0].type, 'file_up_start');
+      assert.equal(beforeSwitch.filter(m => m.type === 'file_up_chunk').length, 8);
+      assert.equal(beforeSwitch.some(m => m.type === 'file_up_end'), false);
+
+      // Switch to watch during the final 8ms throttle, then advance timers
+      h.sandbox.remoteSetMode('watch');
+      h.clearLogs();
+      h.advance(50);
+      await upPromise;
+      assert.equal(h.dcSent.length, 0, 'must not send file_up_end or any frame after switching to watch during throttle');
+      assert.match(h.els.ccFileStatus.textContent, /观看模式/);
+
+      // Switch back to control -> new upload completes normally with file_up_end
+      h.sandbox.remoteSetMode('control');
+      h.clearLogs();
+      const smallFile = {
+        name: 'ok.txt',
+        size: 16,
+        arrayBuffer: async () => new Uint8Array(16).buffer,
+      };
+      await h.sandbox.remoteUploadFile(smallFile);
+      const types = h.parsedDc().map(m => m.type);
+      assert.deepEqual(types, ['file_up_start', 'file_up_chunk', 'file_up_end']);
+    }
+  }
+
+  // 11. P1-3: deferred remoteStart cancelled by remoteStop or superseded by newer remoteStart
+  {
+    const makeDeferred = () => {
+      let resolve, reject;
+      const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+      return { promise, resolve, reject };
+    };
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+    };
+    const mkStartPayload = sid => ({
+      session_id: sid, real_w: 1920, real_h: 1080, tier: 0, fps: 30,
+      bitrate_kbps: 4000, stream_w: 1920, stream_h: 1080,
+      whep_url: 'http://example/whep', view_user: 'u', view_key: 'k', channel: 'direct',
+    });
+
+    // 11a: watch start pending -> user clicks remoteStop() -> mode resets to control; late response stays null, no WHEP/P2P, stale session cleaned up
+    {
+      const h = makeHarness();
+      const dStart = makeDeferred();
+      h.setApiHook(url => {
+        if (url === '/admin/api/remote/start') return dStart.promise;
+      });
+      h.resetFetchCalls();
+
+      const startP = h.sandbox.remoteStart('watch');
+      await flushMicrotasks();
+      assert.equal(h.getMode(), 'watch');
+      assert.equal(h.getRemote(), null);
+
+      // User clicks Disconnect while /remote/start is still pending
+      await h.sandbox.remoteStop(true);
+      assert.equal(h.getMode(), 'control');
+      assert.equal(h.getRemote(), null);
+      assert.equal(h.els.ccModeControlBtn.classList.contains('active'), true);
+
+      // Late start response arrives -> must NOT attach remote, must NOT start WHEP/P2P, must clean up stale session
+      dStart.resolve(mkStartPayload('sess-stale-1'));
+      await startP;
+      await flushMicrotasks();
+      assert.equal(h.getRemote(), null, 'late start response must not populate remote after disconnect');
+      assert.equal(h.getMode(), 'control');
+      assert.equal(h.getFetchCalls(), 0, 'cancelled start must not connect WHEP');
+      assert.equal(h.apiCalls.some(c => c.url === '/admin/api/remote/webrtc_offer'), false, 'cancelled start must not connect P2P');
+      assert.ok(h.apiCalls.some(c => c.url === '/admin/api/remote/stop' && c.body.session_id === 'sess-stale-1'),
+        'stale server session must be stopped best-effort');
+      assert.equal(h.intervals.size, 0, 'progress timer must be cleared');
+    }
+
+    // 11b: two overlapping starts (watch then control) -> late first response is cleaned up without touching second session
+    {
+      const h = makeHarness();
+      const startDefs = [];
+      h.setApiHook(url => {
+        if (url === '/admin/api/remote/start') {
+          const d = makeDeferred(); startDefs.push(d); return d.promise;
+        }
+      });
+
+      const p1 = h.sandbox.remoteStart('watch');
+      await flushMicrotasks();
+      const p2 = h.sandbox.remoteStart('control');
+      await flushMicrotasks();
+      assert.equal(startDefs.length, 2);
+
+      // Second start resolves first
+      startDefs[1].resolve(mkStartPayload('sess-new'));
+      await p2;
+      await flushMicrotasks();
+      assert.equal(h.getRemote().session_id, 'sess-new');
+      assert.equal(h.getMode(), 'control');
+
+      // First (stale) start resolves late -> cleans up sess-old only, never touches sess-new
+      startDefs[0].resolve(mkStartPayload('sess-old'));
+      await p1;
+      await flushMicrotasks();
+      assert.equal(h.getRemote().session_id, 'sess-new', 'late stale start must not overwrite active session');
+      assert.equal(h.getMode(), 'control');
+      assert.ok(h.apiCalls.some(c => c.url === '/admin/api/remote/stop' && c.body.session_id === 'sess-old'),
+        'superseded session must be cleaned up');
+      assert.equal(h.apiCalls.some(c => c.url === '/admin/api/remote/stop' && c.body.session_id === 'sess-new'), false,
+        'active session must NOT be stopped');
+    }
+  }
+
+  // 12. P1-4: fullscreen keyboard lock epoch prevents late reject fallback or late resolve from re-locking in watch mode
+  {
+    const makeDeferred = () => {
+      let resolve, reject;
+      const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+      return { promise, resolve, reject };
+    };
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+    };
+
+    // 12a: first lock(list) pending -> switch watch -> first lock rejects -> NO fallback lock() calls
+    {
+      const h = makeHarness();
+      await h.sandbox.remoteStart('control');
+      await flushMicrotasks();
+      const d1 = makeDeferred();
+      h.setKbLockHook(() => d1.promise);
+      h.clearLogs();
+
+      h.doc.fullscreenElement = h.els.remoteWrap;
+      h.doc.dispatch('fullscreenchange');
+      assert.equal(h.kbCalls.filter(c => c.type === 'lock').length, 1);
+
+      // Switch to watch while first lock(list) is still pending
+      h.sandbox.remoteSetMode('watch');
+      assert.equal(h.getMode(), 'watch');
+      assert.equal(h.isKeysLocked(), false);
+
+      // First lock rejects -> must NOT invoke fallback lock() or lock(['Escape'])
+      d1.reject(new Error('first lock failed'));
+      await flushMicrotasks();
+      assert.equal(h.kbCalls.filter(c => c.type === 'lock').length, 1, 'no fallback lock() allowed after switching to watch');
+      assert.equal(h.getMode(), 'watch');
+      assert.equal(h.isKeysLocked(), false);
+      assert.equal(h.els.ccLockBadge.textContent, '观看模式');
+    }
+
+    // 12b: first lock(list) pending -> switch watch -> first lock resolves late -> unlocks & never marks locked; switch back to control re-locks
+    {
+      const h = makeHarness();
+      await h.sandbox.remoteStart('control');
+      await flushMicrotasks();
+      const d1 = makeDeferred();
+      let useDeferred = true;
+      h.setKbLockHook(() => useDeferred ? d1.promise : Promise.resolve());
+      h.clearLogs();
+
+      h.doc.fullscreenElement = h.els.remoteWrap;
+      h.doc.dispatch('fullscreenchange');
+      assert.equal(h.kbCalls.filter(c => c.type === 'lock').length, 1);
+
+      h.sandbox.remoteSetMode('watch');
+      const unlocksBefore = h.kbCalls.filter(c => c.type === 'unlock').length;
+      d1.resolve();
+      await flushMicrotasks();
+      assert.equal(h.isKeysLocked(), false, 'late lock resolve must not mark keys locked in watch mode');
+      assert.equal(h.els.ccLockBadge.textContent, '观看模式');
+      assert.ok(h.kbCalls.filter(c => c.type === 'unlock').length > unlocksBefore,
+        'late lock resolve in watch mode must unlock immediately');
+
+      // Switch back to control while still fullscreen -> cleanly re-locks
+      useDeferred = false;
+      h.sandbox.remoteSetMode('control');
+      await flushMicrotasks();
+      assert.equal(h.isKeysLocked(), true);
+      assert.equal(h.els.ccLockBadge.textContent, '已锁键');
+    }
+  }
+
+  // 13. P2: window blur & visibilitychange release heldKeys, heldButtons, touch drag & long-press timer in control mode; watch mode sends nothing
+  {
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+    };
+
+    // 13a: blur in control mode releases held key + held mouse button + touch drag and cancels pending long-press timer
+    {
+      const h = makeHarness();
+      await h.sandbox.remoteStart('control');
+      await flushMicrotasks();
+      const v = h.els.remoteVideo;
+
+      h.advance(600);
+      h.dispatchWin('keydown', { code: 'AltLeft', key: 'Alt' });
+      v.dispatch('mousedown', { button: 2, clientX: 300, clientY: 200 });
+      // Start touch drag (holds left button)
+      v.dispatch('touchstart', { touches: [{ clientX: 100, clientY: 100 }] });
+      h.advance(20);
+      v.dispatch('touchmove', { touches: [{ clientX: 160, clientY: 100 }] });
+
+      h.clearLogs();
+      h.dispatchWin('blur');
+      const released = h.parsedDc().flatMap(x => Array.isArray(x) ? x : [x]);
+      assert.ok(released.some(e => e.type === 'key_up' && e.key === 'Alt'), 'blur must release held key');
+      assert.ok(released.some(e => e.type === 'up' && e.button === 'right'), 'blur must release held mouse button');
+      assert.ok(released.some(e => e.type === 'up' && e.button === 'left'), 'blur must release active touch drag');
+
+      // Pending long-press timer cancelled by blur -> advancing 600ms must NOT emit right click
+      h.clearLogs();
+      v.dispatch('touchstart', { touches: [{ clientX: 200, clientY: 200 }] });
+      h.advance(200);
+      h.dispatchWin('blur');
+      h.advance(600);
+      assert.equal(h.dcSent.length, 0, 'blur must cancel touch long-press timer');
+    }
+
+    // 13b: visibilitychange (hidden) in control mode releases held buttons/keys & cancels long-press; watch mode emits zero
+    {
+      const h = makeHarness();
+      await h.sandbox.remoteStart('control');
+      await flushMicrotasks();
+      const v = h.els.remoteVideo;
+
+      h.advance(600);
+      h.dispatchWin('keydown', { code: 'ControlLeft', key: 'Control' });
+      v.dispatch('mousedown', { button: 0, clientX: 200, clientY: 200 });
+      v.dispatch('touchstart', { touches: [{ clientX: 220, clientY: 220 }] });
+
+      h.clearLogs();
+      h.doc.hidden = true;
+      h.doc.dispatch('visibilitychange');
+      const released = h.parsedDc().flatMap(x => Array.isArray(x) ? x : [x]);
+      assert.ok(released.some(e => e.type === 'key_up' && e.key === 'Control'));
+      assert.ok(released.some(e => e.type === 'up' && e.button === 'left'));
+      h.clearLogs();
+      h.advance(700);
+      assert.equal(h.dcSent.length, 0, 'hidden visibilitychange must cancel touch long-press timer');
+
+      // Watch mode: blur / visibilitychange only cleans up locally, zero outbound sends
+      h.doc.hidden = false;
+      h.sandbox.remoteSetMode('watch');
+      h.clearLogs();
+      h.dispatchWin('blur');
+      h.doc.hidden = true;
+      h.doc.dispatch('visibilitychange');
+      assert.equal(h.dcSent.length, 0);
+      assert.equal(h.inputApiCalls().length, 0);
+    }
   }
 
   console.log('test_remote_watch_mode: all checks passed');
