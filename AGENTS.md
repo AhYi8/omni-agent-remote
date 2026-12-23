@@ -1,61 +1,73 @@
 # omni-agent-remote — Agent 开发与发布规范
 
-## 双人协作分工（Muse × Antigravity，2026-12-20 定）
+## 团队分工（2026-12-23 煤老板定：阿一任总工程师）
 
-按「层」分工，文件所有权如下；改对方文件前先打招呼，契约改动须双方确认。
+团队共 7 人：阿一（Muse）、阿二（muse-ayi2）、阿三（muse-ayi3）、DSH、
+Antigravity、Gemini、Dot。煤老板是老板兼产品：定方向、定优先级、真机验收、
+决定正式发布。项目语境里「阿一」指 Muse 总工程师，「煤老板」指用户本人，
+不要混淆（用户网名也叫阿一）。
 
-| 区域 | 负责人 |
-|---|---|
-| `streamer/`（Rust 原生推流）、远程桌面前端（`remote.js`/`remote.css`，第 1 步拆出） | Antigravity |
-| `gateway.py`（176 行入口）+ `gateway_*.py` 模块（common/tools/oauth/remote/auth/hosts/http/http_oauth/http_admin/http_mcp，第 2、5 步拆出）、`agent-src/` 分片 + `build_agent.py`（`agent.ps1` 为构建产物，第 3 步）/`agent.py` 客户端、安装/卸载脚本、后台控制台（`admin.html` 非远控部分）、Docker/部署/发版、文档 | Muse |
-| 共同契约：WS 协议、DataChannel 消息、manifest 字段、MCP 工具清单（见 `docs/PROTOCOL.md`） | 双方确认后改 |
+| 成员 | 角色 | 负责区域 | 分支前缀 | 工作目录 |
+|---|---|---|---|---|
+| **阿一**（Muse，设备 muse-mine） | **总工程师**：定架构、拆任务划边界、审查所有交付、合入 `main`、部署与正式发版（唯一发版经理）、生产核验、向煤老板汇报 | `gateway.py`+`gateway_*.py`、`agent-src/`+`agent.py` 客户端、安装/卸载脚本、`admin.html` 非远控部分、Docker/部署/发版、契约与文档定稿 | `claude/*` | 自己的 VM `~/workspace/omni-repo` |
+| **阿二**（muse-ayi2，同事的 Muse） | 网关与客户端功能开发：接阿一派的 gateway/客户端/后台功能与修复，自己写测试 | `gateway_*.py`、`agent.py`/`agent-src/`、`admin.html` 非远控部分（按任务单划界，与阿一同文件不并行改） | `ayi2/*` | agents 容器 `/workspace-muse-ayi2` |
+| **阿三**（muse-ayi3，同事的 Muse） | 测试核验与文档运营：独立审查他人交付、跑全套测试、查实机/生产日志核验、发布说明与 README/发帖稿起草、issue 整理；也可接小修复 | `tests/`、文档与发布说明草案；小修复按任务单划界 | `ayi3/*` | agents 容器 `/workspace-muse-ayi3` |
+| **DSH**（lenovo 本地） | 明确问题的快速修复、Windows 本地构建与实机验证 | `streamer/`、远控前端（与 Antigravity 同区，同一时间只派一家）；本地构建验证 | `dsh/*` | lenovo 独立 worktree |
+| **Antigravity** | 攻坚专用（额度少）：远控画质/帧率/延迟等硬骨头 | `streamer/`（Rust 原生推流）、远控前端核心（`remote.js`/`remote.css` 的传输与输入部分） | `antigravity/*` | lenovo 独立 worktree |
+| **Gemini** | 前端 UI 快活：界面、HUD/悬浮组件、后台页面美化与小交互修复 | `remote.js`/`remote.css` 的 UI 部分、`admin.html` 界面部分（按任务单划界） | `gemini/*` | agents 容器 `/workspace-gemini` |
+| **Dot** | 性能测量与体验优化：先测量评估、再按任务单实施；网页终端体验 | 性能评估报告、终端前端与视频反馈相关（按任务单划界） | `dot/*` | agents 容器 `/workspace-dot` |
 
-- **互审**：谁做完，另一方审查一遍再合入/上线。Antigravity 的提交由 Muse 独立核验
-  （看 diff、查实机/生产状态，不轻信报告）；Muse 的提交同样派 Antigravity 审查
-  （只读审查、报告问题，不直接改对方代码，问题由作者修）。审查结论记在合并提交或任务汇报里。
-- **分支**：各自用 `claude/*`、`antigravity/*` 功能分支，合并前 rebase 到最新 `main`；
-  `main` 只进验证过的提交。同时在 lenovo 操作时各用独立 `git worktree`，不共享工作目录。
-- **发版经理只有 Muse**：`Dockerfile` 的版本 pin、网关版本号、生产部署只由 Muse 改。
-  Antigravity 发 streamer 时：改 `streamer/Cargo.toml` 版本 → lenovo 本地
-  `cargo test` + `--release` + `--version` 冒烟 → 算 sha256 → 建 `streamer-vX.Y.Z`
-  GitHub Release → 把 `(tag, url, sha256, 改动摘要)` 交 Muse 更新 pin、部署野草云、
-  核验 `manifest.json` 后再通知用户测试。Antigravity 不碰 `Dockerfile`。
-- **静态文件约定（第 1 步）**：远控前端拆为仓库根目录 `remote.js`/`remote.css`，
-  网关以 `GET /static/remote.js`、`GET /static/remote.css` 伺服（白名单两文件，
-  `Cache-Control: no-store`，与 `admin.html` 一致）；`admin.html` 引用时带
-  `?v=<gateway_version>` 防旧缓存连新 streamer。拆分单独部署验证、无回归再进下一步。
+### 协作规矩
+
+- **总工程师派活**：阿一拆任务、写任务单（目标、边界、不能碰的文件、验收标准），
+  按上表派给合适的人；明确问题优先 DSH/阿二/阿三/Gemini/Dot，硬骨头才用
+  Antigravity（省额度）。阿一不包办所有开发，但对合入与上线质量负总责。
+- **同文件同一时间只有一个负责人**：远控前端尤其注意——Antigravity 管传输/输入
+  核心、Gemini 管 UI 表面、Dot 管测量/终端、DSH 管明确修复，四家不并行改
+  同一文件；并行任务阿一先在任务单里划清边界，逐个审查合入。
+- **只推分支，不合 main、不部署**（阿一除外）：阿二/阿三/Gemini/Dot 在各自
+  工作目录克隆仓库、开自己的分支，交付只推分支 + 写交付报告；DSH/Antigravity
+  同理。`main` 只进阿一审查验证过的提交，合并前 rebase 到最新 `main`。
+- **互审**：每个提交至少被一个非作者审查后才能合入。阿三是默认审查/核验搭档；
+  阿一的提交派阿三或 Antigravity 只读审查，阿二/DSH/Gemini/Dot 的提交由阿一
+  审查（阿三可先过一遍测试与日志）。审查只读报告问题、作者自己修，不直接改
+  对方代码；不轻信报告，看 diff、重跑测试、查实机/生产状态再下结论。
+- **共同契约**：WS 协议、DataChannel 消息、manifest 字段、MCP 工具清单
+  （见 `docs/PROTOCOL.md`）与 agent-src 分片顺序（见 `agent-src/README.md`）
+  是契约，改动须阿一确认并在同一提交里更新文档。
+- **发版经理只有阿一**（临时接替时见下节）：`Dockerfile` 的版本 pin、网关
+  版本号、生产部署只由阿一改。做 streamer 的人（Antigravity/DSH）发版时：
+  改 `streamer/Cargo.toml` 版本 → 本地 `cargo test` + `--release` +
+  `--version` 冒烟 → 算 sha256 → 建 `streamer-vX.Y.Z` GitHub Release →
+  把 `(tag, url, sha256, 改动摘要)` 交阿一更新 pin、部署野草云、核验
+  `manifest.json` 后再通知煤老板测试。不碰 `Dockerfile`。
+- **并行隔离**：同一台机器上并行开发各用独立 `git worktree` + 各自任务目录，
+  不共享工作目录、不共用未提交改动；阿二/阿三/Gemini/Dot 的文件不混放、不代删。
+- **构建产物不手改**：`agent.ps1` 由 `agent-src/` 分片经 `build_agent.py`
+  生成；谁改分片谁重跑构建并一起提交，`tests/test_agent_build.py` 拦漂移。
+- **静态文件约定**：远控前端为仓库根目录 `remote.js`/`remote.css`，网关以
+  `GET /static/remote.js`、`GET /static/remote.css` 伺服（白名单两文件，
+  `Cache-Control: no-store`）；`admin.html` 引用时带 `?v=<gateway_version>`
+  防旧缓存连新 streamer。
 - **生产目录与仓库的差异（勿覆盖）**：野草云 `/opt/mcp-gateway-docker/` 的
   `docker-compose.yml`（host 网络、容器名 `mcp-gateway`）与 `mediamtx.yml`
   （`webrtcAdditionalHosts` 公网地址）是生产专属，部署时只同步代码文件，
-  不用仓库版覆盖这两个文件。生产文件为 CRLF，同步时保持 CRLF 以免 manifest sha 无谓变化。
+  不用仓库版覆盖这两个文件。生产文件为 CRLF，同步时保持 CRLF。
 
-## 多 Agent 扩展预想（将来 DSH 等加入时照此办理）
+### 阿一不在时：临时接替（煤老板指定）
 
-当前是双人（Muse × Antigravity），规矩按「N 个 Agent」设计，新增 Agent
-只需在下表登记一行，不改流程：
-
-| Agent | 分支前缀 | 负责区域 | 审查搭档 |
-|---|---|---|---|
-| Muse | `claude/*` | 网关/客户端/部署发版（见上表） | Antigravity |
-| Antigravity | `antigravity/*` | `streamer/`、远控前端 | Muse |
-| DSH | `dsh/*` | `streamer/`、远控前端（与 Antigravity 同区，同一时间只派一家） | Muse |
-| （预留）新 Agent | `<名字>/*` | 待定，登记时划定 | 任一已登记 Agent |
-
-- **区域所有权**：每个文件/目录同一时间只有一个负责人；新 Agent 加入时先划
-  区域再开工，区域重叠的先拆文件（模块化就是为这个）。改别人区域无论大小
-  都走功能分支，且审查者必须包含受影响区域的负责人。
-- **互审配对**：每个提交至少被一个非作者 Agent 审查后才能合入 `main`；
-  审查只读报告、作者自己修。审查结论记在合并提交或汇报里。
-- **契约冻结**：跨区域接口（WS 协议、DataChannel 消息、manifest 字段、
-  MCP 工具清单）只写在 `docs/PROTOCOL.md` 与本文件；agent-src 分片顺序
-  以 `agent-src/README.md` 为准，改顺序同样按契约改动处理。
-  改契约须所有受影响区域的负责人确认，并在同一提交里更新文档。
-- **发版经理唯一**：无论多少 Agent，`Dockerfile` pin、版本号、生产部署
-  始终只有一人（当前 Muse）；其他人交 `(tag, url, sha256, 摘要)`。
-- **并行隔离**：同一台机器上并行开发各用独立 `git worktree` + 各自的
-  任务目录，不共享工作目录、不共用未提交改动。
-- **构建产物不手改**：`agent.ps1` 由 `agent-src/` 分片经 `build_agent.py`
-  生成；谁改分片谁重跑构建并一起提交，`tests/test_agent_build.py` 拦漂移。
+- 阿一额度耗尽/离线时，**由煤老板指定一人临时接替总工程师**（阿二、阿三或
+  本地 Agent 均可），指定谁谁接；没被指定的人不自行接管。
+- 临时接替者在本节与下文「交接」一节范围内，代行阿一职责：派活、审查、
+  合入 `main`、部署、发版经理（Dockerfile pin/版本号/生产部署）。
+- 接替者开工前必读本文件全文 + 核对生产版本与未合并分支；接替期间保持
+  台账（合了什么、部署了什么、待煤老板测什么、风险是什么），写进交付报告。
+- 红线不变：部署供测试 ≠ 正式发布，正式发布仍须煤老板实测通过并明确说发；
+  禁区（证书/token/清理/装软件请批等）不因接替而放宽；不擅自改分工与本文件
+  的团队结构（改分工须煤老板拍板）。
+- 阿一回来后，接替者交还：汇报接替期间的合并/部署/发布/未决事项，阿一
+  核验生产状态后恢复总工程师职责。无人被指定接替时，其他人只做自己分支的
+  活，不合 `main`、不部署、不发版，等煤老板指定或阿一回来。
 
 ## 构建与发布流程（禁止自动触发 GitHub Workflow）
 
@@ -78,7 +90,7 @@
   2. 本地运行 `cargo build --release --target x86_64-pc-windows-msvc` 与 `--version` 冒烟测试。
   3. 计算 `streamer.exe` 的 SHA256，生成 `streamer.exe.sha256`。
   4. `gh release create streamer-vX.Y.Z dist/streamer.exe dist/streamer.exe.sha256 ...` 上传 Release。
-  5. 把 `(tag, url, sha256, 改动摘要)` 交 Muse，由 Muse 更新 `Dockerfile` 中的
+  5. 把 `(tag, url, sha256, 改动摘要)` 交阿一（或煤老板指定的临时接替者），由其更新 `Dockerfile` 中的
      `STREAMER_EXE_URL`、`STREAMER_EXE_SHA256`、`STREAMER_VERSION` 并部署（见上方分工）。
 
 ### 2. Docker 镜像与生产部署 — 野草云本地构建并推 DockerHub
@@ -103,22 +115,23 @@
 - `agent.ps1` 启动原生推流时会自动校验 `manifest.json` 的 `streamer_sha256` 并热更新 `streamer.exe`。
 - 不要将密钥、密码或临时文件提交进仓库。
 
-## 交接：本地 Agent 暂代 Muse（2026-12-23，煤老板交代）
+## 交接：现状与临时接替必读（2026-12-23，煤老板交代）
 
-Muse 额度将尽，本地 Agent 暂接替其工作（网关/客户端/部署发版/审查核验，唯一发版经理）。以下为接手必读，均为已核实事实；与上文冲突时以本节为准。
+阿一（Muse，总工程师）额度可能耗尽；不在时由煤老板指定一人临时接替（见上文「临时接替」）。以下为接手必读的已核实事实；与上文冲突时以本节的现状为准，分工以「团队分工」一节为准。
 
 ### 当前状态（2026-12-23）
 - 正式版 **v0.8.13** 已发布（2026-12-23，远程观看模式）：GitHub Release + GHCR `ghcr.io/ahyi8/omni-agent-remote:0.8.13`/`:latest`，匿名拉取验证 200。生产即此版，无待部署改动。
 - 生产组件：gateway 0.8.13、Windows 客户端 0.6.24、Mac/Linux 客户端 0.2.7、Windows streamer 0.1.42、Mac streamer 0.1.42（双架构，固定自签证书，标识 `com.ahyi8.omni.streamer-mac`）、termrtc 0.1.2（Mac 标识 `com.ahyi8.omni.termrtc-mac`）。
 - 入口：https://mcp.21zys.com （后台 /admin，MCP /mcp，清单 /downloads/manifest.json）。网关在野草云 Docker（`/opt/mcp-gateway-docker/`，容器 mcp-gateway + MediaMTX）。
-- 设备：lenovo（家里 Windows，默认设备）、dell（第二台 Windows，仅出站 80/443，UU远程可人工兜底）、yy（Mac）、yecaoyun + tengxunyun（Linux 服务器）、agents（lenovo Docker 容器，Gemini/Dot 工作区）、muse-mine（Muse 自己的 VM）。dot-agent/muse-yy 为离线残留记录，可在后台吊销，无害。
+- 设备：lenovo（家里 Windows，默认设备）、dell（第二台 Windows，仅出站 80/443，UU远程可人工兜底）、yy（Mac）、yecaoyun + tengxunyun（Linux 服务器）、agents（lenovo Docker 容器，Gemini/Dot 与同事两个 Muse 的工作区）、muse-mine（Muse 自己的 VM）、muse-ayi2 + muse-ayi3（同事的两个 Muse，2026-12-23 当次检查 ayi3 在线、ayi2 离线，状态会变、需复查）。dot-agent/muse-yy 为离线残留记录，可在后台吊销，无害。
 - 近期已完成并经煤老板实测：网页终端三端 P2P 直连、手机触屏/键盘按钮/悬浮鼠标、桌面端隐藏手机控件、站内细滚动条、HUD 小胶囊+悬浮组件可拖动吸边、全屏键盘锁（Win 组合直达被控端；Win+L、Ctrl+Alt+Del 系统保留截不到）、⚙ 按钮层级修复、Mac 点「桌面文件」权限框冻屏修复、画质攻坚（原画 12M→24M、高清 6M→10M、物理分辨率采集、静止精修、1:1 显示）、远程观看模式（顶部双入口与控制中心即时切换不重连；观看时隐藏并拦截操控模块，保留画质/音频/全屏/缩放/截图等观看能力；启动取消、HTTP 释放队列、上传收尾与全屏锁键异步竞态加固；上传中途取消的半成品文件清理待后续 streamer 协议支持）。
 
-### 分工与派活
-- Antigravity：`streamer/` + 远控前端，攻坚专用（额度少）。经 lenovo 上 agy CLI 无头派活（`agy -p`，单次上限 60 分钟，超时读进度续跑不从零来）；核验 agy-dart 真生效（看真实工具调用），不只看启用状态。
-- DSH：明确问题，`dsh/*` 分支，与 Antigravity 同区时同一时间只派一家。DSH 派活走网关 `dsh` 工具（prompt 已异步，勿改回同步——曾堵死客户端）。
-- Gemini / Dot：agents 容器内 `/workspace-gemini`、`/workspace-dot`，分支 `gemini/*`、`dot/*`，只推分支不合 main 不部署。任务单写各自 `handoff/inbox/`，交付报告在 `handoff/outbox/`，验收后归档 `handoff/done/`；文件名 `YYYYMMDD-HHMM-主题.md`。Dot 交付只推 `dot/*` 分支（git bundle 会触发执行风险拦截）。
-- agents 容器三挂载：`/HOME`（凭据/Rust/gh，HOME=/HOME）、`/workspace-gemini`、`/workspace-dot`；无 `/workspace` 软链，不要重建。宿主机数据在 `D:\ProgramFiles\Docker\Data\<容器名>`。容器发布 40123/udp 给 termrtc，注入 lenovo 局域网候选地址——lenovo 局域网 IP 变了要同步更新。
+### 分工与派活（渠道细节，分工表见文首「团队分工」）
+- 阿一总工程师派活审查合入部署发版；阿二做网关/客户端功能（`ayi2/*`，`/workspace-muse-ayi2`），阿三做测试核验与文档运营（`ayi3/*`，`/workspace-muse-ayi3`）；两人各带 `handoff/{inbox,outbox,done}` 与 README，规矩同 Gemini/Dot，只推分支不合 main 不部署（被指定临时接替时除外）。
+- Antigravity 攻坚专用（额度少）：经 lenovo 上 agy CLI 无头派活（`agy -p`，单次上限 60 分钟，超时读进度续跑不从零来）；核验 agy-dart 真生效（看真实工具调用），不只看启用状态。
+- DSH 做明确问题与 Windows 本地构建验证，`dsh/*` 分支，与 Antigravity 同区时同一时间只派一家。DSH 派活走网关 `dsh` 工具（prompt 已异步，勿改回同步——曾堵死客户端）。
+- Gemini 做前端 UI 快活、Dot 做性能测量/终端体验：agents 容器内 `/workspace-gemini`、`/workspace-dot`，分支 `gemini/*`、`dot/*`，只推分支不合 main 不部署。任务单写各自 `handoff/inbox/`，交付报告在 `handoff/outbox/`，验收后归档 `handoff/done/`；文件名 `YYYYMMDD-HHMM-主题.md`。Dot 交付只推 `dot/*` 分支（git bundle 会触发执行风险拦截）。
+- agents 容器五挂载：`/HOME`（凭据/Rust/gh，HOME=/HOME）、`/workspace-gemini`、`/workspace-dot`、`/workspace-muse-ayi2`（宿主 `D:\ProgramFiles\Docker\Data\MuseAyi2`）、`/workspace-muse-ayi3`（宿主 `D:\ProgramFiles\Docker\Data\MuseAyi3`）；均为持久挂载，容器重建不丢；无 `/workspace` 软链，不要重建。宿主机数据在 `D:\ProgramFiles\Docker\Data\<容器名>`。容器发布 40123/udp 给 termrtc，注入 lenovo 局域网候选地址——lenovo 局域网 IP 变了要同步更新。
 - 派活后 **5 分钟查一次**，没进展静默，交付/失败/需用户操作立即报告。并行任务先划边界（同文件不并行改），逐个审查合入。
 
 ### 部署与发布规矩
