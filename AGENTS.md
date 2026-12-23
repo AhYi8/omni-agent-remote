@@ -108,11 +108,11 @@
 Muse 额度将尽，本地 Agent 暂接替其工作（网关/客户端/部署发版/审查核验，唯一发版经理）。以下为接手必读，均为已核实事实；与上文冲突时以本节为准。
 
 ### 当前状态（2026-12-23）
-- 正式版 **v0.8.12** 已发布（2026-12-23，画质版）：GitHub Release + GHCR `ghcr.io/ahyi8/omni-agent-remote:0.8.12`/`:latest`，匿名拉取验证 200。生产即此版，无待部署改动。
-- 生产组件：gateway 0.8.12、Windows 客户端 0.6.24、Mac/Linux 客户端 0.2.7、Windows streamer 0.1.42、Mac streamer 0.1.42（双架构，固定自签证书，标识 `com.ahyi8.omni.streamer-mac`）、termrtc 0.1.2（Mac 标识 `com.ahyi8.omni.termrtc-mac`）。
+- 正式版 **v0.8.13** 已发布（2026-12-23，远程观看模式）：GitHub Release + GHCR `ghcr.io/ahyi8/omni-agent-remote:0.8.13`/`:latest`，匿名拉取验证 200。生产即此版，无待部署改动。
+- 生产组件：gateway 0.8.13、Windows 客户端 0.6.24、Mac/Linux 客户端 0.2.7、Windows streamer 0.1.42、Mac streamer 0.1.42（双架构，固定自签证书，标识 `com.ahyi8.omni.streamer-mac`）、termrtc 0.1.2（Mac 标识 `com.ahyi8.omni.termrtc-mac`）。
 - 入口：https://mcp.21zys.com （后台 /admin，MCP /mcp，清单 /downloads/manifest.json）。网关在野草云 Docker（`/opt/mcp-gateway-docker/`，容器 mcp-gateway + MediaMTX）。
 - 设备：lenovo（家里 Windows，默认设备）、dell（第二台 Windows，仅出站 80/443，UU远程可人工兜底）、yy（Mac）、yecaoyun + tengxunyun（Linux 服务器）、agents（lenovo Docker 容器，Gemini/Dot 工作区）、muse-mine（Muse 自己的 VM）。dot-agent/muse-yy 为离线残留记录，可在后台吊销，无害。
-- 近期已完成并经煤老板实测：网页终端三端 P2P 直连、手机触屏/键盘按钮/悬浮鼠标、桌面端隐藏手机控件、站内细滚动条、HUD 小胶囊+悬浮组件可拖动吸边、全屏键盘锁（Win 组合直达被控端；Win+L、Ctrl+Alt+Del 系统保留截不到）、⚙ 按钮层级修复、Mac 点「桌面文件」权限框冻屏修复、画质攻坚（原画 12M→24M、高清 6M→10M、物理分辨率采集、静止精修、1:1 显示）。
+- 近期已完成并经煤老板实测：网页终端三端 P2P 直连、手机触屏/键盘按钮/悬浮鼠标、桌面端隐藏手机控件、站内细滚动条、HUD 小胶囊+悬浮组件可拖动吸边、全屏键盘锁（Win 组合直达被控端；Win+L、Ctrl+Alt+Del 系统保留截不到）、⚙ 按钮层级修复、Mac 点「桌面文件」权限框冻屏修复、画质攻坚（原画 12M→24M、高清 6M→10M、物理分辨率采集、静止精修、1:1 显示）、远程观看模式（顶部双入口与控制中心即时切换不重连；观看时隐藏并拦截操控模块，保留画质/音频/全屏/缩放/截图等观看能力；启动取消、HTTP 释放队列、上传收尾与全屏锁键异步竞态加固；上传中途取消的半成品文件清理待后续 streamer 协议支持）。
 
 ### 分工与派活
 - Antigravity：`streamer/` + 远控前端，攻坚专用（额度少）。经 lenovo 上 agy CLI 无头派活（`agy -p`，单次上限 60 分钟，超时读进度续跑不从零来）；核验 agy-dart 真生效（看真实工具调用），不只看启用状态。
