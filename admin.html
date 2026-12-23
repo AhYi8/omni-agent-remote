@@ -192,13 +192,14 @@ background-clip:content-box}
       <div class="remote-bar">
         <select id="remoteHost"></select>
         <button id="remoteStartBtn" onclick="remoteStart()">连接并操控</button>
+        <button class="ghost" id="remoteWatchBtn" type="button" onclick="remoteStart('watch')">远程观看</button>
         <button class="ghost" onclick="remoteStop()">断开</button>
         <button class="ghost" onclick="remoteFullscreen()">全屏</button>
         <button class="ghost hidden" id="remoteKbBtn" type="button" onclick="remoteToggleKeyboard()">键盘</button>
         <button class="ghost hidden" id="remoteFloatMouseToggle" type="button" onclick="remoteToggleFloatMouse()">悬浮鼠标</button>
         <label class="hud-switch"><input type="checkbox" id="remoteHudToggle" checked onchange="remoteHudVisible()">状态框</label>
       </div>
-      <span class="muted" id="remoteInfo">选一台在线的 Windows / macOS 电脑，点连接后在画面上直接用鼠标键盘操控</span>
+      <span class="muted" id="remoteInfo">选一台在线的 Windows / macOS 电脑，点「连接并操控」操作电脑，或点「远程观看」只看画面</span>
       <div id="remoteTccBar" class="tcc-bar hidden">
         <span class="tcc-label">Mac 权限状态：</span>
         <span class="tcc-pill idle" id="tccScreenBadge">屏幕录制：待检测</span>
@@ -220,6 +221,14 @@ background-clip:content-box}
         <button id="remoteCcBtn" type="button" title="控制中心（可拖动位置）" aria-label="控制中心">⚙</button>
         <div id="remoteCc" class="hidden">
           <div class="cc-sec">
+            <div class="cc-title"><span>连接模式（即时切换）</span><span class="cc-badge" id="ccModeBadge">操控模式</span></div>
+            <div class="cc-grid">
+              <button type="button" class="cc-btn active" id="ccModeControlBtn" data-mode="control" aria-pressed="true" onclick="remoteSetMode('control')">操控模式</button>
+              <button type="button" class="cc-btn" id="ccModeWatchBtn" data-mode="watch" aria-pressed="false" onclick="remoteSetMode('watch')">观看模式</button>
+            </div>
+            <div class="cc-note" id="ccModeNote">可随时在操控与观看间切换，无需断开重连。</div>
+          </div>
+          <div class="cc-sec">
             <div class="cc-title"><span>画质与帧率（免重启热切）</span><span class="cc-badge" id="ccQosBadge">自动 QoS</span></div>
             <div class="cc-grid">
               <button type="button" class="cc-btn" data-q="smooth" onclick="remoteSetQuality('smooth')">流畅 · 720p</button>
@@ -239,7 +248,7 @@ background-clip:content-box}
             </div>
             <button type="button" class="cc-btn" id="ccAutoQosBtn" style="width:100%;margin-top:6px" onclick="remoteSetAutoQos()">恢复自动画质（QoS）</button>
           </div>
-          <div class="cc-sec">
+          <div class="cc-sec cc-control-only">
             <div class="cc-title"><span>鼠标模式</span></div>
             <div class="cc-grid3">
               <button type="button" class="cc-btn" data-mouse="remote" onclick="remoteSetMouseMode('remote')">被控鼠标</button>
@@ -256,12 +265,12 @@ background-clip:content-box}
               <button type="button" class="cc-btn" data-fit="none" onclick="remoteSetFit('none')">点对点 1:1</button>
             </div>
             <div class="cc-grid" style="margin-top:6px">
-              <button type="button" class="cc-btn" onclick="remoteFullscreen()">全屏+锁键</button>
+              <button type="button" class="cc-btn" id="ccFullscreenBtn" onclick="remoteFullscreen()">全屏+锁键</button>
               <button type="button" class="cc-btn" onclick="remoteForceIdr()">强刷画面</button>
             </div>
             <div class="cc-note" id="ccLockNote">全屏后可用 Win 组合键（非全屏时会被本机拦截，长按 Esc 2秒退出全屏）。</div>
           </div>
-          <div class="cc-sec">
+          <div class="cc-sec cc-control-only">
             <div class="cc-title"><span>系统快捷键（直发被控端）</span></div>
             <div class="cc-grid" id="ccShortcutsWin">
               <button type="button" class="cc-btn" onclick="remoteSendCombo(['Escape'])">Esc</button>
@@ -281,7 +290,7 @@ background-clip:content-box}
             </div>
             <div class="cc-note hidden" id="ccMacKeyNote">键位映射：Win→⌘ Command · Alt→⌥ Option · Ctrl→⌃ Control</div>
           </div>
-          <div class="cc-sec hidden" id="ccMacModSec">
+          <div class="cc-sec cc-control-only hidden" id="ccMacModSec">
             <div class="cc-title"><span>修饰键映射（Mac 实时生效）</span><button type="button" class="cc-link-btn" onclick="remoteResetMacModMap()">恢复默认</button></div>
             <div class="cc-mod-rows">
               <label class="cc-mod-row"><span>Win 键</span><select id="ccModMeta" onchange="remoteUpdateMacModMap()">
@@ -324,7 +333,7 @@ background-clip:content-box}
             <button type="button" class="cc-btn on" id="ccPowerBtn" style="width:100%" onclick="remoteTogglePowerSave()">静止 1.5s 自动降到 2 fps</button>
             <div class="cc-note">鼠标/键盘操作或画面变化瞬间恢复 30/60 帧，大幅省带宽和电量。</div>
           </div>
-          <div class="cc-sec">
+          <div class="cc-sec cc-control-only">
             <div class="cc-title"><span>隐私屏（防窥）</span><span class="cc-badge off" id="ccPrivacyBadge">已关闭</span></div>
             <button type="button" class="cc-btn" id="ccPrivacyBtn" style="width:100%" onclick="remoteTogglePrivacy()">开启被控隐私屏</button>
             <div class="cc-note" id="ccPrivacyNote">开启后被控物理屏显示全黑，远控画面正常可见；断开连接或退出时自动恢复（需 Win10 2004+）。</div>
@@ -333,9 +342,9 @@ background-clip:content-box}
             <div class="cc-title"><span>剪贴板双向同步</span></div>
             <textarea id="ccClipText" rows="2" placeholder="远端复制会自动同步到这里，也可在此发送文本到远端" style="width:100%;box-sizing:border-box;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.14);border-radius:8px;color:#eef2fa;font-size:11px;padding:6px;resize:vertical"></textarea>
             <div class="cc-grid" style="margin-top:6px">
-              <button type="button" class="cc-btn" onclick="remoteSendClipboard()">发送到远端</button>
-              <button type="button" class="cc-btn" onclick="remotePasteLocalClipboard()">读取本机并发送</button>
-              <button type="button" class="cc-btn" onclick="$('ccClipImgFile').click()">发送图片</button>
+              <button type="button" class="cc-btn cc-control-only" onclick="remoteSendClipboard()">发送到远端</button>
+              <button type="button" class="cc-btn cc-control-only" onclick="remotePasteLocalClipboard()">读取本机并发送</button>
+              <button type="button" class="cc-btn cc-control-only" onclick="if(remoteIsWatchMode()){toast('观看模式禁止向远端发送图片');return;}$('ccClipImgFile').click()">发送图片</button>
               <button type="button" class="cc-btn" onclick="remoteCopySyncedImg()">复制同步图</button>
             </div>
             <input id="ccClipImgFile" type="file" accept="image/*" style="display:none" onchange="remoteSendClipboardImage(this.files[0]);this.value=''">
@@ -346,7 +355,7 @@ background-clip:content-box}
           <div class="cc-sec">
             <div class="cc-title"><span>文件传输（支持拖拽到画面）</span></div>
             <div class="cc-grid3">
-              <button type="button" class="cc-btn" onclick="$('ccFileUpload').click()">上传文件</button>
+              <button type="button" class="cc-btn cc-control-only" onclick="if(remoteIsWatchMode()){toast('观看模式禁止上传文件');return;}$('ccFileUpload').click()">上传文件</button>
               <button type="button" class="cc-btn" onclick="remoteListFiles('downloads')">下载目录</button>
               <button type="button" class="cc-btn" onclick="remoteListFiles('desktop')">桌面文件</button>
             </div>
@@ -361,11 +370,11 @@ background-clip:content-box}
           <div class="cc-sec">
             <div class="cc-title"><span>实用操作</span></div>
             <div class="cc-grid">
-              <button type="button" class="cc-btn" onclick="remoteReleaseAllMods()">释放修饰键</button>
+              <button type="button" class="cc-btn cc-control-only" onclick="remoteReleaseAllMods()">释放修饰键</button>
               <button type="button" class="cc-btn" onclick="remoteToggleHudFromCc()">显隐状态框</button>
               <button type="button" class="cc-btn" onclick="remoteSnapshot()">截图保存</button>
-              <button type="button" class="cc-btn" onclick="remoteAction('lock_screen')">锁屏被控端</button>
-              <button type="button" class="cc-btn" id="ccRestartExplorerBtn" onclick="remoteAction('restart_explorer')">重启资源管理器</button>
+              <button type="button" class="cc-btn cc-control-only" onclick="remoteAction('lock_screen')">锁屏被控端</button>
+              <button type="button" class="cc-btn cc-control-only" id="ccRestartExplorerBtn" onclick="remoteAction('restart_explorer')">重启资源管理器</button>
               <button type="button" class="cc-btn" onclick="remoteAction('force_idr')">刷新关键帧</button>
               <button type="button" class="cc-btn" onclick="remoteResetOverlayPositions()">复位悬浮窗位置</button>
             </div>

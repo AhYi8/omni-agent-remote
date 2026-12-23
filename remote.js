@@ -2,6 +2,31 @@
 // Expects shared console globals from admin.html: $ (getElementById), 	oast, pi.
 // ---- remote desktop: WHEP playback + mouse/keyboard control ----
 let remote = null; // {session_id, pc, queue, timer, ...}
+let remoteMode = 'control'; // 'control' | 'watch'
+let remoteResetTouchState = null;
+const REMOTE_WATCH_SAFE_ACTIONS = new Set(['force_idr', 'check_tcc']);
+function remoteIsWatchMode(){
+  if(remote && (remote.mode === 'watch' || remote.mode === 'control')){
+    return remote.mode === 'watch';
+  }
+  return remoteMode === 'watch';
+}
+function remoteGetMode(){
+  return remoteIsWatchMode() ? 'watch' : 'control';
+}
+function remoteConnectedStatusText(cur){
+  if(!cur) return '未连接';
+  if(remoteIsWatchMode()){
+    if(cur.p2pActive){
+      return '已连接（观看模式）· P2P 直连（仅观看画面与声音，已禁止操控输入）';
+    }
+    return '已连接（观看模式）· 通道 ' + cur.chanTxt + '（仅观看画面，已禁止操控输入）';
+  }
+  if(cur.p2pActive){
+    return '已连接 · P2P 直连（视频+键鼠低延迟直通）';
+  }
+  return '已连接 · 通道 ' + cur.chanTxt + '：点画面即可操控（鼠标/拖拽/滚轮/键盘/组合键）';
+}
 let remotePrefs = {
   quality: localStorage.getItem('war_cc_quality') || 'balanced',
   fps: parseInt(localStorage.getItem('war_cc_fps') || '30', 10) || 30,
@@ -41,6 +66,15 @@ function remoteFocusVideo(){
 function remoteUpdateLockBadge(){
   const b = $('ccLockBadge');
   const note = $('ccLockNote');
+  if(remoteIsWatchMode()){
+    if(b){
+      b.textContent = '观看模式'; b.classList.add('off');
+    }
+    if(note){
+      note.textContent = '观看模式下不会锁键或转发按键，按 Esc 可直接退出全屏。';
+    }
+    return;
+  }
   const unsupported = !navigator.keyboard || typeof navigator.keyboard.lock !== 'function';
   if(b){
     if(remoteKeysLockMode === 'full'){
@@ -70,6 +104,10 @@ function remoteUpdateLockBadge(){
   }
 }
 async function remoteLockKeys(){
+  if(remoteIsWatchMode()){
+    remoteUnlockKeys();
+    return;
+  }
   if(!navigator.keyboard || typeof navigator.keyboard.lock !== 'function'){
     remoteKeysLocked = false;
     remoteKeysLockMode = 'unsupported';
@@ -152,7 +190,8 @@ function remoteOnFullscreenChange(){
   const w = $('remoteWrap');
   const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
   if(w && fsEl === w){
-    remoteLockKeys();
+    if(remoteIsWatchMode()) remoteUnlockKeys();
+    else remoteLockKeys();
     remoteFocusVideo();
     remoteLockLandscape();
   }else{
@@ -232,6 +271,10 @@ function remoteSyncMacModUi(){
 }
 function remoteSendMacModMap(silent=false){
   if(!remoteIsMacHost()) return;
+  if(remoteIsWatchMode()){
+    if(!silent) toast('已保存修饰键映射（切回操控模式后自动下发）');
+    return;
+  }
   if(remote && remote.p2pDc && remote.p2pDc.readyState === 'open'){
     try{
       remote.p2pDc.send(JSON.stringify({
@@ -307,7 +350,86 @@ function remoteApplyFitMode(){
     v.style.objectFit = fit;
   }
 }
+function remoteSyncModeUi(){
+  const watch = remoteIsWatchMode();
+  const wrap = $('remoteWrap');
+  if(wrap && wrap.classList) wrap.classList.toggle('is-watch-mode', watch);
+  const cc = $('remoteCc');
+  if(cc && cc.classList) cc.classList.toggle('is-watch-mode', watch);
+  const vkeys = $('remoteVkeys');
+  if(vkeys && vkeys.classList) vkeys.classList.toggle('is-watch-mode', watch);
+  const ctrlBtn = $('ccModeControlBtn');
+  if(ctrlBtn){
+    if(ctrlBtn.classList) ctrlBtn.classList.toggle('active', !watch);
+    if(typeof ctrlBtn.setAttribute === 'function') ctrlBtn.setAttribute('aria-pressed', watch ? 'false' : 'true');
+  }
+  const watchBtn = $('ccModeWatchBtn');
+  if(watchBtn){
+    if(watchBtn.classList) watchBtn.classList.toggle('active', watch);
+    if(typeof watchBtn.setAttribute === 'function') watchBtn.setAttribute('aria-pressed', watch ? 'true' : 'false');
+  }
+  document.querySelectorAll('#remoteCc [data-mode]').forEach(el=>{
+    const isActive = (el.dataset.mode === 'watch') ? watch : !watch;
+    el.classList.toggle('active', isActive);
+    if(typeof el.setAttribute === 'function') el.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+  });
+  const mb = $('ccModeBadge');
+  if(mb){
+    mb.textContent = watch ? '观看模式' : '操控模式';
+    mb.className = 'cc-badge' + (watch ? ' warn' : '');
+  }
+  const mn = $('ccModeNote');
+  if(mn){
+    mn.textContent = watch
+      ? '当前仅观看画面与声音，所有键鼠、触控与远端操作已拦截；可随时切回操控模式。'
+      : '可随时在操控与观看间切换，无需断开重连。';
+  }
+  const fsBtn = $('ccFullscreenBtn');
+  if(fsBtn) fsBtn.textContent = watch ? '全屏观看' : '全屏+锁键';
+}
+function remoteSetMode(mode, opts = {}){
+  const next = (mode === 'watch') ? 'watch' : 'control';
+  const silent = !!(opts && opts.silent);
+  const prev = remoteGetMode();
+  if(prev === next){
+    remoteMode = next;
+    if(remote) remote.mode = next;
+    remoteSyncCcUi();
+    return;
+  }
+  if(next === 'watch'){
+    // 切入观看模式前，先安全释放已按下的键盘键、修饰键、鼠标键与触摸状态
+    if(remote) remoteReleaseActiveInputs();
+    else remoteUnlockKeys();
+    remoteMode = 'watch';
+    if(remote) remote.mode = 'watch';
+  }else{
+    remoteMode = 'control';
+    if(remote) remote.mode = 'control';
+    if(remote){
+      remoteSendMacModMap(true);
+      const w = $('remoteWrap');
+      const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+      if(w && fsEl === w) remoteLockKeys();
+    }
+  }
+  remoteSyncCcUi();
+  if(typeof window.remoteSyncMobileUi === 'function') window.remoteSyncMobileUi();
+  if(remote){
+    remoteHudUpdate();
+    if(remote.noticeCode !== 'secure_desktop' && remote.noticeCode !== 'display_asleep'){
+      remoteStatus(remoteConnectedStatusText(remote));
+    }
+  }
+  if(!silent){
+    toast(next === 'watch'
+      ? '已切换为观看模式（已释放按键并禁止操控输入）'
+      : '已切换为操控模式（已恢复键鼠与控制能力）');
+  }
+  if(next === 'control') remoteFocusVideo();
+}
 function remoteSyncCcUi(){
+  remoteSyncModeUi();
   const isAuto = remote ? (remote.autoQos !== false) : (remotePrefs.autoQos !== false);
   const qb = $('ccQosBadge');
   if(qb){
@@ -329,7 +451,7 @@ function remoteSyncCcUi(){
   remoteApplyFitMode();
   const v = $('remoteVideo');
   if(v){
-    v.style.cursor = remotePrefs.mouseMode === 'local'
+    v.style.cursor = (remoteIsWatchMode() || remotePrefs.mouseMode === 'local')
       ? 'default'
       : ((remote && remote.cursorShape) || 'default');
   }
@@ -399,6 +521,10 @@ function remoteRenderTccUi(){
   }
 }
 async function remoteOpenMacTcc(kind){
+  if(remoteIsWatchMode()){
+    toast('观看模式禁止操作被控端系统设置');
+    return;
+  }
   const target = kind || (remoteTcc.screen === false ? 'screen' : 'accessibility');
   const pane = target === 'screen' ? 'Privacy_ScreenCapture' : 'Privacy_Accessibility';
   const label = target === 'screen' ? '屏幕录制' : '辅助功能';
@@ -626,6 +752,7 @@ function remoteSaveDownloadedFile(name, chunks){
 }
 async function remoteUploadFile(file){
   if(!file) return;
+  if(remoteIsWatchMode()){ toast('观看模式禁止上传文件'); return; }
   if(!(remote && remote.p2pDc && remote.p2pDc.readyState === 'open')){
     toast('需要 P2P 直连后才能上传文件'); return;
   }
@@ -638,8 +765,13 @@ async function remoteUploadFile(file){
   const buf = new Uint8Array(await file.arrayBuffer());
   const chunkSz = 16384;
   for(let off = 0; off < buf.length; off += chunkSz){
-    while(dc.bufferedAmount > 2 * 1024 * 1024 && dc.readyState === 'open'){
+    while(dc.bufferedAmount > 2 * 1024 * 1024 && dc.readyState === 'open' && !remoteIsWatchMode()){
       await new Promise(r=>setTimeout(r, 20));
+    }
+    if(remoteIsWatchMode()){
+      if(st) st.textContent = '上传已取消：已切换为观看模式';
+      toast('已切换为观看模式，停止文件上传');
+      return;
     }
     if(dc.readyState !== 'open'){
       if(st) st.textContent = '上传中断：P2P 连接已断开';
@@ -666,6 +798,7 @@ async function remoteUploadFile(file){
   wrap.addEventListener('dragover', e=>{ e.preventDefault(); });
   wrap.addEventListener('drop', e=>{
     e.preventDefault();
+    if(remoteIsWatchMode()){ toast('观看模式禁止上传文件'); return; }
     const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
     if(f) remoteUploadFile(f);
   });
@@ -766,6 +899,7 @@ async function remoteCopySyncedImg(){
 }
 function remoteSendClipboardImage(file){
   if(!file) return;
+  if(remoteIsWatchMode()){ toast('观看模式禁止向远端发送图片'); return; }
   if(!(remote && remote.p2pDc && remote.p2pDc.readyState === 'open')){
     toast('需要 P2P 直连后才能同步图片'); return;
   }
@@ -773,6 +907,7 @@ function remoteSendClipboardImage(file){
   reader.onload = ()=>{
     const img = new Image();
     img.onload = ()=>{
+      if(remoteIsWatchMode()) return;
       const maxW = 1920;
       let w = img.width, h = img.height;
       if(w > maxW){ h = Math.round(h * maxW / w); w = maxW; }
@@ -851,6 +986,10 @@ function remoteRenderMonitors(list, activeIdx){
   });
 }
 function remoteAction(name){
+  if(remoteIsWatchMode() && !REMOTE_WATCH_SAFE_ACTIONS.has(name)){
+    toast('观看模式禁止执行该控制操作');
+    return;
+  }
   if(name === 'lock_screen' && !confirm('确定要锁屏被控电脑吗？锁屏后画面可能暂时无法查看。')) return;
   if(name === 'restart_explorer' && !confirm('确定要重启被控端资源管理器吗？')) return;
   if(remote && remote.p2pDc && remote.p2pDc.readyState === 'open'){
@@ -875,17 +1014,30 @@ function remoteSnapshot(){
 }
 function remoteSendCombo(keys){
   if(!remote){ toast('请先连接远程桌面'); return; }
-  for(const k of keys) remoteQueue({type:'key_down', key:k});
+  if(remoteIsWatchMode()){ toast('观看模式禁止发送快捷键'); return; }
+  if(!remote.heldKeys) remote.heldKeys = new Set();
+  if(!remote.comboTimers) remote.comboTimers = new Set();
+  for(const k of keys){
+    remote.heldKeys.add(k);
+    remoteQueue({type:'key_down', key:k});
+  }
   remoteFlush();
-  setTimeout(()=>{
-    if(!remote) return;
-    for(const k of keys.slice().reverse()) remoteQueue({type:'key_up', key:k});
+  const cur = remote;
+  const tid = setTimeout(()=>{
+    if(cur.comboTimers) cur.comboTimers.delete(tid);
+    if(remote !== cur || remoteIsWatchMode()) return;
+    for(const k of keys.slice().reverse()){
+      if(cur.heldKeys) cur.heldKeys.delete(k);
+      remoteQueue({type:'key_up', key:k});
+    }
     remoteFlush();
   }, 60);
+  remote.comboTimers.add(tid);
   remoteFocusVideo();
 }
 function remoteReleaseAllMods(){
   if(!remote){ toast('请先连接远程桌面'); return; }
+  if(remoteIsWatchMode()){ toast('当前为观看模式，已禁止操控输入'); return; }
   if(remote.heldKeys) remote.heldKeys.clear();
   for(const k of ['Control','Shift','Alt','Meta']) remoteQueue({type:'key_up', key:k});
   remoteFlush();
@@ -907,6 +1059,7 @@ function remoteSyncPrivacyUi(){
   }
 }
 function remoteTogglePrivacy(){
+  if(remoteIsWatchMode()){ toast('观看模式禁止切换被控隐私屏'); return; }
   if(!remote || !remote.p2pActive || !remote.p2pDc || remote.p2pDc.readyState !== 'open'){
     toast('请先建立 P2P 直连后再开启隐私屏'); return;
   }
@@ -922,6 +1075,7 @@ function remoteTogglePrivacy(){
   remoteFocusVideo();
 }
 function remoteSendClipboard(overrideText){
+  if(remoteIsWatchMode()){ toast('观看模式禁止向远端发送剪贴板'); return; }
   if(!remote || !remote.p2pActive || !remote.p2pDc || remote.p2pDc.readyState !== 'open'){
     toast('请先建立 P2P 直连'); return;
   }
@@ -937,6 +1091,7 @@ function remoteSendClipboard(overrideText){
   remoteFocusVideo();
 }
 async function remotePasteLocalClipboard(){
+  if(remoteIsWatchMode()){ toast('观看模式禁止向远端发送剪贴板'); return; }
   try{
     const text = await navigator.clipboard.readText();
     const ta = $('ccClipText'); if(ta) ta.value = text;
@@ -964,6 +1119,8 @@ function remoteHudUpdate(){
     '</span><span'+(cls?' class="'+cls+'"':'')+'>'+v+'</span></div>';
   const sample = m?.sample;
   const target = remote.manualTarget || remote;
+  const watchBadge = remoteIsWatchMode() ? ' <span class="hud-watch">· 观看</span>' : '';
+  const shortWatch = remoteIsWatchMode() ? '·看' : '';
   const idleBadge = m?.route === 'p2p' && remote.idle ? ' · 节能' : '';
   const congestedBadge = remote.autoQos === false && remote.manualCongested
     ? ' <span class="hud-warn">· 网络吃紧</span>' : '';
@@ -985,11 +1142,11 @@ function remoteHudUpdate(){
     ? ' · '+format(remote.rttMs, 0)+'ms' : '';
   hud.innerHTML =
     '<div class="hud-compact"><span class="hud-dot"></span>'+
-      '<span>'+shortChan+(idleBadge ? '·节' : '')+'</span>'+
+      '<span>'+shortChan+shortWatch+(idleBadge ? '·节' : '')+'</span>'+
       '<span>· '+shortFps+shortRtt+'</span>'+
       '<span class="hud-caret">▾</span></div>'+
     '<div class="hud-detail">'+
-    '<div class="hud-chan"><span class="hud-chan-l"><span class="hud-dot"></span>'+chan+idleBadge+congestedBadge+'</span><span class="hud-caret">▴</span></div>'+
+    '<div class="hud-chan"><span class="hud-chan-l"><span class="hud-dot"></span>'+chan+watchBadge+idleBadge+congestedBadge+'</span><span class="hud-caret">▴</span></div>'+
     row(remote.autoQos === false ? '锁档请求' : '目标',
         unit(target.fps, ' fps')+' / '+unit(Number.isFinite(target.bitrate_kbps) ?
         target.bitrate_kbps / 1000 : null, ' Mbps', 2))+
@@ -1024,7 +1181,7 @@ async function remoteConnectWhep(reason){
   const gen = remote.gen;
   remote.reconnecting = true;
   remote.lastReconnect = Date.now();
-  if(reason) remoteStatus(reason+'，正在重新连接画面…（操控不受影响）');
+  if(reason) remoteStatus(reason + (remoteIsWatchMode() ? '，正在重新连接画面…' : '，正在重新连接画面…（操控不受影响）'));
   const old = remote.pc;
   const pc = new RTCPeerConnection();
   remote.pc = pc;
@@ -1069,8 +1226,7 @@ async function remoteConnectWhep(reason){
     remoteMarkFrame();
     remote.failSince = 0; remote.failCount = 0;
     remote.noticeCode = null; remote.noticeAt = 0; remote.noticeFrames = 0;
-    remoteStatus('已连接 · 通道 '+remote.chanTxt+
-      '：点画面即可操控（鼠标/拖拽/滚轮/键盘/组合键）');
+    remoteStatus(remoteConnectedStatusText(remote));
   }catch(e){
     if(remote && remote.gen === gen){
       // Transient 404 while ffmpeg restarts between tiers is normal:
@@ -1078,7 +1234,7 @@ async function remoteConnectWhep(reason){
       if(!remote.failSince) remote.failSince = Date.now();
       remote.failCount = (remote.failCount||0)+1;
       if(Date.now()-remote.failSince > 10000)
-        remoteStatus('画面暂时连不上，正在自动重试…（操控不受影响）');
+        remoteStatus(remoteIsWatchMode() ? '画面暂时连不上，正在自动重试…' : '画面暂时连不上，正在自动重试…（操控不受影响）');
       const backoff = Math.min(2000, 250*Math.pow(2, remote.failCount-1));
       clearTimeout(remote.reconnectTimer);
       remote.reconnectTimer = setTimeout(()=>{
@@ -1130,12 +1286,7 @@ function remoteClearSecureNotice(){
   remote.noticeCode = null;
   remote.noticeAt = 0;
   remote.noticeFrames = 0;
-  if(remote.p2pActive){
-    remoteStatus('已连接 · P2P 直连（视频+键鼠低延迟直通）');
-  }else{
-    remoteStatus('已连接 · 通道 '+remote.chanTxt+
-      '：点画面即可操控（鼠标/拖拽/滚轮/键盘/组合键）');
-  }
+  remoteStatus(remoteConnectedStatusText(remote));
 }
 // Stall watchdog: if no new frame arrives for a few seconds while we
 // believe we are connected, the decoder is frozen -- reconnect WHEP.
@@ -1315,11 +1466,17 @@ function remoteEncoderTxt(enc){
   if(enc==='libx264') return '软件编码（兼容模式）';
   return enc;
 }
-async function remoteStart(){
+async function remoteStart(mode = 'control'){
+  const targetMode = (mode === 'watch') ? 'watch' : 'control';
   const host = $('remoteHost').value;
   if(!host){ toast('先选一台电脑'); return; }
   await remoteStop(true);
-  remoteStatus('正在让电脑开始推流…（如需更新组件会显示下载进度）');
+  remoteMode = targetMode;
+  remoteSyncCcUi();
+  if(typeof window.remoteSyncMobileUi === 'function') window.remoteSyncMobileUi();
+  remoteStatus(targetMode === 'watch'
+    ? '正在以观看模式连接电脑…（如需更新组件会显示下载进度）'
+    : '正在让电脑开始推流…（如需更新组件会显示下载进度）');
   const fmtBytes = b => (b/1048576).toFixed(1)+' MB';
   const fmtSpeed = bps => bps>=1048576 ? (bps/1048576).toFixed(1)+' MB/s' : Math.round(bps/1024)+' KB/s';
   let startDone = false;
@@ -1360,6 +1517,9 @@ async function remoteStart(){
     } else {
       remoteStatus('启动失败：'+msg);
     }
+    remoteMode = 'control';
+    remoteSyncCcUi();
+    if(typeof window.remoteSyncMobileUi === 'function') window.remoteSyncMobileUi();
     return;
   }
   finally{ startDone = true; clearInterval(progTimer); }
@@ -1373,6 +1533,8 @@ async function remoteStart(){
     (s.encoder?' · 编码 '+remoteEncoderTxt(s.encoder):'')+
     (s.real_w?' · 屏幕 '+s.real_w+'×'+s.real_h:'');
   remote = {session_id:s.session_id, pc:null, queue:[], timer:null,
+            mode: remoteMode,
+            heldKeys: new Set(), heldButtons: new Map(), comboTimers: new Set(),
             real_w:s.real_w, real_h:s.real_h, tier:s.tier,
             fps:s.fps, bitrate_kbps:s.bitrate_kbps,
             stream_w:s.stream_w, stream_h:s.stream_h,
@@ -1382,6 +1544,8 @@ async function remoteStart(){
             lastFrameAt:0, lastVideoTime:-1,
             p2pPc:null, p2pDc:null, p2pActive:false, p2pStream:null,
             statusTimer:null, stallTimer:null, reconnectTimer:null};
+  remoteSyncCcUi();
+  if(typeof window.remoteSyncMobileUi === 'function') window.remoteSyncMobileUi();
   await remoteConnectWhep('');
   if(!remote) return;
   remoteTryP2p();
@@ -1416,8 +1580,7 @@ async function remoteStart(){
         if(t.stream_w && remote.prevW && t.stream_w !== remote.prevW)
           remoteReconnectSoon('画质已自动调整 · 当前'+remoteTierTxt(t), true);
         else
-          remoteStatus('已连接 · 通道 '+remote.chanTxt+
-            '：点画面即可操控（鼠标/拖拽/滚轮/键盘/组合键）');
+          remoteStatus(remoteConnectedStatusText(remote));
         remote.prevW = t.stream_w; remoteHudUpdate();
       }
     }catch(e){}
@@ -1464,7 +1627,7 @@ async function remoteTryP2p(){
         remoteHudUpdate();
         if(cur.noticeCode !== 'secure_desktop' &&
            cur.noticeCode !== 'display_asleep'){
-          remoteStatus('已连接 · P2P 直连（视频+键鼠低延迟直通）');
+          remoteStatus(remoteConnectedStatusText(cur));
         }
       }
     };
@@ -1477,7 +1640,7 @@ async function remoteTryP2p(){
           remoteHudUpdate();
         } else if(msg && msg.type === 'cursor' && typeof msg.shape === 'string'){
           cur.cursorShape = msg.shape;
-          if(remotePrefs.mouseMode !== 'local'){
+          if(!remoteIsWatchMode() && remotePrefs.mouseMode !== 'local'){
             const v = $('remoteVideo');
             if(v) v.style.cursor = msg.shape;
           }
@@ -1616,16 +1779,67 @@ async function remoteTryP2p(){
   }
 }
 function remoteReleaseHeldKeys(){
-  if(!remote || !remote.heldKeys || !remote.heldKeys.size) return;
+  if(!remote || remoteIsWatchMode() || !remote.heldKeys || !remote.heldKeys.size) return;
   const keys = Array.from(remote.heldKeys);
   remote.heldKeys.clear();
   for(const k of keys) remoteQueue({type:'key_up', key:k});
   remoteFlush();
 }
-async function remoteStop(notify=true){
+function remoteReleaseActiveInputs(){
   if(!remote) return;
-  remoteReleaseHeldKeys();
+  if(remote.comboTimers && remote.comboTimers.size){
+    for(const tid of remote.comboTimers) clearTimeout(tid);
+    remote.comboTimers.clear();
+  }
+  clearTimeout(remote.timer);
+  remote.timer = null;
+  if(Array.isArray(remote.queue)) remote.queue.length = 0;
+  if(typeof remoteResetTouchState === 'function'){
+    remoteResetTouchState(true);
+  }
+  if(remote.heldKeys && remote.heldKeys.size){
+    const keys = Array.from(remote.heldKeys);
+    remote.heldKeys.clear();
+    for(const k of keys) remoteQueue({type:'key_up', key:k});
+  }
+  if(remote.heldButtons && remote.heldButtons.size){
+    const btns = Array.from(remote.heldButtons.entries());
+    remote.heldButtons.clear();
+    for(const [button, pt] of btns){
+      remoteQueue({type:'up', button, nx: pt.nx, ny: pt.ny});
+    }
+  }
+  remoteFlush();
+  // 若 HTTP fallback 正在传输中导致队列未立即排空，补发一次释放事件避免远端卡键
+  if(remote.queue && remote.queue.length){
+    const leftover = remote.queue.splice(0, remote.queue.length);
+    if(remote.p2pActive && remote.p2pDc && remote.p2pDc.readyState === 'open' &&
+       remote.real_w && remote.real_h){
+      try{
+        remote.p2pDc.send(JSON.stringify(
+          remoteMapEventsForP2p(leftover, remote.real_w, remote.real_h)));
+      }catch(_){}
+    }else{
+      api('/admin/api/remote/input', {session_id: remote.session_id, events: leftover}).catch(()=>{});
+    }
+  }
+  if(typeof remoteCloseKeyboard === 'function') remoteCloseKeyboard();
   remoteUnlockKeys();
+}
+async function remoteStop(notify=true){
+  if(!remote){
+    remoteMode = 'control';
+    remoteSyncCcUi();
+    if(typeof window.remoteSyncMobileUi === 'function') window.remoteSyncMobileUi();
+    return;
+  }
+  if(remoteIsWatchMode()){
+    if(typeof remoteResetTouchState === 'function') remoteResetTouchState(false);
+    if(typeof remoteCloseKeyboard === 'function') remoteCloseKeyboard();
+    remoteUnlockKeys();
+  }else{
+    remoteReleaseActiveInputs();
+  }
   remote.privacyOn = false;
   remoteSyncPrivacyUi();
   if(remoteAudioOn){
@@ -1648,13 +1862,16 @@ async function remoteStop(notify=true){
   video.srcObject = null;
   $('remoteHud').classList.add('hidden');
   remote = null;
+  remoteMode = 'control';
+  remoteSyncCcUi();
+  if(typeof window.remoteSyncMobileUi === 'function') window.remoteSyncMobileUi();
   if(notify){
     try{ await api('/admin/api/remote/stop', {session_id:sid}); }catch(e){}
     remoteStatus('已断开');
   }
 }
 function remoteQueue(ev){
-  if(!remote) return;
+  if(!remote || remoteIsWatchMode()) return;
   // Coalesce moves only (keep latest); down/up/wheel/keys are never
   // merged or delayed -- flush them immediately so clicks land.
   if(ev.type==='move' && remote.queue.length &&
@@ -1680,7 +1897,7 @@ function remoteMapEventsForP2p(events, rw, rh){
   });
 }
 async function remoteFlush(){
-  if(!remote || remote.flushing) return;
+  if(!remote || remote.flushing || remoteIsWatchMode()) return;
   clearTimeout(remote.timer); remote.timer = null;
   const events = remote.queue.splice(0, remote.queue.length);
   if(!events.length) return;
@@ -1699,7 +1916,7 @@ async function remoteFlush(){
   finally{
     if(remote){
       remote.flushing = false;
-      if(remote.queue.length) remoteFlush();
+      if(remote.queue.length && !remoteIsWatchMode()) remoteFlush();
     }
   }
 }
@@ -1781,21 +1998,29 @@ function remoteNorm(e){
   let lastTouchAt = 0;
   const isSyntheticMouse = () => (performance.now() - lastTouchAt) < 500;
   v.addEventListener('mousemove', e=>{
-    if(isSyntheticMouse()) return;
+    if(!remote || remoteIsWatchMode() || isSyntheticMouse()) return;
     const now = performance.now();
     if(now-lastMove < 16) return; lastMove = now;
-    remoteQueue({type:'move', ...remoteNorm(e)});
+    const pt = remoteNorm(e);
+    if(remote.heldButtons && remote.heldButtons.size){
+      for(const btn of remote.heldButtons.keys()) remote.heldButtons.set(btn, pt);
+    }
+    remoteQueue({type:'move', ...pt});
   });
   v.addEventListener('mousedown', e=>{
-    if(isSyntheticMouse()) return;
+    if(!remote || remoteIsWatchMode() || isSyntheticMouse()) return;
     v.focus(); e.preventDefault();
-    remoteQueue({type:'down', button:['left','middle','right'][e.button]||'left',
-      ...remoteNorm(e)});
+    const button = ['left','middle','right'][e.button] || 'left';
+    const pt = remoteNorm(e);
+    if(!remote.heldButtons) remote.heldButtons = new Map();
+    remote.heldButtons.set(button, pt);
+    remoteQueue({type:'down', button, ...pt});
   });
   window.addEventListener('mouseup', e=>{
-    if(!remote || isSyntheticMouse()) return;
-    remoteQueue({type:'up', button:['left','middle','right'][e.button]||'left',
-      ...remoteNorm(e)});
+    if(!remote || remoteIsWatchMode() || isSyntheticMouse()) return;
+    const button = ['left','middle','right'][e.button] || 'left';
+    if(remote.heldButtons) remote.heldButtons.delete(button);
+    remoteQueue({type:'up', button, ...remoteNorm(e)});
   });
   v.addEventListener('contextmenu', e=>e.preventDefault());
 
@@ -1809,7 +2034,7 @@ function remoteNorm(e){
   const TOUCH_LONG_PRESS_MS = 550;
   const TOUCH_PINCH_DEADZONE = 8;
   const touchState = {
-    mode: 'idle', // idle | pending | drag | longpress | two_finger | cooldown
+    mode: 'idle', // idle | pending | drag | longpress | two_finger | watch_pan | cooldown
     startX: 0, startY: 0,
     lastX: 0, lastY: 0,
     lastEmitAt: 0,
@@ -1822,6 +2047,17 @@ function remoteNorm(e){
   function clearLongPress(){
     if(touchState.timer){ clearTimeout(touchState.timer); touchState.timer = null; }
   }
+  remoteResetTouchState = function(releaseDrag){
+    clearLongPress();
+    if(releaseDrag && remote && touchState.mode === 'drag'){
+      const pt = remoteNorm({clientX: touchState.lastX, clientY: touchState.lastY});
+      if(remote.heldButtons) remote.heldButtons.delete('left');
+      remoteQueue({type:'move', ...pt});
+      remoteQueue({type:'up', button:'left', ...pt});
+    }
+    touchState.mode = 'idle';
+    touchState.pinchActive = false;
+  };
   function touchDist(t1, t2){
     const dx = t2.clientX - t1.clientX, dy = t2.clientY - t1.clientY;
     return Math.hypot(dx, dy);
@@ -1832,9 +2068,30 @@ function remoteNorm(e){
   v.addEventListener('touchstart', e=>{
     lastTouchAt = performance.now();
     if(!remote) return;
+    const ts = e.touches;
+    if(remoteIsWatchMode()){
+      clearLongPress();
+      if(ts.length >= 2){
+        e.preventDefault();
+        const mid = touchMid(ts[0], ts[1]);
+        touchState.mode = 'two_finger';
+        touchState.pinchStartDist = touchDist(ts[0], ts[1]);
+        touchState.pinchStartScale = remoteView.scale;
+        touchState.pinchActive = false;
+        touchState.midX = mid.clientX;
+        touchState.midY = mid.clientY;
+      }else if(ts.length === 1 && remoteView.scale > 1.01){
+        e.preventDefault();
+        touchState.mode = 'watch_pan';
+        touchState.lastX = ts[0].clientX;
+        touchState.lastY = ts[0].clientY;
+      }else{
+        touchState.mode = 'idle';
+      }
+      return;
+    }
     e.preventDefault();
     v.focus();
-    const ts = e.touches;
     if(ts.length === 1 && (touchState.mode === 'idle' || touchState.mode === 'cooldown')){
       const t = ts[0];
       touchState.mode = 'pending';
@@ -1842,7 +2099,7 @@ function remoteNorm(e){
       touchState.lastX = t.clientX; touchState.lastY = t.clientY;
       clearLongPress();
       touchState.timer = setTimeout(()=>{
-        if(touchState.mode !== 'pending' || !remote) return;
+        if(touchState.mode !== 'pending' || !remote || remoteIsWatchMode()) return;
         touchState.mode = 'longpress';
         const pt = remoteNorm({clientX: touchState.startX, clientY: touchState.startY});
         remoteQueue({type:'move', ...pt});
@@ -1854,6 +2111,7 @@ function remoteNorm(e){
       clearLongPress();
       if(touchState.mode === 'drag'){
         const pt = remoteNorm({clientX: touchState.lastX, clientY: touchState.lastY});
+        if(remote.heldButtons) remote.heldButtons.delete('left');
         remoteQueue({type:'up', button:'left', ...pt});
       }
       const mid = touchMid(ts[0], ts[1]);
@@ -1868,8 +2126,44 @@ function remoteNorm(e){
   v.addEventListener('touchmove', e=>{
     lastTouchAt = performance.now();
     if(!remote) return;
-    e.preventDefault();
     const ts = e.touches;
+    if(remoteIsWatchMode()){
+      if(ts.length >= 2 && touchState.mode === 'two_finger'){
+        e.preventDefault();
+        const mid = touchMid(ts[0], ts[1]);
+        const dist = touchDist(ts[0], ts[1]);
+        const dx = mid.clientX - touchState.midX;
+        const dy = mid.clientY - touchState.midY;
+        touchState.midX = mid.clientX;
+        touchState.midY = mid.clientY;
+        if(!touchState.pinchActive && Math.abs(dist - touchState.pinchStartDist) >= TOUCH_PINCH_DEADZONE){
+          touchState.pinchActive = true;
+        }
+        if(touchState.pinchActive && touchState.pinchStartDist > 0){
+          remoteView.scale = Math.min(4, Math.max(1, touchState.pinchStartScale * (dist / touchState.pinchStartDist)));
+          remoteView.tx += dx;
+          remoteView.ty += dy;
+          remoteClampViewPan();
+          remoteApplyView();
+        }else if(remoteView.scale > 1.01){
+          remoteView.tx += dx;
+          remoteView.ty += dy;
+          remoteClampViewPan();
+          remoteApplyView();
+        }
+      }else if(ts.length === 1 && touchState.mode === 'watch_pan'){
+        e.preventDefault();
+        const t = ts[0];
+        remoteView.tx += t.clientX - touchState.lastX;
+        remoteView.ty += t.clientY - touchState.lastY;
+        touchState.lastX = t.clientX;
+        touchState.lastY = t.clientY;
+        remoteClampViewPan();
+        remoteApplyView();
+      }
+      return;
+    }
+    e.preventDefault();
     if(ts.length === 1 && (touchState.mode === 'pending' || touchState.mode === 'drag')){
       const t = ts[0];
       const moved = Math.hypot(t.clientX - touchState.startX, t.clientY - touchState.startY);
@@ -1877,6 +2171,8 @@ function remoteNorm(e){
         clearLongPress();
         touchState.mode = 'drag';
         const startPt = remoteNorm({clientX: touchState.startX, clientY: touchState.startY});
+        if(!remote.heldButtons) remote.heldButtons = new Map();
+        remote.heldButtons.set('left', startPt);
         remoteQueue({type:'move', ...startPt});
         remoteQueue({type:'down', button:'left', ...startPt});
       }
@@ -1885,7 +2181,9 @@ function remoteNorm(e){
         const now = performance.now();
         if(now - touchState.lastEmitAt >= 16){
           touchState.lastEmitAt = now;
-          remoteQueue({type:'move', ...remoteNorm(t)});
+          const pt = remoteNorm(t);
+          if(remote.heldButtons) remote.heldButtons.set('left', pt);
+          remoteQueue({type:'move', ...pt});
         }
       }
     }else if(ts.length >= 2 && touchState.mode === 'two_finger'){
@@ -1918,8 +2216,15 @@ function remoteNorm(e){
   function handleTouchEnd(e){
     lastTouchAt = performance.now();
     if(!remote){ clearLongPress(); touchState.mode = 'idle'; return; }
-    e.preventDefault();
     const remaining = e.touches ? e.touches.length : 0;
+    if(remoteIsWatchMode()){
+      clearLongPress();
+      if(touchState.mode === 'two_finger' || touchState.mode === 'watch_pan') e.preventDefault();
+      if(remaining === 0) touchState.mode = 'idle';
+      else if(touchState.mode === 'two_finger') touchState.mode = 'cooldown';
+      return;
+    }
+    e.preventDefault();
     if(touchState.mode === 'two_finger'){
       if(remaining === 0) touchState.mode = 'idle';
       else touchState.mode = 'cooldown';
@@ -1935,6 +2240,7 @@ function remoteNorm(e){
       remoteQueue({type:'up', button:'left', ...pt});
     }else if(touchState.mode === 'drag'){
       const pt = remoteNorm({clientX: touchState.lastX, clientY: touchState.lastY});
+      if(remote.heldButtons) remote.heldButtons.delete('left');
       remoteSyncFloatMouseToNorm(pt.nx, pt.ny);
       remoteQueue({type:'move', ...pt});
       remoteQueue({type:'up', button:'left', ...pt});
@@ -1944,6 +2250,7 @@ function remoteNorm(e){
   v.addEventListener('touchend', handleTouchEnd, {passive:false});
   v.addEventListener('touchcancel', handleTouchEnd, {passive:false});
   v.addEventListener('wheel', e=>{
+    if(!remote || remoteIsWatchMode()) return;
     e.preventDefault();
     const mult = e.deltaMode === 1 ? 32 : (e.deltaMode === 2 ? 320 : 1);
     remoteQueue({type:'wheel', delta_y: Math.round(-e.deltaY * mult),
@@ -1954,12 +2261,12 @@ function remoteNorm(e){
     ime.addEventListener('compositionstart', ()=>{ ime.composing = true; });
     ime.addEventListener('compositionend', e=>{
       ime.composing = false;
-      if(remote && e.data) remoteQueue({type:'text', text:e.data});
+      if(remote && !remoteIsWatchMode() && e.data) remoteQueue({type:'text', text:e.data});
       ime.value = '';
     });
     ime.addEventListener('input', ()=>{
       // Non-composition text (only when user explicitly focuses ime).
-      if(remote && ime.value && !ime.composing){
+      if(remote && !remoteIsWatchMode() && ime.value && !ime.composing){
         remoteQueue({type:'text', text:ime.value}); ime.value='';
       }
     });
@@ -2004,7 +2311,7 @@ function remoteNorm(e){
   // shortcuts (Ctrl+V, Ctrl+W, Space, etc.) and forward scancode-equivalent
   // key_down/key_up so the remote PC's own IME and shortcuts handle them.
   window.addEventListener('keydown', e=>{
-    if(!remote) return;
+    if(!remote || remoteIsWatchMode()) return;
     const ae = document.activeElement;
     if(inField(ae) && ae !== ime) return;
     const key = remoteKeyName(e);
@@ -2016,7 +2323,7 @@ function remoteNorm(e){
     remoteQueue({type:'key_down', key});
   }, true);
   window.addEventListener('keyup', e=>{
-    if(!remote) return;
+    if(!remote || remoteIsWatchMode()) return;
     const ae = document.activeElement;
     if(inField(ae) && ae !== ime) return;
     const key = remoteKeyName(e);
@@ -2039,7 +2346,7 @@ let remoteFloatState = {
 };
 
 function remoteSendKeyTap(key){
-  if(!remote) return;
+  if(!remote || remoteIsWatchMode()) return;
   remoteQueue({type:'key_down', key});
   remoteQueue({type:'key_up', key});
 }
@@ -2067,8 +2374,9 @@ function remoteEnsureKbUi(){
   const w = $('remoteWrap');
   if(!w) return null;
   const isMobile = remoteIsMobileUi();
+  const allowInput = isMobile && !remoteIsWatchMode();
   let fab = $('remoteKbFab');
-  if(isMobile && !fab){
+  if(allowInput && !fab){
     fab = document.createElement('button');
     fab.id = 'remoteKbFab';
     fab.type = 'button';
@@ -2076,9 +2384,9 @@ function remoteEnsureKbUi(){
     fab.addEventListener('click', ev=>{ ev.stopPropagation(); remoteToggleKeyboard(); });
     w.appendChild(fab);
   }
-  if(fab) fab.classList.toggle('hidden', !isMobile);
+  if(fab) fab.classList.toggle('hidden', !allowInput);
   const kbBtn = $('remoteKbBtn');
-  if(kbBtn) kbBtn.classList.toggle('hidden', !isMobile);
+  if(kbBtn) kbBtn.classList.toggle('hidden', !allowInput);
   let bar = $('remoteKbBar');
   if(!bar){
     bar = document.createElement('div');
@@ -2101,11 +2409,11 @@ function remoteEnsureKbUi(){
       inp.addEventListener('compositionend', e=>{
         inp.composing = false;
         const text = e.data || inp.value || '';
-        if(remote && text) remoteQueue({type:'text', text});
+        if(remote && !remoteIsWatchMode() && text) remoteQueue({type:'text', text});
         inp.value = '';
       });
       inp.addEventListener('input', e=>{
-        if(!remote || inp.composing || (e && e.isComposing)) return;
+        if(!remote || remoteIsWatchMode() || inp.composing || (e && e.isComposing)) return;
         const it = (e && e.inputType) || '';
         if(it === 'deleteContentBackward'){
           remoteSendKeyTap('Backspace');
@@ -2123,7 +2431,7 @@ function remoteEnsureKbUi(){
         }
       });
       inp.addEventListener('keydown', e=>{
-        if(!remote || inp.composing || e.isComposing) return;
+        if(!remote || remoteIsWatchMode() || inp.composing || e.isComposing) return;
         if(e.key === 'Backspace' && !inp.value){
           e.preventDefault();
           remoteSendKeyTap('Backspace');
@@ -2142,11 +2450,13 @@ function remoteEnsureKbUi(){
     }
     const bs = $('remoteKbBsBtn');
     if(bs) bs.addEventListener('click', ()=>{
+      if(remoteIsWatchMode()) return;
       remoteSendKeyTap('Backspace');
       const i = $('remoteMobileKbInput'); if(i) i.focus();
     });
     const en = $('remoteKbEnterBtn');
     if(en) en.addEventListener('click', ()=>{
+      if(remoteIsWatchMode()) return;
       const i = $('remoteMobileKbInput');
       if(remote && i && i.value){ remoteQueue({type:'text', text: i.value}); i.value = ''; }
       remoteSendKeyTap('Enter');
@@ -2160,6 +2470,11 @@ function remoteEnsureKbUi(){
 
 function remoteOpenKeyboard(){
   if(!remote){ toast('请先连接远程桌面'); return; }
+  if(remoteIsWatchMode()){
+    remoteCloseKeyboard();
+    toast('当前为观看模式，无法输入键盘');
+    return;
+  }
   const bar = remoteEnsureKbUi();
   if(!bar) return;
   remoteKbOpen = true;
@@ -2224,6 +2539,7 @@ function remoteSyncFloatMouseToNorm(nx, ny){
 
 function remoteSendFloatAction(type, extra){
   if(!remote){ toast('请先连接远程桌面'); return; }
+  if(remoteIsWatchMode()){ toast('当前为观看模式，无法操控鼠标'); return; }
   const pt = {nx: remoteFloatState.nx, ny: remoteFloatState.ny};
   if(type === 'click'){
     const btn = (extra && extra.button) || 'left';
@@ -2238,7 +2554,7 @@ function remoteSendFloatAction(type, extra){
 function remoteEnsureFloatMouse(){
   const toggleBtn = $('remoteFloatMouseToggle');
   const existing = $('remoteFloatMouse');
-  if(!remoteIsMobileUi()){
+  if(!remoteIsMobileUi() || remoteIsWatchMode()){
     if(toggleBtn) toggleBtn.classList.add('hidden');
     if(existing) existing.classList.add('hidden');
     return null;
@@ -2293,7 +2609,7 @@ function remoteEnsureFloatMouse(){
       remoteFloatState.nx = center.nx;
       remoteFloatState.ny = center.ny;
       const now = performance.now();
-      if(remote && now - lastEmit >= 16){
+      if(remote && !remoteIsWatchMode() && now - lastEmit >= 16){
         lastEmit = now;
         remoteQueue({type:'move', nx: center.nx, ny: center.ny});
       }

@@ -42,6 +42,7 @@ font-family:inherit;margin-bottom:2px}
 #remoteHud .hud-k{color:#aeb8cc}
 #remoteHud .lag-ok{color:#5ee39a}#remoteHud .lag-warn{color:#ffc45e}
 #remoteHud .lag-bad{color:#ff7a72}#remoteHud .hud-warn{color:#ffc45e;font-weight:650}
+#remoteHud .hud-watch{color:#7fb2ff;font-weight:650}
 #remoteWrap:fullscreen{width:100%;height:100%;border:0;border-radius:0}
 #remoteWrap:fullscreen video{width:100%;height:100%}
 #remoteCcBtn{position:absolute;top:8px;right:8px;z-index:7;display:inline-flex;align-items:center;
@@ -142,3 +143,5 @@ border-bottom:1px solid rgba(255,255,255,.1)}
 #remoteFloatMouse .fm-mid .fm-btn:last-child{border-bottom:0}
 #remoteKbBar.hidden,#remoteKbFab.hidden,#remoteFloatMouse.hidden,
 #remoteKbBtn.hidden,#remoteFloatMouseToggle.hidden{display:none}
+#remoteWrap.is-watch-mode .cc-control-only,#remoteVkeys.is-watch-mode{opacity:.48}
+#remoteWrap.is-watch-mode .cc-control-only:hover{opacity:.65}
