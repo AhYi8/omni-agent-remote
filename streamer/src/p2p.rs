@@ -15,9 +15,10 @@ pub use stun::{build_stun_binding_request, parse_stun_binding_response};
 
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use str0m::change::SdpOffer;
 use str0m::channel::ChannelId;
@@ -42,9 +43,11 @@ enum P2pCmd {
 enum FileJob {
     List(String),
     Down { dir: String, name: String },
-    UpStart { id: u32, name: String, size: u64 },
+    UpStart { id: u32, name: String, size: u64, sha256: Option<String> },
     UpChunk { id: u32, data: String },
     UpEnd { id: u32 },
+    UpCancel { id: u32 },
+    CancelAll,
 }
 
 /// File IO runs on its own thread: on macOS, reading ~/Desktop or
@@ -52,16 +55,76 @@ enum FileJob {
 /// Doing that on the P2P thread froze video + DataChannel (black screen,
 /// then ICE disconnect). Responses go back through dc_out.
 fn spawn_file_worker(dc_out_tx: mpsc::SyncSender<String>) -> mpsc::Sender<FileJob> {
+    spawn_file_worker_with(
+        dc_out_tx,
+        crate::file_transfer::UPLOAD_IDLE_TIMEOUT,
+        None,
+    )
+    .0
+}
+
+fn spawn_file_worker_with(
+    dc_out_tx: mpsc::SyncSender<String>,
+    idle_timeout: Duration,
+    upload_dir_override: Option<PathBuf>,
+) -> (mpsc::Sender<FileJob>, std::thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel::<FileJob>();
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("p2p-file-io".into())
         .spawn(move || {
+            let expired = if let Some(dir) = upload_dir_override.as_deref() {
+                crate::file_transfer::cleanup_expired_uploads(
+                    dir,
+                    SystemTime::now(),
+                    crate::file_transfer::STALE_PARTIAL_AGE,
+                )
+            } else {
+                crate::file_transfer::cleanup_expired_uploads_default()
+            };
+            if expired > 0 {
+                eprintln!("文件上传清理：启动时回收了 {expired} 个过期临时文件");
+            }
             let mut active_upload: Option<crate::file_transfer::ActiveUpload> = None;
             let mut out_file_id: u32 = 1;
             let send = |msg: String| {
                 let _ = dc_out_tx.send(msg);
             };
-            while let Ok(job) = rx.recv() {
+            loop {
+                let job = if let Some(up) = active_upload.as_ref() {
+                    let idle = up.idle_for();
+                    if idle >= idle_timeout {
+                        if let Some(up) = active_upload.take() {
+                            let id = up.id;
+                            drop(up);
+                            send(serde_json::json!({
+                                "type": "file_up_err", "id": id,
+                                "error": "上传超时，已清理未完成文件",
+                            }).to_string());
+                        }
+                        continue;
+                    }
+                    let wait = idle_timeout.saturating_sub(idle);
+                    match rx.recv_timeout(wait) {
+                        Ok(job) => job,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if let Some(up) = active_upload.take() {
+                                let id = up.id;
+                                drop(up);
+                                send(serde_json::json!({
+                                    "type": "file_up_err", "id": id,
+                                    "error": "上传超时，已清理未完成文件",
+                                }).to_string());
+                            }
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(job) => job,
+                        Err(_) => break,
+                    }
+                };
                 match job {
                     FileJob::List(dir) => {
                         let msg = match crate::file_transfer::list_dir_entries_checked(&dir) {
@@ -98,9 +161,26 @@ fn spawn_file_worker(dc_out_tx: mpsc::SyncSender<String>) -> mpsc::Sender<FileJo
                             }).to_string()),
                         }
                     }
-                    FileJob::UpStart { id, name, size } => {
+                    FileJob::UpStart { id, name, size, sha256 } => {
+                        // 新上传开始会中止同连接上未结束的旧上传，并清理其临时文件。
                         active_upload = None;
-                        match crate::file_transfer::ActiveUpload::start(id, &name, size) {
+                        let started = if let Some(dir) = upload_dir_override.as_deref() {
+                            crate::file_transfer::ActiveUpload::start_in(
+                                dir,
+                                id,
+                                &name,
+                                size,
+                                sha256.as_deref(),
+                            )
+                        } else {
+                            crate::file_transfer::ActiveUpload::start(
+                                id,
+                                &name,
+                                size,
+                                sha256.as_deref(),
+                            )
+                        };
+                        match started {
                             Ok(up) => active_upload = Some(up),
                             Err(e) => send(serde_json::json!({
                                 "type": "file_up_err", "id": id, "error": e,
@@ -108,14 +188,10 @@ fn spawn_file_worker(dc_out_tx: mpsc::SyncSender<String>) -> mpsc::Sender<FileJo
                         }
                     }
                     FileJob::UpChunk { id, data } => {
-                        let mut failed: Option<String> = None;
-                        if let Some(up) = active_upload.as_mut() {
-                            if up.id == id {
-                                if let Err(e) = up.write_b64(&data) {
-                                    failed = Some(e);
-                                }
-                            }
-                        }
+                        let failed = match active_upload.as_mut() {
+                            Some(up) if up.id == id => up.write_b64(&data).err(),
+                            _ => None,
+                        };
                         if let Some(e) = failed {
                             active_upload = None;
                             send(serde_json::json!({
@@ -124,26 +200,33 @@ fn spawn_file_worker(dc_out_tx: mpsc::SyncSender<String>) -> mpsc::Sender<FileJo
                         }
                     }
                     FileJob::UpEnd { id } => {
-                        if let Some(up) = active_upload.take() {
-                            if up.id == id {
-                                let msg = match up.finish() {
-                                    Ok((name, path, size)) => serde_json::json!({
-                                        "type": "file_up_done", "id": id,
-                                        "name": name, "path": path, "size": size,
-                                    }).to_string(),
-                                    Err(e) => serde_json::json!({
-                                        "type": "file_up_err", "id": id, "error": e,
-                                    }).to_string(),
-                                };
-                                send(msg);
-                            }
+                        if active_upload.as_ref().is_some_and(|up| up.id == id) {
+                            let up = active_upload.take().expect("checked active upload");
+                            let msg = match up.finish() {
+                                Ok((name, path, size)) => serde_json::json!({
+                                    "type": "file_up_done", "id": id,
+                                    "name": name, "path": path, "size": size,
+                                }).to_string(),
+                                Err(e) => serde_json::json!({
+                                    "type": "file_up_err", "id": id, "error": e,
+                                }).to_string(),
+                            };
+                            send(msg);
                         }
+                    }
+                    FileJob::UpCancel { id } => {
+                        if active_upload.as_ref().is_some_and(|up| up.id == id) {
+                            active_upload = None;
+                        }
+                    }
+                    FileJob::CancelAll => {
+                        active_upload = None;
                     }
                 }
             }
         })
         .expect("spawn p2p file io thread");
-    tx
+    (tx, handle)
 }
 
 struct P2pFrame {
@@ -286,6 +369,7 @@ fn run_loop(
         match cmd_rx.try_recv() {
             Ok(P2pCmd::Offer { sdp, reply }) => {
                 // Replace any previous peer cleanly.
+                let _ = file_tx.send(FileJob::CancelAll);
                 session = None;
                 last_cursor_shape = "";
                 conn_flag.store(false, Ordering::Relaxed);
@@ -438,6 +522,7 @@ fn run_loop(
                             IceConnectionState::Disconnected => {
                                 sess.connected = false;
                                 conn_flag.store(false, Ordering::Relaxed);
+                                let _ = file_tx.send(FileJob::CancelAll);
                                 drop_session = true;
                                 "disconnected"
                             }
@@ -466,6 +551,25 @@ fn run_loop(
                         sess.dc_id = Some(id);
                         dco_flag.store(true, Ordering::Relaxed);
                         eprintln!("p2p: datachannel open id={id:?} label={label}");
+                        // 新增可选文件能力只走原数据通道，老浏览器会忽略未知消息。
+                        if label == "input" {
+                            if let Some(mut ch) = sess.rtc.channel(id) {
+                                let caps = serde_json::json!({
+                                    "type": "file_caps",
+                                    "version": 1,
+                                    "cancel": true,
+                                    "sha256": true,
+                                })
+                                .to_string();
+                                let _ = ch.write(false, caps.as_bytes());
+                            }
+                        }
+                    }
+                    Event::ChannelClose(id) => {
+                        if sess.dc_id == Some(id) {
+                            sess.dc_id = None;
+                            let _ = file_tx.send(FileJob::CancelAll);
+                        }
                     }
                     Event::ChannelData(cd) => match parse_dc_message(&cd.data) {
                         DcAction::Input(events) => {
@@ -551,14 +655,17 @@ fn run_loop(
                         DcAction::FileList(dir) => {
                             let _ = file_tx.send(FileJob::List(dir));
                         }
-                        DcAction::FileUpStart { id, name, size } => {
-                            let _ = file_tx.send(FileJob::UpStart { id, name, size });
+                        DcAction::FileUpStart { id, name, size, sha256 } => {
+                            let _ = file_tx.send(FileJob::UpStart { id, name, size, sha256 });
                         }
                         DcAction::FileUpChunk { id, data } => {
                             let _ = file_tx.send(FileJob::UpChunk { id, data });
                         }
                         DcAction::FileUpEnd { id } => {
                             let _ = file_tx.send(FileJob::UpEnd { id });
+                        }
+                        DcAction::FileUpCancel { id } => {
+                            let _ = file_tx.send(FileJob::UpCancel { id });
                         }
                         DcAction::FileDownReq { dir, name } => {
                             let _ = file_tx.send(FileJob::Down { dir, name });
@@ -569,6 +676,7 @@ fn run_loop(
                 },
                 Err(e) => {
                     eprintln!("p2p: poll_output error: {e}");
+                    let _ = file_tx.send(FileJob::CancelAll);
                     drop_session = true;
                     break Instant::now();
                 }
@@ -625,6 +733,7 @@ fn run_loop(
         }
         if fatal {
             conn_flag.store(false, Ordering::Relaxed);
+            let _ = file_tx.send(FileJob::CancelAll);
             session = None;
             continue;
         }
@@ -632,6 +741,7 @@ fn run_loop(
             if let Err(e) = sess.rtc.handle_input(Input::Timeout(Instant::now())) {
                 eprintln!("p2p: handle_input error: {e}");
                 conn_flag.store(false, Ordering::Relaxed);
+                let _ = file_tx.send(FileJob::CancelAll);
                 session = None;
             }
         }
@@ -694,4 +804,162 @@ fn create_session(offer_sdp: &str) -> anyhow::Result<(Session, String)> {
         },
         answer.to_sdp_string(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "omni_p2p_file_test_{tag}_{}_{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn partial_count(dir: &PathBuf) -> usize {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if condition() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        condition()
+    }
+
+    fn recv_json(
+        rx: &mpsc::Receiver<String>,
+        timeout: Duration,
+    ) -> Option<serde_json::Value> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            match rx.recv_timeout(remaining) {
+                Ok(raw) => return Some(serde_json::from_str(&raw).unwrap()),
+                Err(mpsc::RecvTimeoutError::Timeout) => return None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    }
+
+    #[test]
+    fn file_worker_cancel_and_disconnect_clean_partials() {
+        let dir = test_dir("cancel");
+        let (out_tx, out_rx) = mpsc::sync_channel(32);
+        let (tx, handle) =
+            spawn_file_worker_with(out_tx, Duration::from_secs(5), Some(dir.clone()));
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"ab");
+
+        tx.send(FileJob::UpStart {
+            id: 1,
+            name: "cancel.bin".into(),
+            size: 4,
+            sha256: None,
+        })
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(2), || partial_count(&dir) == 1));
+        tx.send(FileJob::UpChunk {
+            id: 1,
+            data: b64.clone(),
+        })
+        .unwrap();
+        tx.send(FileJob::UpCancel { id: 1 }).unwrap();
+        assert!(wait_until(Duration::from_secs(2), || partial_count(&dir) == 0));
+        assert!(!dir.join("cancel.bin").exists());
+
+        // 模拟 ICE/DataChannel 断开：CancelAll 清理尚未完成的上传，不留下临时或最终文件。
+        tx.send(FileJob::UpStart {
+            id: 2,
+            name: "disconnect.bin".into(),
+            size: 4,
+            sha256: None,
+        })
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(2), || partial_count(&dir) == 1));
+        tx.send(FileJob::UpChunk {
+            id: 2,
+            data: b64,
+        })
+        .unwrap();
+        tx.send(FileJob::CancelAll).unwrap();
+        assert!(wait_until(Duration::from_secs(2), || partial_count(&dir) == 0));
+        assert!(!dir.join("disconnect.bin").exists());
+
+        drop(tx);
+        handle.join().unwrap();
+        let mut saw_done = false;
+        while let Ok(raw) = out_rx.try_recv() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                saw_done |= v["type"] == "file_up_done";
+            }
+        }
+        assert!(!saw_done);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_worker_timeout_cleans_partial_and_reports_error() {
+        let dir = test_dir("timeout");
+        let (out_tx, out_rx) = mpsc::sync_channel(32);
+        let (tx, handle) =
+            spawn_file_worker_with(out_tx, Duration::from_millis(120), Some(dir.clone()));
+        tx.send(FileJob::UpStart {
+            id: 7,
+            name: "stalled.bin".into(),
+            size: 4,
+            sha256: None,
+        })
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(2), || partial_count(&dir) == 1));
+        let msg = recv_json(&out_rx, Duration::from_secs(2)).expect("应收到超时回执");
+        assert_eq!(msg["type"], "file_up_err");
+        assert_eq!(msg["id"], 7);
+        assert!(msg["error"].as_str().unwrap_or("").contains("超时"));
+        assert!(wait_until(Duration::from_secs(2), || partial_count(&dir) == 0));
+        assert!(!dir.join("stalled.bin").exists());
+
+        drop(tx);
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_worker_startup_reclaims_expired_partial() {
+        let dir = test_dir("startup_cleanup");
+        let expired = dir.join(".omni-upload-expired.part");
+        let file = std::fs::File::create(&expired).unwrap();
+        let old_time = SystemTime::now() - Duration::from_secs(48 * 60 * 60);
+        file.set_modified(old_time).unwrap();
+        drop(file);
+
+        let (out_tx, _out_rx) = mpsc::sync_channel(8);
+        let (tx, handle) =
+            spawn_file_worker_with(out_tx, Duration::from_secs(1), Some(dir.clone()));
+        assert!(wait_until(Duration::from_secs(2), || !expired.exists()));
+        drop(tx);
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

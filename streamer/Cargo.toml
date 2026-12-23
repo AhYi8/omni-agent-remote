@@ -17,6 +17,7 @@ env_logger = "0.11"
 anyhow = "1.0"
 md5 = "0.7"
 base64 = "0.22"
+sha2 = "0.10"
 
 # Capture + hardware encode, reused from RustDesk (scrap MIT, hwcodec MIT/Apache).
 # Pinned to the exact rev audited 2026-12-17. Windows-only: the Linux
@@ -37,6 +38,7 @@ windows = { version = "0.51", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_WinRT",

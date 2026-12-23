@@ -433,6 +433,7 @@ function remoteSetMode(mode){
   }
   if(next === 'watch'){
     // 切入观看模式前，先安全释放已按下的键盘键、修饰键、鼠标键与触摸状态
+    remoteCancelUpload('watch');
     if(remote) remoteReleaseActiveInputs();
     else remoteUnlockKeys();
     remoteMode = 'watch';
@@ -765,6 +766,52 @@ function remoteForceIdr(){
   try{ remote.p2pDc.send(JSON.stringify({type:'force_idr'})); toast('已请求刷新关键帧'); }catch(_){}
   remoteFocusVideo();
 }
+let remoteUploadState = null;
+let remoteUploadCancelBtn = null;
+function remoteSyncUploadCancelBtn(){
+  const canCancel = !!(remoteUploadState && remoteUploadState.started &&
+    remoteUploadState.caps && remoteUploadState.caps.cancel);
+  if(remoteUploadCancelBtn) remoteUploadCancelBtn.style.display = canCancel ? '' : 'none';
+}
+function remoteCancelUpload(reason){
+  const up = remoteUploadState;
+  if(!up) return false;
+  remoteUploadState = null;
+  up.cancelled = true;
+  if(up.started && up.dc && up.dc.readyState === 'open' &&
+     up.caps && up.caps.cancel){
+    try{ up.dc.send(JSON.stringify({type:'file_up_cancel', id:up.id})); }catch(_){}
+  }
+  up.started = false;
+  remoteSyncUploadCancelBtn();
+  const st = $('ccFileStatus');
+  if(reason === 'watch'){
+    if(st) st.textContent = '上传已取消：已切换为观看模式';
+    toast('已切换为观看模式，停止文件上传');
+  }else if(reason === 'disconnect'){
+    if(st) st.textContent = '上传中断：P2P 连接已断开';
+    toast('上传中断：连接已断开');
+  }else{
+    if(st) st.textContent = '上传已取消';
+    toast('已取消上传');
+  }
+  return true;
+}
+function remoteSetupUploadCancelButton(){
+  if(remoteUploadCancelBtn) return;
+  const sec = $('ccFileSec');
+  const grid = sec && sec.querySelector ? sec.querySelector('.cc-grid3') : null;
+  if(!grid || typeof document === 'undefined' || !document.createElement ||
+     !grid.appendChild) return;
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'cc-btn cc-control-only';
+  btn.textContent = '取消上传';
+  btn.style.display = 'none';
+  btn.onclick = ()=>remoteCancelUpload('button');
+  grid.appendChild(btn);
+  remoteUploadCancelBtn = btn;
+}
 function remoteListFiles(dir){
   if(remoteIsWatchMode()){ toast('观看模式禁止浏览被控端文件'); return; }
   if(!(remote && remote.p2pDc && remote.p2pDc.readyState === 'open')){
@@ -824,17 +871,28 @@ async function remoteUploadFile(file){
   const dc = cur.p2pDc;
   const gen = cur.gen;
   const st = $('ccFileStatus');
-  const canSend = () => {
-    if(remoteIsWatchMode()){
-      if(st) st.textContent = '上传已取消：已切换为观看模式';
-      toast('已切换为观看模式，停止文件上传');
-      return false;
+  let up = null;
+  let halted = false;
+  const stopUpload = reason=>{
+    if(halted) return false;
+    halted = true;
+    if(up && remoteUploadState === up){
+      remoteCancelUpload(reason);
+    }else{
+      if(st) st.textContent = reason === 'watch'
+        ? '上传已取消：已切换为观看模式' : '上传中断：P2P 连接已断开';
+      toast(reason === 'watch'
+        ? '已切换为观看模式，停止文件上传' : '上传中断：连接已断开');
     }
+    return false;
+  };
+  const canSend = () => {
+    if(halted) return false;
+    if(up && (up.cancelled || remoteUploadState !== up)){ halted = true; return false; }
+    if(remoteIsWatchMode()) return stopUpload('watch');
     if(!remote || remote !== cur || remote.gen !== gen ||
        remote.p2pDc !== dc || dc.readyState !== 'open'){
-      if(st) st.textContent = '上传中断：P2P 连接已断开';
-      toast('上传中断：连接已断开');
-      return false;
+      return stopUpload('disconnect');
     }
     return true;
   };
@@ -848,8 +906,24 @@ async function remoteUploadFile(file){
     return;
   }
   if(!canSend()) return;
+  const caps = cur.fileCaps || {};
+  let sha256 = '';
+  if(caps.sha256 && typeof crypto !== 'undefined' && crypto.subtle && crypto.subtle.digest){
+    try{
+      const digest = await crypto.subtle.digest('SHA-256', buf);
+      const bytes = new Uint8Array(digest);
+      for(let i=0;i<bytes.length;i++) sha256 += bytes[i].toString(16).padStart(2,'0');
+    }catch(_){ sha256 = ''; }
+  }
+  if(!canSend()) return;
   const id = Date.now() & 0xfffffff;
-  dc.send(JSON.stringify({type:'file_up_start', id, name:file.name, size:file.size}));
+  up = {id, dc, gen, caps, started:false, cancelled:false};
+  remoteUploadState = up;
+  const startMsg = {type:'file_up_start', id, name:file.name, size:file.size};
+  if(sha256) startMsg.sha256 = sha256;
+  dc.send(JSON.stringify(startMsg));
+  up.started = true;
+  remoteSyncUploadCancelBtn();
   const chunkSz = 16384;
   for(let off = 0; off < buf.length; off += chunkSz){
     while(dc.bufferedAmount > 2 * 1024 * 1024 && dc.readyState === 'open' &&
@@ -875,6 +949,9 @@ async function remoteUploadFile(file){
   }
   if(!canSend()) return;
   dc.send(JSON.stringify({type:'file_up_end', id}));
+  up.started = false;
+  if(remoteUploadState === up) remoteUploadState = null;
+  remoteSyncUploadCancelBtn();
 }
 (function(){
   const wrap = $('remoteWrap');
@@ -1749,6 +1826,8 @@ async function remoteTryP2p(){
         if(msg && msg.type === 'pong' && typeof msg.t === 'number'){
           cur.rttMs = Math.max(0, performance.now() - msg.t);
           remoteHudUpdate();
+        } else if(msg && msg.type === 'file_caps'){
+          cur.fileCaps = {cancel: msg.cancel === true, sha256: msg.sha256 === true};
         } else if(msg && msg.type === 'cursor' && typeof msg.shape === 'string'){
           cur.cursorShape = msg.shape;
           if(!remoteIsWatchMode() && remotePrefs.mouseMode !== 'local'){
@@ -1771,11 +1850,21 @@ async function remoteTryP2p(){
           cur._clipImg = null;
           remoteShowSyncedImg(b64);
         } else if(msg && msg.type === 'file_up_done'){
+          if(remoteUploadState && remoteUploadState.id === msg.id){
+            remoteUploadState.cancelled = true;
+            remoteUploadState = null;
+            remoteSyncUploadCancelBtn();
+          }
           const st = $('ccFileStatus');
           const loc = msg.path ? (' -> ' + msg.path) : '';
           if(st) st.textContent = '已上传：' + msg.name + '（' + (msg.size/1024).toFixed(1) + ' KB）' + loc;
           toast('文件已保存到远端：' + msg.name);
         } else if(msg && msg.type === 'file_up_err'){
+          if(remoteUploadState && remoteUploadState.id === msg.id){
+            remoteUploadState.cancelled = true;
+            remoteUploadState = null;
+            remoteSyncUploadCancelBtn();
+          }
           const st = $('ccFileStatus');
           if(st) st.textContent = '上传失败：' + msg.error;
           toast('上传失败：' + msg.error);
@@ -1839,6 +1928,7 @@ async function remoteTryP2p(){
     dc.onopen = ()=>{ dcReady = true; activate(); };
     dc.onclose = ()=>{
       if(!remote || remote.gen !== gen) return;
+      remoteCancelUpload('disconnect');
       clearInterval(cur.pingTimer); cur.pingTimer = null;
       cur.p2pActive = false; cur.p2pDc = null; cur.rttMs = null;
       if(cur.whepStream){
@@ -1858,6 +1948,7 @@ async function remoteTryP2p(){
     pc.onconnectionstatechange = ()=>{
       if(remote !== cur || cur.p2pPc !== pc) return;
       if(pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed'){
+        remoteCancelUpload('disconnect');
         clearInterval(cur.pingTimer); cur.pingTimer = null;
         cur.p2pActive = false; cur.p2pDc = null; cur.rttMs = null;
         if(cur.whepStream){
@@ -1886,6 +1977,7 @@ async function remoteTryP2p(){
     await pc.setRemoteDescription({type:'answer', sdp:res.sdp});
   }catch(e){
     if(cur.p2pPc){ try{ cur.p2pPc.close(); }catch(_){} cur.p2pPc = null; }
+    if(remote === cur) remoteCancelUpload('disconnect');
     console.warn('P2P fallback to MediaMTX:', e.message || e);
   }
 }
@@ -1969,6 +2061,7 @@ async function remoteStop(notify=true, opts = {}){
   }else{
     remoteReleaseActiveInputs();
   }
+  remoteCancelUpload('disconnect');
   remote.privacyOn = false;
   remoteSyncPrivacyUi();
   if(remoteAudioOn){
@@ -3183,4 +3276,5 @@ function remoteInitOverlays(){
   }
   window.remoteSyncMobileUi();
   remoteInitOverlays();
+  remoteSetupUploadCancelButton();
 })();
