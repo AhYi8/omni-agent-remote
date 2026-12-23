@@ -28,6 +28,7 @@ use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 
 use crate::video_queue::{note_failed_send, take_keyframe_request, QueueWindow, LOG_INTERVAL};
+use crate::permission::{filter_input_events, Mode, Permission};
 use crate::InputEvent;
 use dc::{parse_dc_message, DcAction};
 use stun::{discover_stun_srflx, enumerate_local_ipv4s, select_local_ipv4};
@@ -167,6 +168,7 @@ impl P2pHandle {
     pub fn spawn(
         input_tx: mpsc::Sender<Vec<InputEvent>>,
         ctrl_tx: mpsc::Sender<P2pControl>,
+        permission: Permission,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<P2pCmd>();
         // Bounded queue: if P2P falls behind, drop frames instead of stalling capture.
@@ -188,7 +190,7 @@ impl P2pHandle {
                 let file_tx = spawn_file_worker(file_dc_out_tx);
                 run_loop(
                     cmd_rx, frame_rx, dc_out_rx, file_tx, input_tx, ctrl_tx, conn_flag, kf_flag,
-                    dco_flag, thread_drops,
+                    dco_flag, thread_drops, permission,
                 );
             })
             .expect("spawn p2p thread");
@@ -255,6 +257,30 @@ struct Session {
     connected: bool,
 }
 
+/// Outbound DataChannel messages a watch viewer may receive.
+/// Stats/monitors/notices/audio/cursor/privacy state are viewing
+/// information; clipboard and file payloads are host data.
+fn dc_out_allowed_in_watch(msg: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(msg) else {
+        return false;
+    };
+    !matches!(
+        v.get("type").and_then(|t| t.as_str()),
+        Some(
+            "clipboard"
+                | "clip_img_start"
+                | "clip_img_chunk"
+                | "clip_img_end"
+                | "file_list_res"
+                | "file_down_start"
+                | "file_down_chunk"
+                | "file_down_end"
+                | "file_up_done"
+                | "file_up_err"
+        )
+    )
+}
+
 fn run_loop(
     cmd_rx: mpsc::Receiver<P2pCmd>,
     frame_rx: mpsc::Receiver<P2pFrame>,
@@ -266,8 +292,10 @@ fn run_loop(
     kf_flag: Arc<AtomicBool>,
     dco_flag: Arc<AtomicBool>,
     full_drops: Arc<std::sync::atomic::AtomicU64>,
+    permission: Permission,
 ) {
     let mut session: Option<Session> = None;
+    let mut last_denied_log = Instant::now() - Duration::from_secs(10);
     let mut buf = vec![0u8; 2048];
     let mut last_cursor_poll = Instant::now();
     let mut last_cursor_shape: &'static str = "";
@@ -355,6 +383,14 @@ fn run_loop(
             // Push remote OS cursor shape over DataChannel only when it changes.
             if let Some(id) = sess.dc_id {
                 for msg in dc_msgs {
+                    // Watch viewers must not receive host clipboard or
+                    // file payloads, including ones queued before a
+                    // mid-session switch to watch.
+                    if !permission.allows_control()
+                        && !dc_out_allowed_in_watch(&msg)
+                    {
+                        continue;
+                    }
                     if let Some(mut ch) = sess.rtc.channel(id) {
                         let _ = ch.write(false, msg.as_bytes());
                     }
@@ -373,6 +409,11 @@ fn run_loop(
                 // Sync host Unicode text or image clipboard changes to browser (~400ms poll, 1 syscall when idle).
                 if last_clip_poll.elapsed() >= Duration::from_millis(400) {
                     last_clip_poll = Instant::now();
+                    if !permission.allows_control() {
+                        // Keep the baseline current so switching back
+                        // to control does not replay watch-era copies.
+                        last_clip_seq = crate::clipboard::sequence_number();
+                    }
                     let seq = crate::clipboard::sequence_number();
                     if seq != last_clip_seq {
                         last_clip_seq = seq;
@@ -467,8 +508,39 @@ fn run_loop(
                         dco_flag.store(true, Ordering::Relaxed);
                         eprintln!("p2p: datachannel open id={id:?} label={label}");
                     }
-                    Event::ChannelData(cd) => match parse_dc_message(&cd.data) {
+                    Event::ChannelData(cd) => {
+                        let action = parse_dc_message(&cd.data);
+                        if !permission.allows_control()
+                            && !action.allowed_in_watch()
+                        {
+                            // Server-side watch enforcement. Input
+                            // safety releases still pass (filtered,
+                            // coordinate-stripped); every other
+                            // mutating message is dropped here.
+                            match action {
+                                DcAction::Input(events) => {
+                                    let releases = filter_input_events(
+                                        events, Mode::Watch);
+                                    if !releases.is_empty() {
+                                        let _ = input_tx.send(releases);
+                                    }
+                                }
+                                other => {
+                                    if last_denied_log.elapsed()
+                                        >= Duration::from_secs(5)
+                                    {
+                                        last_denied_log = Instant::now();
+                                        eprintln!(
+                                            "p2p: denied {} in watch mode",
+                                            other.kind_name());
+                                    }
+                                }
+                            }
+                        } else {
+                        match action {
                         DcAction::Input(events) => {
+                            let events = filter_input_events(
+                                events, permission.mode());
                             if !events.is_empty() {
                                 let _ = input_tx.send(events);
                             }
@@ -564,7 +636,9 @@ fn run_loop(
                             let _ = file_tx.send(FileJob::Down { dir, name });
                         }
                         DcAction::Unknown => {}
-                    },
+                        }
+                        }
+                    }
                     _ => {}
                 },
                 Err(e) => {

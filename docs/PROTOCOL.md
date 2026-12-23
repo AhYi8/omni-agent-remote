@@ -97,7 +97,19 @@ sha256 按生产文件字节计算（CRLF），改行尾等于改版本，禁止
 | `audio`（控制） | 浏览器 → streamer | `enabled: bool` | 开关被控端 WASAPI 系统音频回环采集。 |
 | `audio`（数据） | streamer → 浏览器 | `sr: u32`（`24000`）、`n: usize`（`960`）、`p: i32`、`i: usize`、`d: string`（base64） | 仅在开启且非静音时推送 ~40ms 单声道 24 kHz IMA-ADPCM 块（`p` 为起始 predictor，`i` 为 step index，`d` 为 480 字节 ADPCM 的 base64）。 |
 
-### 4.3 P2P 信令（Offer / Answer / ICE）经网关转发格式
+### 4.3 观看权限服务端强制（capability / mode）
+
+会话权限由网关签发、streamer 强制，前端拦截只是体验层：
+
+- 字段：`capability` 是签发上限（`control` / `watch`），`mode` 是当前模式（`control` / `watch`）。`capability=watch` 的会话 `mode` 恒为 `watch`，任何请求都不能升为 `control`；`capability=control` 的会话可在两模式间即时切换、不重连。
+- 签发与切换：`POST /admin/api/remote/start` 接受 `mode`（管理员会话 `capability` 恒为 `control`），响应带 `mode` / `capability` / `permission_enforced`。切换走 `POST /admin/api/remote/mode`（管理员 Cookie + CSRF，体 `{"session_id","mode"}`）；只读会话请求 `control` 返回 403。网关记录是 HTTP 输入的权威，agent/streamer 副本是 DataChannel 的权威；`permission_enforced=false` 表示 agent/streamer 未确认（老版本），此时只有网关 HTTP 层强制，界面与审计不得声称 streamer 已强制。
+- 网关到 agent：`start_stream` / `webrtc_offer` 参数带 `mode` + `capability`；模式切换复用 `stream_set` 参数 `mode` + `capability`，agent 回 `mode_applied`。agent 启动 streamer 时传 `--remote-mode` / `--remote-capability`，运行中经 stdin `{"cmd":"set","mode":...,"capability":...}` 更新。浏览器 DataChannel 永远不能改权限。
+- HTTP 输入：`POST /admin/api/remote/input` 在 watch 下返回 403，事件不达 agent。唯一例外是纯安全释放批次（全部为 `key_up` / `up`），防止切观看时按键或鼠标键卡住；混合批次整体拒绝。
+- DataChannel（watch 白名单）：允许 `ping`、`force_idr`、`config`、`audio`、`monitor`、`action:force_idr`、`action:check_tcc`；拒绝 `input`（安全释放除外，释放事件坐标被剥离以免移动光标）、`privacy`、`clipboard`、`clip_img_*`、`file_*`、`modifier_map`、其余 `action` 与未知类型。streamer 向 watch 观看者也不推送宿主剪贴板与文件负载（含切入 watch 前已排队的）。
+- 审计：`remote_start` / `remote_mode` / `remote_stop` 记 `mode` + `capability`（及 `permission_enforced`）；被拒的 HTTP 输入记 `remote_input_denied`（每会话至多每 60 秒一条防刷日志），只读会话试图升权记 `remote_mode_denied`。审计只记谁（IP）/ 何时 / 类型 / 设备，不记输入内容。
+- 兼容：老网关不发 `mode` 时 agent/streamer 默认 `control`（旧行为）；老 agent/streamer 收到新字段会忽略，网关以 `permission_enforced=false` 如实上报。临时只读分享链接尚未实现：当前单主机单会话、单 streamer 单 P2P，分享会话会顶掉操控会话，待多观看者架构再做；本节的 watch capability 是其权限基础。
+
+### 4.4 P2P 信令（Offer / Answer / ICE）经网关转发格式
 
 - **ICE 策略（无 Trickle ICE）**：采用 Vanilla ICE，**无独立 ICE candidate 信令消息**。
   - 浏览器侧收集完 ICE candidate 后（STUN：`stun:stun.cloudflare.com:3478`、`stun:stun.l.google.com:19302`，`iceGatheringState === "complete"` 或超时 2500ms）将完整 SDP Offer 一次性提交。

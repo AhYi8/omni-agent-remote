@@ -13,6 +13,7 @@
 //! Commands:
 //!   {"cmd":"lag","ms":220}                 viewer lag sample -> QoS
 //!   {"cmd":"set","bitrate_kbps":1500,"fps":30}
+//!   {"cmd":"set","mode":"watch","capability":"control"}  permission
 //!   {"cmd":"input","events":[{...}]}       enigo key/mouse injection
 //!   {"cmd":"stop"}
 
@@ -32,6 +33,7 @@ mod scale;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 mod p2p;
 mod mac_input;
+mod permission;
 // macOS 推流端纯决策逻辑，平台无关以便在任意平台跑单测
 mod macos_logic;
 // Windows 推流端纯决策逻辑，平台无关以便在任意平台跑单测
@@ -62,6 +64,11 @@ pub struct Args {
     pub max_bitrate_kbps: u32,
     pub max_fps: u32,
     pub prefer_udp: bool,
+    /// Gateway-issued session permission (agent launch args only).
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+    pub remote_mode: permission::Mode,
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+    pub remote_capability: permission::Mode,
     /// Pre-DPI-awareness logical primary screen size on Windows (for WHEP HTTP fallback input).
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub logical_primary: Option<(i32, i32)>,
@@ -78,6 +85,8 @@ fn parse_args() -> anyhow::Result<Args> {
         max_bitrate_kbps: 24000,
         max_fps: 60,
         prefer_udp: true,
+        remote_mode: permission::Mode::Control,
+        remote_capability: permission::Mode::Control,
         logical_primary: None,
     };
     let argv: Vec<String> = std::env::args().collect();
@@ -93,6 +102,16 @@ fn parse_args() -> anyhow::Result<Args> {
             "--bitrate-kbps" => a.bitrate_kbps = v.parse().unwrap_or(a.bitrate_kbps),
             "--max-bitrate-kbps" => a.max_bitrate_kbps = v.parse().unwrap_or(a.max_bitrate_kbps),
             "--max-fps" => a.max_fps = v.parse().unwrap_or(a.max_fps),
+            "--remote-mode" => {
+                if let Some(m) = permission::Mode::parse(Some(&v)) {
+                    a.remote_mode = m;
+                }
+            }
+            "--remote-capability" => {
+                if let Some(m) = permission::Mode::parse(Some(&v)) {
+                    a.remote_capability = m;
+                }
+            }
             "--tcp" => {
                 a.prefer_udp = false;
                 i += 1;

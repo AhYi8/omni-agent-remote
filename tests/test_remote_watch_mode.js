@@ -1573,6 +1573,46 @@ async function main() {
     assert.equal(h.getMode(), 'control');
   }
 
+  // 17. Server-side mode sync: start carries mode, switches call
+  // /remote/mode without reconnecting, server refusal wins.
+  {
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+    };
+    const h = makeHarness({ host: 'lenovo' });
+    await h.sandbox.remoteStart('watch');
+    await flushMicrotasks();
+    const startCall = h.apiCalls.find(
+      c => c.url === '/admin/api/remote/start');
+    assert.equal(startCall.body.mode, 'watch',
+      'start must tell the gateway the initial mode');
+    h.clearLogs();
+    h.sandbox.remoteSetMode('control');
+    await flushMicrotasks();
+    const modeCall = h.apiCalls.find(
+      c => c.url === '/admin/api/remote/mode');
+    assert.ok(modeCall, 'switch must notify the gateway');
+    assert.equal(modeCall.body.mode, 'control');
+    assert.equal(modeCall.body.session_id, h.getRemote().session_id);
+    assert.equal(h.getMode(), 'control');
+    // Server says this session is watch-capability: UI must fall
+    // back to watch instead of pretending control works.
+    h.sandbox.remoteSetMode('watch');
+    await flushMicrotasks();
+    h.setApiHook((url) => {
+      if (url === '/admin/api/remote/mode') {
+        return { ok: true, mode: 'watch', capability: 'watch',
+                 permission_enforced: true };
+      }
+      return undefined;
+    });
+    h.sandbox.remoteSetMode('control');
+    await flushMicrotasks();
+    assert.equal(h.getMode(), 'watch',
+      'server watch refusal must override optimistic control UI');
+    h.setApiHook(null);
+  }
+
   console.log('test_remote_watch_mode: all checks passed');
 }
 

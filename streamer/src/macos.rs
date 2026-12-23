@@ -5,6 +5,7 @@ use crate::control::{status, Command};
 use crate::mac_input::MacInput;
 use crate::macos_logic::{self, DisplayChange, DisplaySnapshot, StartupDisplayAction};
 use crate::p2p::{P2pControl, P2pHandle};
+use crate::permission::{filter_input_events, Mode, Permission};
 use crate::qos::Qos;
 use crate::rtsp::Publisher;
 use crate::scale::{compute_enc_dims, StillPolish};
@@ -369,9 +370,10 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
         .map(|p| p.transport_name())
         .unwrap_or("reconnecting");
 
+    let permission = Permission::new(args.remote_capability, args.remote_mode);
     let (input_tx, input_rx) = mpsc::channel::<Vec<InputEvent>>();
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<P2pControl>();
-    let p2p = P2pHandle::spawn(input_tx, ctrl_tx);
+    let p2p = P2pHandle::spawn(input_tx, ctrl_tx, permission.clone());
     let mut mac_input = MacInput::new();
 
     // Report logical points as real_w/real_h so CGEvent coordinates match 1:1 on Retina displays.
@@ -440,7 +442,23 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     fps,
                     auto_qos,
                     max_width: new_mw,
+                    mode,
+                    capability,
                 } => {
+                    if mode.is_some() || capability.is_some() {
+                        let (m, cap) = permission.update(
+                            Mode::parse(capability.as_deref()),
+                            Mode::parse(mode.as_deref()),
+                        );
+                        eprintln!(
+                            "permission mode={} capability={}",
+                            m.as_str(), cap.as_str());
+                        status(serde_json::json!({
+                            "event": "mode",
+                            "mode": m.as_str(),
+                            "capability": cap.as_str(),
+                        }));
+                    }
                     let st = qos.set_manual(bitrate_kbps, fps, auto_qos);
                     if let Some(mw) = new_mw {
                         if mw != max_width {
@@ -478,6 +496,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     }));
                 }
                 Command::Input { events } => {
+                    let events = filter_input_events(
+                        events, permission.mode());
                     mac_input.apply_with_offset(
                         &events,
                         cur_disp.origin_x as f64,
@@ -632,12 +652,17 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     }
                 }
                 P2pControl::Action { name } => match name.as_str() {
-                    "lock_screen" => mac_input.lock_workstation(),
-                    "release_mods" => mac_input.release_modifiers(),
-                    "open_tcc_accessibility" => {
+                    "lock_screen" if permission.allows_control() => {
+                        mac_input.lock_workstation()
+                    }
+                    "release_mods" if permission.allows_control() => {
+                        mac_input.release_modifiers()
+                    }
+                    "open_tcc_accessibility" if permission.allows_control() => {
                         let _ = open_tcc_pane("accessibility");
                     }
-                    "open_tcc_screen_recording" => {
+                    "open_tcc_screen_recording"
+                        if permission.allows_control() => {
                         let _ = open_tcc_pane("screen");
                     }
                     "check_tcc" => {
@@ -656,11 +681,19 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     eprintln!("macos audio enabled={enabled}");
                 }
                 P2pControl::ModifierMap { meta, alt, control } => {
+                    if !permission.allows_control() {
+                        eprintln!("modifier_map denied in watch mode");
+                        continue;
+                    }
                     let map = crate::mac_input::ModifierMap::from_names(&meta, &alt, &control);
                     mac_input.set_modifier_map(map);
                     eprintln!("macos modifier_map updated: {map:?}");
                 }
                 P2pControl::Privacy { enabled } => {
+                    if !permission.allows_control() {
+                        eprintln!("privacy denied in watch mode");
+                        continue;
+                    }
                     privacy_enabled = unsafe {
                         mac_capture_set_privacy(capture.0, if enabled { 1 } else { 0 }) != 0
                     };

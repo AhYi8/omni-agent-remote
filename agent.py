@@ -23,7 +23,7 @@ import urllib.error
 from pathlib import Path
 from urllib.parse import urlparse, quote
 
-CLIENT_VERSION = "0.2.7"
+CLIENT_VERSION = "0.2.8"
 IS_LINUX = sys.platform.startswith("linux")
 OS_NAME = "linux" if IS_LINUX else "macos"
 BASE_DIR = (Path.home() / ".local" / "share" / "McpGatewayAgent") if IS_LINUX else (
@@ -598,6 +598,25 @@ def _write_stream_cmd(state, obj):
     return True
 
 
+def _remote_mode(params, key="mode"):
+    mode = str((params or {}).get(key) or "").strip().lower()
+    return mode if mode in ("control", "watch") else "control"
+
+
+def _apply_stream_mode(state, params):
+    """Apply gateway-issued mode/capability to the streamer.
+
+    Capability is the ceiling: a watch-capability session stays in
+    watch even if a later request asks for control.
+    """
+    capability = _remote_mode(params, "capability")
+    mode = "watch" if capability == "watch" else _remote_mode(params)
+    state["capability"] = capability
+    state["mode"] = mode
+    return _write_stream_cmd(state, {
+        "cmd": "set", "mode": mode, "capability": capability})
+
+
 def stop_stream():
     global _stream
     with _stream_lock:
@@ -670,6 +689,11 @@ def start_stream(params):
         "--max-bitrate-kbps", "12000",
         "--max-fps", "60",
     ]
+    mode = _remote_mode(params)
+    capability = _remote_mode(params, "capability")
+    if capability == "watch":
+        mode = "watch"
+    cmd += ["--remote-mode", mode, "--remote-capability", capability]
     if channel == "relay443":
         cmd.append("--tcp")
 
@@ -696,6 +720,8 @@ def start_stream(params):
         "stream_h": height,
         "fps": start_fps,
         "bitrate_kbps": start_kbps,
+        "mode": mode,
+        "capability": capability,
         "webrtc_answer": "",
         "webrtc_error": "",
         "webrtc_ev": threading.Event(),
@@ -770,6 +796,9 @@ def start_stream(params):
                 "real_h": state["real_h"],
                 "stream_w": state["stream_w"],
                 "stream_h": state["stream_h"],
+                "mode": state["mode"],
+                "capability": state["capability"],
+                "mode_applied": True,
             }
         if proc.poll() is not None or state["error"]:
             break
@@ -805,6 +834,8 @@ def stream_status():
         "stream_h": state["stream_h"],
         "real_w": state["real_w"],
         "real_h": state["real_h"],
+        "mode": state.get("mode", "control"),
+        "capability": state.get("capability", "control"),
     }
 
 
@@ -827,8 +858,20 @@ def stream_set(params):
     for k in ("bitrate_kbps", "fps", "auto_qos", "max_width"):
         if k in params and params[k] is not None:
             cmd[k] = params[k]
+    mode_applied = False
+    if params.get("mode") is not None or \
+            params.get("capability") is not None:
+        capability = _remote_mode(params, "capability")
+        mode = "watch" if capability == "watch" else _remote_mode(params)
+        state["capability"] = capability
+        state["mode"] = mode
+        cmd["mode"] = mode
+        cmd["capability"] = capability
+        mode_applied = True
     ok = _write_stream_cmd(state, cmd)
-    return {"ok": ok}
+    return {"ok": ok, "mode_applied": bool(ok and mode_applied),
+            "mode": state.get("mode", "control"),
+            "capability": state.get("capability", "control")}
 
 
 def stream_input(params):
@@ -837,6 +880,17 @@ def stream_input(params):
     if not state:
         return {"ok": False, "error": "native streamer not running"}
     events = params.get("events") or []
+    if state.get("mode") == "watch":
+        # Defense in depth (gateway already refuses): only safety
+        # releases pass in watch, everything else is dropped here.
+        releases = [ev for ev in events if isinstance(ev, dict)
+                    and ev.get("type") in ("key_up", "up")]
+        if len(releases) != len(events):
+            if releases:
+                _write_stream_cmd(
+                    state, {"cmd": "input", "events": releases})
+            return {"ok": False, "error": "watch mode: input denied"}
+        events = releases
     ok = _write_stream_cmd(state, {"cmd": "input", "events": events})
     return {"ok": ok}
 
@@ -849,6 +903,9 @@ def webrtc_offer(params):
     sdp = str(params.get("sdp") or "")
     if not sdp:
         return {"ok": False, "error": "missing sdp"}
+    if params.get("mode") is not None or \
+            params.get("capability") is not None:
+        _apply_stream_mode(state, params)
     state["webrtc_answer"] = ""
     state["webrtc_error"] = ""
     state["webrtc_ev"].clear()

@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.6.24'
+$script:ClientVersion = '0.6.25'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -1738,6 +1738,15 @@ function Start-FfmpegTier {
 # gear changes never restart the stream. Preferred over ffmpeg when
 # streamer.exe is present; any failure falls back to ffmpeg below.
 $script:NativeStream = $null
+$script:RemoteMode = 'control'
+$script:RemoteCapability = 'control'
+function Get-RemoteMode {
+    param($Params, [string]$Key = 'mode')
+    $v = ''
+    try { $v = "$($Params.$Key)".ToLowerInvariant() } catch {}
+    if ($v -in 'control', 'watch') { return $v }
+    return 'control'
+}
 
 function Send-StreamerCmd {
     param([string]$Json)
@@ -1803,10 +1812,15 @@ function Start-NativeStream {
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = $exe
     $tcpArg = if ($Channel -eq 'relay443') { ' --tcp' } else { '' }
+    $mode = Get-RemoteMode $Params 'mode'
+    $capability = Get-RemoteMode $Params 'capability'
+    if ($capability -eq 'watch') { $mode = 'watch' }
+    $script:RemoteMode = $mode
+    $script:RemoteCapability = $capability
     $psi.Arguments = ('--rtsp-url "{0}" --width {1} --height {2} ' +
         '--max-width 1920 ' +
         '--fps {3} --bitrate-kbps {4} --max-bitrate-kbps 12000 ' +
-        '--max-fps 60{5}') -f $RtspUrl, $fixed[0], $fixed[1], $startFps, $startKbps, $tcpArg
+        '--max-fps 60 --remote-mode {6} --remote-capability {7}{5}') -f $RtspUrl, $fixed[0], $fixed[1], $startFps, $startKbps, $tcpArg, $mode, $capability
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardInput = $true
@@ -1820,6 +1834,7 @@ function Start-NativeStream {
         Encoder = ''; Transport = ''; Channel = $Channel
         RealW = $RealW; RealH = $RealH
         StreamW = $fixed[0]; StreamH = $fixed[1]
+        Mode = $mode; Capability = $capability
         Fps = $startFps; Kbps = $startKbps
         WebRtcAnswer = ''; WebRtcError = '' })
     foreach ($stream in @('StandardOutput', 'StandardError')) {
@@ -1872,7 +1887,9 @@ function Start-NativeStream {
                 channel = $Channel; transport = $state.Transport
                 fps = $state.Fps; bitrate_kbps = $state.Kbps; tier = 0
                 gpu_path = $true; real_w = $RealW; real_h = $RealH
-                stream_w = $state.StreamW; stream_h = $state.StreamH }
+                stream_w = $state.StreamW; stream_h = $state.StreamH
+                mode = $state.Mode; capability = $state.Capability
+                mode_applied = $true }
         }
         if ($proc.HasExited -or $state.Error) { break }
         Start-Sleep -Milliseconds 200
@@ -1915,6 +1932,9 @@ function Invoke-StartStream {
     $script:StreamChannel = $channel
     $native = Start-NativeStream $Params $effectiveRtspUrl $channel $realW $realH
     if ($native) { return $native }
+    $script:RemoteCapability = Get-RemoteMode $Params 'capability'
+    $script:RemoteMode = $(if ($script:RemoteCapability -eq 'watch') {
+        'watch' } else { Get-RemoteMode $Params 'mode' })
     $fixed = Get-FixedStreamSize $encoder $realW $realH
     $state = [hashtable]::Synchronized(@{
         FixedW = $fixed[0]; FixedH = $fixed[1]
@@ -1973,7 +1993,10 @@ function Invoke-StartStream {
                        gpu_path = [bool]$state.GpuPath
                        real_w = $realW; real_h = $realH
                        stream_w = $state.StreamW
-                       stream_h = $state.StreamH }
+                       stream_h = $state.StreamH
+                       mode = $script:RemoteMode
+                       capability = $script:RemoteCapability
+                       mode_applied = $true }
 }
 
 # Monitor runspace: parse ffmpeg speed= from its log (shared read),
@@ -2137,6 +2160,7 @@ function Invoke-StreamStatus {
             tier = 0; stream_w = $n.StreamW; stream_h = $n.StreamH
             fps = $n.Fps; bitrate_kbps = $n.Kbps; channel = $n.Channel
             transport = $n.Transport
+            mode = $n.Mode; capability = $n.Capability
             encoder = "native:$($n.Encoder)"; gpu_path = $true
             speed = 1.0; reason = 'native qos'
             real_w = $n.RealW; real_h = $n.RealH }
@@ -2147,6 +2171,8 @@ function Invoke-StreamStatus {
         tier = $s.Tier; stream_w = $s.StreamW; stream_h = $s.StreamH
         fps = $s.Fps; bitrate_kbps = $s.Kbps; channel = $s.Channel
         transport = $s.Transport
+        mode = $script:RemoteMode
+        capability = $script:RemoteCapability
         encoder = $s.Encoder; gpu_path = [bool]$s.GpuPath
         speed = $s.Speed; reason = "$($s.Reason)"
         real_w = $s.RealW; real_h = $s.RealH }
@@ -2187,6 +2213,9 @@ function Invoke-WebRtcOffer {
     if (-not $sdp) {
         return [ordered]@{ ok = $false; error = 'empty sdp' }
     }
+    if ($null -ne $Params.mode -or $null -ne $Params.capability) {
+        [void](Invoke-StreamSet $Params)
+    }
     $n.WebRtcAnswer = ''
     $n.WebRtcError = ''
     $json = @{ cmd = 'webrtc_offer'; sdp = $sdp } | ConvertTo-Json -Compress
@@ -2212,10 +2241,31 @@ function Invoke-WebRtcOffer {
 function Invoke-StreamSet {
     param($Params)
     $n = $script:NativeStream
+    $modeApplied = $false
+    if ($null -ne $Params.mode -or $null -ne $Params.capability) {
+        $capability = Get-RemoteMode $Params 'capability'
+        $mode = $(if ($capability -eq 'watch') { 'watch' }
+                  else { Get-RemoteMode $Params 'mode' })
+        $script:RemoteMode = $mode
+        $script:RemoteCapability = $capability
+        if ($n) { $n.Mode = $mode; $n.Capability = $capability }
+        $modeApplied = $true
+    }
     if (-not $n -or $n.Proc.HasExited) {
+        # ffmpeg fallback: mode is enforced at the agent input gate
+        # (Invoke-RemoteInput) even without a native streamer.
+        if ($modeApplied) {
+            return [ordered]@{ ok = $true; mode_applied = $true
+                mode = $script:RemoteMode
+                capability = $script:RemoteCapability }
+        }
         return [ordered]@{ ok = $false; error = 'native streamer not running' }
     }
     $cmd = @{ cmd = 'set' }
+    if ($modeApplied) {
+        $cmd['mode'] = $script:RemoteMode
+        $cmd['capability'] = $script:RemoteCapability
+    }
     if ($null -ne $Params.bitrate_kbps) {
         $cmd['bitrate_kbps'] = [int]$Params.bitrate_kbps
         $n.Kbps = [int]$Params.bitrate_kbps
@@ -2234,7 +2284,9 @@ function Invoke-StreamSet {
     if (-not (Send-StreamerCmd $json)) {
         return [ordered]@{ ok = $false; error = 'stdin write failed' }
     }
-    return [ordered]@{ ok = $true }
+    return [ordered]@{ ok = $true; mode_applied = $modeApplied
+        mode = $script:RemoteMode
+        capability = $script:RemoteCapability }
 }
 
 function Invoke-StopStream {
@@ -2275,6 +2327,21 @@ function Invoke-StopStream {
 # C# helper methods; PowerShell only passes scalars. Clicks logged.
 function Invoke-RemoteInput {
     param($Params)
+    if ($script:RemoteMode -eq 'watch') {
+        # Defense in depth (gateway already refuses): only safety
+        # releases pass in watch, everything else is dropped here.
+        $all = @($Params.events)
+        $releases = @($all | Where-Object {
+            $_.type -in 'key_up', 'up' })
+        if ($releases.Count -ne $all.Count) {
+            if ($releases.Count -gt 0) {
+                $Params = [pscustomobject]@{ events = $releases }
+            } else {
+                return [ordered]@{ ok = $false
+                    error = 'watch mode: input denied' }
+            }
+        }
+    }
     if ($script:NativeStream) {
         $json = @{ cmd = 'input'; events = @($Params.events) } |
             ConvertTo-Json -Depth 6 -Compress

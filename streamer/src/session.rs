@@ -10,6 +10,7 @@ use crate::input::InputEvent;
 use crate::scale::{compute_enc_dims, sample_frame_hash, scale_i420, scale_nv12, StillPolish};
 use crate::win_display;
 use crate::win_logic::{self, DisplayBlockKind};
+use crate::permission::{filter_input_events, Mode, Permission};
 use crate::{audio, input, p2p, privacy, qos, rtsp, scale, wgc, Args};
 use scrap::codec::base_bitrate;
 use scrap::TraitCapturer;
@@ -205,8 +206,10 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
         }
         input::release_modifiers(&mut enigo);
     });
+    let permission = Permission::new(args.remote_capability, args.remote_mode);
     let (p2p_ctrl_tx, p2p_ctrl_rx) = mpsc::channel::<p2p::P2pControl>();
-    let p2p = p2p::P2pHandle::spawn(input_tx.clone(), p2p_ctrl_tx);
+    let p2p = p2p::P2pHandle::spawn(
+        input_tx.clone(), p2p_ctrl_tx, permission.clone());
     let audio_guard = audio::AudioGuard::spawn(p2p.clone());
     let input_guard = InputGuard {
         tx: Some(input_tx),
@@ -253,7 +256,23 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     fps,
                     auto_qos,
                     max_width,
+                    mode,
+                    capability,
                 } => {
+                    if mode.is_some() || capability.is_some() {
+                        let (m, cap) = permission.update(
+                            Mode::parse(capability.as_deref()),
+                            Mode::parse(mode.as_deref()),
+                        );
+                        eprintln!(
+                            "permission mode={} capability={}",
+                            m.as_str(), cap.as_str());
+                        status(serde_json::json!({
+                            "event": "mode",
+                            "mode": m.as_str(),
+                            "capability": cap.as_str(),
+                        }));
+                    }
                     let s = qos.set_manual(bitrate_kbps, fps, auto_qos);
                     if let Some(mw) = max_width {
                         cur_max_width = mw as usize;
@@ -279,6 +298,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     apply_qos(&mut encoder, base, w, h, s);
                 }
                 Command::Input { events } => {
+                    let events = filter_input_events(
+                        events, permission.mode());
                     if let Some(tx) = &input_guard.tx {
                         let mapped = if active_monitor_idx == 0 {
                             win_logic::rescale_logical_input(
@@ -354,6 +375,10 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     apply_qos(&mut encoder, base, w, h, s);
                 }
                 p2p::P2pControl::Privacy { enabled } => {
+                    if !permission.allows_control() {
+                        eprintln!("privacy denied in watch mode");
+                        continue;
+                    }
                     privacy_p2p_active = enabled;
                     privacy.set_enabled(enabled);
                     status(serde_json::json!({
@@ -409,10 +434,10 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                 }
                 p2p::P2pControl::Action { name } => {
                     match name.as_str() {
-                        "lock_screen" => {
+                        "lock_screen" if permission.allows_control() => {
                             input::lock_workstation();
                         }
-                        "restart_explorer" => {
+                        "restart_explorer" if permission.allows_control() => {
                             let _ = std::process::Command::new("cmd")
                                 .args(["/C", "taskkill /F /IM explorer.exe & start explorer.exe"])
                                 .spawn();

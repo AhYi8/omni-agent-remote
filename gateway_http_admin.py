@@ -15,7 +15,7 @@ from gateway_auth import summarize_args
 from gateway_common import (
     STARTED_AT, STATE_LOCK, VERSION, atomic_write_json, log)
 from gateway_remote import (
-    REMOTE_DIRECT_FPS, REMOTE_DIRECT_KBPS, REMOTE_RELAY_FPS, REMOTE_RELAY_KBPS, REMOTE_STREAM_H, REMOTE_STREAM_W, REMOTE_TIERS, choose_remote_channel, clean_remote_events, remote_tier)
+    REMOTE_DIRECT_FPS, REMOTE_DIRECT_KBPS, REMOTE_RELAY_FPS, REMOTE_RELAY_KBPS, REMOTE_STREAM_H, REMOTE_STREAM_W, REMOTE_TIERS, choose_remote_channel, clean_remote_events, normalize_remote_mode, remote_session_allows_control, remote_session_mode, remote_tier)
 from gateway_tools import LOCAL_TOOLS, MAX_BODY, TOOL_GROUPS
 
 
@@ -49,6 +49,27 @@ class AdminRoutes:
             return body if isinstance(body, dict) else {}
         except Exception:
             return {}
+
+    def _remote_push_mode(self, agent, rec):
+        """Tell the agent/streamer the session's current mode.
+
+        Returns True when the agent acknowledged. Old agents ignore
+        the mode fields in stream_set (or reject unknown params);
+        the gateway still enforces HTTP input itself, and the caller
+        reports permission_enforced=False so the UI/audit never claim
+        streamer enforcement that did not happen.
+        """
+        if agent is None:
+            return False
+        try:
+            out = agent.call("stream_set", {
+                "mode": remote_session_mode(rec),
+                "capability": normalize_remote_mode(
+                    rec.get("capability")),
+            }, timeout=10) or {}
+        except Exception:
+            return False
+        return bool(out.get("ok")) and bool(out.get("mode_applied"))
 
     def _admin_api(self, method, path):
         if not self.admin.enabled():
@@ -488,7 +509,18 @@ class AdminRoutes:
                 self._send_json(400, {"error":
                     "远程桌面目前支持 Windows / macOS 电脑"})
                 return
-            rec = self.remote.create(name, record["id"])
+            mode = normalize_remote_mode(body.get("mode"), default="")
+            if body.get("mode") is not None and mode not in (
+                    "control", "watch"):
+                self._send_json(400, {"error": "bad mode"})
+                return
+            # Admin sessions are issued with control capability; the
+            # current mode may start at watch and switch instantly.
+            # Watch-capability sessions (future share links) can never
+            # raise themselves to control via /remote/mode.
+            rec = self.remote.create(
+                name, record["id"], mode=mode or "control",
+                capability="control")
             host_hdr = (self.headers.get("Host") or "").strip()
             rtsp_host = self.cfg.remote_rtsp_host or\
                 host_hdr.split(":")[0]
@@ -515,6 +547,8 @@ class AdminRoutes:
                     "relay_bitrate_kbps": REMOTE_RELAY_KBPS,
                     "tunnel_url": f"{ws_proto}://{host_hdr}/remote-tunnel",
                     "session_id": rec["id"],
+                    "mode": rec["mode"],
+                    "capability": rec["capability"],
                     "publish_key": rec["publish_key"],
                     "path": rec["path"],
                 }, timeout=300)
@@ -545,8 +579,14 @@ class AdminRoutes:
                           channel=channel, fps=fps, bitrate_kbps=kbps,
                           tier=tier, stream_w=stream_w,
                           stream_h=stream_h, reason="")
+            # Re-assert mode on the streamer before the browser can
+            # open P2P or send HTTP input with this session.
+            permission_enforced = self._remote_push_mode(agent, rec)
             self.audit.write({"event": "remote_start", "ip": ip,
                          "host": name, "channel": channel,
+                         "mode": rec["mode"],
+                         "capability": rec["capability"],
+                         "permission_enforced": permission_enforced,
                          "fps": fps, "bitrate_kbps": kbps,
                          "encoder": str((out or {}).get("encoder", ""))})
             self._send_json(200, {
@@ -560,6 +600,8 @@ class AdminRoutes:
                 "channel": channel, "fps": fps,
                 "bitrate_kbps": kbps, "tier": tier,
                 "stream_w": stream_w, "stream_h": stream_h,
+                "mode": rec["mode"], "capability": rec["capability"],
+                "permission_enforced": permission_enforced,
             })
         elif path == "/admin/api/remote/progress" and method == "POST":
             if self.registry is None:
@@ -584,6 +626,9 @@ class AdminRoutes:
                       "bitrate_kbps": rec.get("bitrate_kbps", 0),
                       "channel": rec.get("channel", ""),
                       "encoder": rec.get("encoder", ""),
+                      "mode": remote_session_mode(rec),
+                      "capability": normalize_remote_mode(
+                          rec.get("capability")),
                       "reason": rec.get("reason", "")}
             if self.registry is not None:
                 _, agent = self.registry.agent_for_name(rec["host"])
@@ -633,6 +678,9 @@ class AdminRoutes:
                         pass
             self.audit.write({"event": "remote_stop", "ip": ip,
                          "host": rec["host"],
+                         "mode": remote_session_mode(rec),
+                         "capability": normalize_remote_mode(
+                             rec.get("capability")),
                          "channel": rec.get("channel", "")})
             self._send_json(200, {"ok": True})
         elif path == "/admin/api/remote/feedback" and method == "POST":
@@ -690,8 +738,12 @@ class AdminRoutes:
                 self._send_json(409, {"error": "设备离线"})
                 return
             try:
-                out = agent.call("webrtc_offer", {"sdp": sdp},
-                                 timeout=15) or {}
+                out = agent.call("webrtc_offer", {
+                    "sdp": sdp,
+                    "mode": remote_session_mode(rec),
+                    "capability": normalize_remote_mode(
+                        rec.get("capability")),
+                }, timeout=15) or {}
             except Exception as e:
                 self._send_json(502, {"error": f"webrtc offer failed: {e}"})
                 return
@@ -738,6 +790,40 @@ class AdminRoutes:
             self.audit.write({"event": "terminal_p2p", "ip": ip,
                               "host": session.device, "channel": "p2p"})
             self._send_json(200, {"ok": True, "sdp": out["sdp"]})
+        elif path == "/admin/api/remote/mode" and method == "POST":
+            # Instant control<->watch switch without reconnecting.
+            # The gateway record is authoritative for HTTP input; the
+            # agent/streamer copy is authoritative for DataChannel.
+            mode = normalize_remote_mode(body.get("mode"), default="")
+            if mode not in ("control", "watch"):
+                self._send_json(400, {"error": "bad mode"})
+                return
+            rec, err = self.remote.set_mode(
+                body.get("session_id", ""), mode)
+            if err == "not_found" or rec is None:
+                self._send_json(404, {"error": "会话不存在或已过期"})
+                return
+            if err == "watch_capability":
+                self.audit.write({
+                    "event": "remote_mode_denied", "ip": ip,
+                    "host": rec["host"], "mode": "watch",
+                    "capability": "watch", "requested": mode})
+                self._send_json(403, {
+                    "error": "只读会话不能切换为操控模式",
+                    "mode": "watch", "capability": "watch"})
+                return
+            permission_enforced = False
+            if self.registry is not None:
+                _, agent = self.registry.agent_for_name(rec["host"])
+                permission_enforced = self._remote_push_mode(agent, rec)
+            self.audit.write({
+                "event": "remote_mode", "ip": ip, "host": rec["host"],
+                "mode": rec["mode"], "capability": rec["capability"],
+                "permission_enforced": permission_enforced})
+            self._send_json(200, {
+                "ok": True, "mode": rec["mode"],
+                "capability": rec["capability"],
+                "permission_enforced": permission_enforced})
         elif path == "/admin/api/remote/set" and method == "POST":
             rec = self.remote.get(body.get("session_id", ""))
             if rec is None:
@@ -783,6 +869,31 @@ class AdminRoutes:
             rec = self.remote.get(body.get("session_id", ""))
             if rec is None:
                 self._send_json(404, {"error": "会话不存在或已过期"})
+                return
+            raw_events = body.get("events")
+            release_only = (
+                isinstance(raw_events, list) and bool(raw_events) and
+                all(isinstance(ev, dict) and
+                    ev.get("type") in ("key_up", "up")
+                    for ev in raw_events))
+            if not remote_session_allows_control(rec) and not release_only:
+                # Server-side watch enforcement: a tampered frontend
+                # posting input directly is refused here, before any
+                # event reaches the agent. Release-only batches
+                # (key_up/up) still pass so switching to watch can
+                # never leave a key or mouse button stuck down.
+                # Audit is throttled so a
+                # flooding client cannot fill the audit log.
+                now = time.time()
+                if now - float(rec.get("denied_audit_at") or 0) > 60:
+                    self.remote.update(rec["id"], denied_audit_at=now)
+                    self.audit.write({
+                        "event": "remote_input_denied", "ip": ip,
+                        "host": rec["host"], "mode": "watch",
+                        "capability": normalize_remote_mode(
+                            rec.get("capability"))})
+                self._send_json(403, {
+                    "error": "观看模式禁止操控输入", "mode": "watch"})
                 return
             if not rec.get("real_w") or not rec.get("real_h"):
                 self._send_json(409, {"error": "推流还没就绪"})

@@ -130,6 +130,55 @@ pub(super) enum DcAction {
     Unknown,
 }
 
+impl DcAction {
+    /// Short type name for denial logs (never logs payload content).
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            DcAction::Input(_) => "input",
+            DcAction::Ping(_) => "ping",
+            DcAction::ForceIdr => "force_idr",
+            DcAction::Config { .. } => "config",
+            DcAction::Privacy(_) => "privacy",
+            DcAction::Audio(_) => "audio",
+            DcAction::Clipboard(_) => "clipboard",
+            DcAction::ClipImgStart { .. } => "clip_img_start",
+            DcAction::ClipImgChunk { .. } => "clip_img_chunk",
+            DcAction::ClipImgEnd { .. } => "clip_img_end",
+            DcAction::Monitor(_) => "monitor",
+            DcAction::Action(_) => "action",
+            DcAction::FileList(_) => "file_list",
+            DcAction::FileUpStart { .. } => "file_up_start",
+            DcAction::FileUpChunk { .. } => "file_up_chunk",
+            DcAction::FileUpEnd { .. } => "file_up_end",
+            DcAction::FileDownReq { .. } => "file_down_req",
+            DcAction::ModifierMap { .. } => "modifier_map",
+            DcAction::Unknown => "unknown",
+        }
+    }
+
+    /// Watch-mode whitelist, enforced in the streamer so a tampered
+    /// frontend cannot bypass it. Viewing choices stay available
+    /// (quality config, audio, monitor choice, keyframe, ping, and
+    /// the read-only TCC check); anything that mutates the host --
+    /// input, privacy screen, clipboard, files, modifier mapping,
+    /// system actions -- is denied. Input is handled separately:
+    /// safety releases (key_up/up) still pass via
+    /// permission::filter_input_events.
+    pub fn allowed_in_watch(&self) -> bool {
+        match self {
+            DcAction::Ping(_)
+            | DcAction::ForceIdr
+            | DcAction::Config { .. }
+            | DcAction::Audio(_)
+            | DcAction::Monitor(_) => true,
+            DcAction::Action(name) => {
+                name == "force_idr" || name == "check_tcc"
+            }
+            _ => false,
+        }
+    }
+}
+
 pub(super) fn parse_dc_message(data: &[u8]) -> DcAction {
     // Tagged control envelope (v0.1.23+).
     if let Ok(env) = serde_json::from_slice::<DcEnvelope>(data) {
@@ -222,5 +271,48 @@ mod tests {
             DcAction::ModifierMap { meta, alt, control }
                 if meta == "control" && alt == "option" && control == "command"
         ));
+    }
+
+    #[test]
+    fn watch_whitelist_denies_mutating_messages() {
+        // Bypass attempts a tampered frontend would try in watch mode.
+        for raw in [
+            &br#"[{"type":"down","x":1,"y":2}]"#[..],
+            br#"{"type":"input","events":[{"type":"key_down","key":"a"}]}"#,
+            br#"{"type":"privacy","enabled":true}"#,
+            br#"{"type":"clipboard","text":"x"}"#,
+            br#"{"type":"clip_img_start","id":1,"total":4}"#,
+            br#"{"type":"file_list","dir":"desktop"}"#,
+            br#"{"type":"file_up_start","id":1,"name":"a","size":1}"#,
+            br#"{"type":"file_down_req","dir":"desktop","name":"a"}"#,
+            br#"{"type":"action","name":"lock_screen"}"#,
+            br#"{"type":"action","name":"restart_explorer"}"#,
+            br#"{"type":"action","name":"open_tcc_screen_recording"}"#,
+            br#"{"type":"modifier_map","meta":"control","alt":"option","control":"command"}"#,
+            br#"{"type":"nonsense"}"#,
+        ] {
+            let action = parse_dc_message(raw);
+            assert!(
+                !action.allowed_in_watch(),
+                "{} must be denied in watch mode",
+                action.kind_name()
+            );
+        }
+        // Viewing choices remain available in watch mode.
+        for raw in [
+            &br#"{"type":"ping","t":1}"#[..],
+            br#"{"type":"force_idr"}"#,
+            br#"{"type":"config","bitrate_kbps":1200}"#,
+            br#"{"type":"audio","enabled":true}"#,
+            br#"{"type":"monitor","index":1}"#,
+            br#"{"type":"action","name":"check_tcc"}"#,
+        ] {
+            let action = parse_dc_message(raw);
+            assert!(
+                action.allowed_in_watch(),
+                "{} must stay allowed in watch mode",
+                action.kind_name()
+            );
+        }
     }
 }

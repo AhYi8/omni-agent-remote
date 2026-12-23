@@ -39,7 +39,9 @@ from gateway_remote import (  # noqa: E402,F401
     REMOTE_DIRECT_FPS, REMOTE_DIRECT_KBPS, REMOTE_KEY_ALLOW,
     REMOTE_RELAY_FPS, REMOTE_RELAY_KBPS, REMOTE_STREAM_H, REMOTE_STREAM_W,
     REMOTE_TIERS, RemoteSessions, choose_remote_channel,
-    clean_remote_events, map_remote_coord, remote_path, remote_tier)
+    clean_remote_events, map_remote_coord, normalize_remote_mode,
+    remote_path, remote_session_allows_control, remote_session_mode,
+    remote_tier)
 
 
 def bootstrap(cfg):

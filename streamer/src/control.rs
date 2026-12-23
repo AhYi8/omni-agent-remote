@@ -16,6 +16,10 @@ pub enum Command {
         fps: Option<u32>,
         auto_qos: Option<bool>,
         max_width: Option<u32>,
+        // Trusted mode/capability update from gateway via agent.
+        // Never accepted from the browser DataChannel.
+        mode: Option<String>,
+        capability: Option<String>,
     },
     Input {
         events: Vec<InputEvent>,

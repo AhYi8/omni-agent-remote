@@ -117,6 +117,15 @@ function Start-FfmpegTier {
 # gear changes never restart the stream. Preferred over ffmpeg when
 # streamer.exe is present; any failure falls back to ffmpeg below.
 $script:NativeStream = $null
+$script:RemoteMode = 'control'
+$script:RemoteCapability = 'control'
+function Get-RemoteMode {
+    param($Params, [string]$Key = 'mode')
+    $v = ''
+    try { $v = "$($Params.$Key)".ToLowerInvariant() } catch {}
+    if ($v -in 'control', 'watch') { return $v }
+    return 'control'
+}
 
 function Send-StreamerCmd {
     param([string]$Json)
@@ -182,10 +191,15 @@ function Start-NativeStream {
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = $exe
     $tcpArg = if ($Channel -eq 'relay443') { ' --tcp' } else { '' }
+    $mode = Get-RemoteMode $Params 'mode'
+    $capability = Get-RemoteMode $Params 'capability'
+    if ($capability -eq 'watch') { $mode = 'watch' }
+    $script:RemoteMode = $mode
+    $script:RemoteCapability = $capability
     $psi.Arguments = ('--rtsp-url "{0}" --width {1} --height {2} ' +
         '--max-width 1920 ' +
         '--fps {3} --bitrate-kbps {4} --max-bitrate-kbps 12000 ' +
-        '--max-fps 60{5}') -f $RtspUrl, $fixed[0], $fixed[1], $startFps, $startKbps, $tcpArg
+        '--max-fps 60 --remote-mode {6} --remote-capability {7}{5}') -f $RtspUrl, $fixed[0], $fixed[1], $startFps, $startKbps, $tcpArg, $mode, $capability
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardInput = $true
@@ -199,6 +213,7 @@ function Start-NativeStream {
         Encoder = ''; Transport = ''; Channel = $Channel
         RealW = $RealW; RealH = $RealH
         StreamW = $fixed[0]; StreamH = $fixed[1]
+        Mode = $mode; Capability = $capability
         Fps = $startFps; Kbps = $startKbps
         WebRtcAnswer = ''; WebRtcError = '' })
     foreach ($stream in @('StandardOutput', 'StandardError')) {
@@ -251,7 +266,9 @@ function Start-NativeStream {
                 channel = $Channel; transport = $state.Transport
                 fps = $state.Fps; bitrate_kbps = $state.Kbps; tier = 0
                 gpu_path = $true; real_w = $RealW; real_h = $RealH
-                stream_w = $state.StreamW; stream_h = $state.StreamH }
+                stream_w = $state.StreamW; stream_h = $state.StreamH
+                mode = $state.Mode; capability = $state.Capability
+                mode_applied = $true }
         }
         if ($proc.HasExited -or $state.Error) { break }
         Start-Sleep -Milliseconds 200
@@ -294,6 +311,9 @@ function Invoke-StartStream {
     $script:StreamChannel = $channel
     $native = Start-NativeStream $Params $effectiveRtspUrl $channel $realW $realH
     if ($native) { return $native }
+    $script:RemoteCapability = Get-RemoteMode $Params 'capability'
+    $script:RemoteMode = $(if ($script:RemoteCapability -eq 'watch') {
+        'watch' } else { Get-RemoteMode $Params 'mode' })
     $fixed = Get-FixedStreamSize $encoder $realW $realH
     $state = [hashtable]::Synchronized(@{
         FixedW = $fixed[0]; FixedH = $fixed[1]
@@ -352,6 +372,9 @@ function Invoke-StartStream {
                        gpu_path = [bool]$state.GpuPath
                        real_w = $realW; real_h = $realH
                        stream_w = $state.StreamW
-                       stream_h = $state.StreamH }
+                       stream_h = $state.StreamH
+                       mode = $script:RemoteMode
+                       capability = $script:RemoteCapability
+                       mode_applied = $true }
 }
 

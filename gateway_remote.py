@@ -49,6 +49,36 @@ def choose_remote_channel(direct_ok):
             "bitrate_kbps": REMOTE_RELAY_KBPS}
 
 
+REMOTE_MODES = ("control", "watch")
+
+
+def normalize_remote_mode(value, default="control"):
+    """Return 'control'/'watch'; unknown values fall back to default.
+
+    Capability and current mode share this vocabulary: capability is
+    the ceiling granted when the session was issued, mode is what the
+    session may do right now. A watch-capability session can never
+    raise its mode to control.
+    """
+    mode = str(value or "").strip().lower()
+    if mode in REMOTE_MODES:
+        return mode
+    return default
+
+
+def remote_session_mode(rec):
+    """Effective mode of a session record (old records default control)."""
+    if not isinstance(rec, dict):
+        return "control"
+    if normalize_remote_mode(rec.get("capability")) == "watch":
+        return "watch"
+    return normalize_remote_mode(rec.get("mode"))
+
+
+def remote_session_allows_control(rec):
+    return remote_session_mode(rec) == "control"
+
+
 def remote_path(host_id):
     return "desktop-" + re.sub(r"[^A-Za-z0-9_-]", "-", str(host_id))
 
@@ -131,6 +161,11 @@ class RemoteSessions:
             data = json.loads(Path(cfg.remote_sessions_file).read_text())
             if isinstance(data, dict):
                 self.sessions = data
+                for rec in self.sessions.values():
+                    if isinstance(rec, dict):
+                        rec["capability"] = normalize_remote_mode(
+                            rec.get("capability"))
+                        rec["mode"] = remote_session_mode(rec)
         except Exception:
             pass
         self._prune()
@@ -150,7 +185,8 @@ class RemoteSessions:
         if dead:
             self._save()
 
-    def create(self, host_name, host_id):
+    def create(self, host_name, host_id, mode="control",
+               capability="control"):
         with self.lock:
             self._prune()
             # one live session per host: replace any previous
@@ -158,8 +194,12 @@ class RemoteSessions:
                       if v.get("host") == host_name]:
                 del self.sessions[k]
             sid = secrets.token_urlsafe(24)
+            capability = normalize_remote_mode(capability)
+            mode = ("watch" if capability == "watch"
+                    else normalize_remote_mode(mode))
             rec = {
                 "id": sid, "host": host_name, "host_id": host_id,
+                "capability": capability, "mode": mode,
                 "path": remote_path(host_id),
                 "publish_key": secrets.token_urlsafe(32),
                 "view_key": secrets.token_urlsafe(32),
@@ -183,6 +223,28 @@ class RemoteSessions:
             if sid in self.sessions:
                 self.sessions[sid].update(kw)
                 self._save()
+
+    def set_mode(self, sid, mode):
+        """Switch current mode within the granted capability.
+
+        Returns (record, error). A watch-capability session asking for
+        control is refused and left in watch; this is the server-side
+        ceiling a tampered frontend cannot raise.
+        """
+        mode = normalize_remote_mode(mode, default="")
+        if mode not in REMOTE_MODES:
+            return None, "bad mode"
+        with self.lock:
+            self._prune()
+            rec = self.sessions.get(str(sid or ""))
+            if not rec:
+                return None, "not_found"
+            if (normalize_remote_mode(rec.get("capability")) == "watch"
+                    and mode == "control"):
+                return dict(rec), "watch_capability"
+            rec["mode"] = mode
+            self._save()
+            return dict(rec), None
 
     def delete(self, sid):
         with self.lock:

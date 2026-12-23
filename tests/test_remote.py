@@ -33,7 +33,7 @@ def unit_tests():
     # Windows client: ffmpeg pre-downloads in background on connect,
     # not on first remote-desktop click (static check; no pwsh here)
     agent = (ROOT / "agent.ps1").read_text(encoding="utf-8")
-    assert "$script:ClientVersion = '0.6.24'" in agent
+    assert "$script:ClientVersion = '0.6.25'" in agent
     # PS5.1 without BOM parses as GBK: agent.ps1 must stay pure ASCII
     # (non-ASCII once crashed every updated client on startup)
     raw = (ROOT / "agent.ps1").read_bytes()
@@ -192,6 +192,27 @@ def unit_tests():
     ], 1000, 1000)
     assert [e["type"] for e in ev2] == ["move", "down", "move", "up"], ev2
     assert ev2[0]["x"] == 200 and ev2[1]["button"] == "right"
+    # watch capability is a server-side ceiling, not a UI state
+    class _Cfg:
+        remote_sessions_file = str(TMP / "unit_remote_sessions.json")
+        remote_session_ttl = 600
+    (TMP / "unit_remote_sessions.json").unlink(missing_ok=True)
+    sessions = gw.RemoteSessions(_Cfg())
+    watch_rec = sessions.create("pc", "host1", mode="control",
+                                capability="watch")
+    assert watch_rec["mode"] == "watch"
+    assert watch_rec["capability"] == "watch"
+    assert not gw.remote_session_allows_control(watch_rec)
+    rec, err = sessions.set_mode(watch_rec["id"], "control")
+    assert err == "watch_capability" and rec["mode"] == "watch"
+    ctrl_rec = sessions.create("pc", "host1", mode="watch",
+                               capability="control")
+    assert ctrl_rec["mode"] == "watch"
+    rec, err = sessions.set_mode(ctrl_rec["id"], "control")
+    assert err is None and rec["mode"] == "control"
+    assert gw.remote_session_allows_control(rec)
+    rec, err = sessions.set_mode(ctrl_rec["id"], "bogus")
+    assert err == "bad mode"
     # channel fallback decision
     assert gw.choose_remote_channel(True) == {
         "channel": "direct", "fps": 60, "bitrate_kbps": 2500}
@@ -232,6 +253,8 @@ def agent_loop(sock, stop):
             assert params["relay_fps"] == 30, params
             assert params["tier"] == 0 and len(params["tiers"]) == 5, params
             assert params["session_id"] and params["publish_key"], params
+            assert params["mode"] in ("control", "watch"), params
+            assert params["capability"] == "control", params
             result = {"ok": True, "encoder": "libx264",
                       "channel": "relay443", "transport": "tcp",
                       "fps": 30, "bitrate_kbps": 1500,
@@ -247,6 +270,11 @@ def agent_loop(sock, stop):
             assert params["action"] in ("downgrade", "stall"), params
             result = {"ok": True, "streaming": True, "tier": 3,
                       "transport": "tcp"}
+        elif method == "stream_set":
+            result = {"ok": True,
+                      "mode_applied": params.get("mode") is not None,
+                      "mode": params.get("mode"),
+                      "capability": params.get("capability")}
         elif method in ("stop_stream", "remote_input", "ping"):
             result = {"ok": True, "pong": True}
         elif method == "tools_list":
@@ -406,6 +434,9 @@ def main():
         assert sess["real_w"] == 2560 and sess["view_key"], sess
         assert sess["channel"] == "relay443" and sess["fps"] == 30, sess
         assert sess["tier"] == 2 and sess["stream_w"] == 1280, sess
+        assert sess["mode"] == "control", sess
+        assert sess["capability"] == "control", sess
+        assert sess["permission_enforced"] is True, sess
         # status endpoint reflects adaptive downgrade from client
         st, _, body = req("POST", "/admin/api/remote/status",
                           {"session_id": sess["session_id"]}, cookie, csrf)
@@ -474,6 +505,55 @@ def main():
             "session_id": "nope",
             "events": [{"type": "move", "nx": 0, "ny": 0}]}, cookie, csrf)
         assert st == 404, st
+        # watch mode is enforced by the gateway, not just the UI:
+        # switch instantly, then a tampered frontend posting input
+        # directly must be refused before it reaches the agent.
+        st, _, body = req("POST", "/admin/api/remote/mode", {
+            "session_id": sess["session_id"], "mode": "watch"},
+            cookie, csrf)
+        assert st == 200, body
+        mode_res = json.loads(body)
+        assert mode_res["mode"] == "watch", mode_res
+        assert mode_res["permission_enforced"] is True, mode_res
+        sets = [p for m, p in RECEIVED if m == "stream_set"]
+        assert sets and sets[-1]["mode"] == "watch", sets
+        inputs_before = len(
+            [p for m, p in RECEIVED if m == "remote_input"])
+        st, _, body = req("POST", "/admin/api/remote/input", {
+            "session_id": sess["session_id"], "events": [
+                {"type": "down", "button": "left",
+                 "nx": 0.5, "ny": 0.5},
+                {"type": "text", "text": "bypass"}]}, cookie, csrf)
+        assert st == 403, (st, body)
+        time.sleep(0.3)
+        assert len([p for m, p in RECEIVED
+                    if m == "remote_input"]) == inputs_before
+        # mixed release+press batch is refused as a whole
+        st, _, _ = req("POST", "/admin/api/remote/input", {
+            "session_id": sess["session_id"], "events": [
+                {"type": "key_up", "key": "a"},
+                {"type": "key_down", "key": "b"}]}, cookie, csrf)
+        assert st == 403, st
+        # pure safety releases still pass so keys cannot stick
+        st, _, body = req("POST", "/admin/api/remote/input", {
+            "session_id": sess["session_id"], "events": [
+                {"type": "key_up", "key": "a"},
+                {"type": "up", "button": "left",
+                 "nx": 0.5, "ny": 0.5}]}, cookie, csrf)
+        assert st == 200, body
+        # bad mode rejected; switch back restores input instantly
+        st, _, _ = req("POST", "/admin/api/remote/mode", {
+            "session_id": sess["session_id"], "mode": "bogus"},
+            cookie, csrf)
+        assert st == 400, st
+        st, _, body = req("POST", "/admin/api/remote/mode", {
+            "session_id": sess["session_id"], "mode": "control"},
+            cookie, csrf)
+        assert st == 200 and json.loads(body)["mode"] == "control", body
+        st, _, body = req("POST", "/admin/api/remote/input", {
+            "session_id": sess["session_id"], "events": [
+                {"type": "move", "nx": 0.1, "ny": 0.1}]}, cookie, csrf)
+        assert st == 200, body
         # lag feedback reaches agent; bad action rejected
         st, _, body = req("POST", "/admin/api/remote/feedback", {
             "session_id": sess["session_id"], "action": "downgrade",
@@ -509,6 +589,9 @@ def main():
         dead.close()
         audit = (TMP / "audit.log").read_text()
         assert "remote_start" in audit and "remote_stop" in audit
+        assert "remote_mode" in audit, audit
+        assert "remote_input_denied" in audit, audit
+        assert "bypass" not in audit, audit
         assert "relay443" in audit and "remote_tunnel_open" in audit
         assert "remote_tunnel_denied" in audit
         stop.set()

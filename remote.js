@@ -4,6 +4,7 @@
 let remote = null; // {session_id, pc, queue, timer, ...}
 let remoteMode = 'control'; // 'control' | 'watch'
 let remoteStartSeq = 0;
+let remoteModeSeq = 0; // guards out-of-order /remote/mode responses
 let remoteStarting = false;
 let remoteResetTouchState = null;
 const REMOTE_WATCH_SAFE_ACTIONS = new Set(['force_idr', 'check_tcc']);
@@ -448,6 +449,37 @@ function remoteSetMode(mode){
   }
   remoteSyncCcUi();
   if(typeof window.remoteSyncMobileUi === 'function') window.remoteSyncMobileUi();
+  if(remote && remote.session_id){
+    // Server is authoritative: gateway blocks HTTP input and the
+    // streamer blocks DataChannel input while in watch. UI switches
+    // instantly; if the server refuses (e.g. watch-capability
+    // session), fall back to watch instead of pretending control.
+    const cur = remote;
+    const seq = ++remoteModeSeq;
+    cur.modePending = true;
+    api('/admin/api/remote/mode', {session_id: cur.session_id, mode: next})
+      .then(res=>{
+        if(seq !== remoteModeSeq || remote !== cur) return;
+        cur.modePending = false;
+        if(res && res.mode && res.mode !== next){
+          remoteMode = res.mode;
+          cur.mode = res.mode;
+          remoteSyncCcUi();
+          toast('服务端当前为观看模式，已禁止操控输入');
+        }
+        if(res) cur.permissionEnforced = !!res.permission_enforced;
+      })
+      .catch(()=>{
+        if(seq !== remoteModeSeq || remote !== cur) return;
+        cur.modePending = false;
+        if(next === 'control'){
+          remoteMode = 'watch';
+          cur.mode = 'watch';
+          remoteSyncCcUi();
+          toast('切换操控模式失败，仍为观看模式');
+        }
+      });
+  }
   if(remote){
     remoteHudUpdate();
     if(remote.noticeCode !== 'secure_desktop' && remote.noticeCode !== 'display_asleep'){
@@ -1599,7 +1631,7 @@ async function remoteStart(mode = 'control', opts = {}){
     }catch(e){}
   }, 600);
   let s;
-  try{ s = await api('/admin/api/remote/start', {host}); }
+  try{ s = await api('/admin/api/remote/start', {host, mode: targetMode}); }
   catch(e){
     if(isStale()) return;
     const msg = String(e && e.message || e);
@@ -1640,10 +1672,12 @@ async function remoteStart(mode = 'control', opts = {}){
     ' · '+remoteTierTxt(s)+
     (s.encoder?' · 编码 '+remoteEncoderTxt(s.encoder):'')+
     (s.real_w?' · 屏幕 '+s.real_w+'×'+s.real_h:'');
-  remoteMode = targetMode;
+  remoteMode = (s.mode === 'watch' || s.mode === 'control') ? s.mode : targetMode;
   const cur = {session_id:s.session_id, host, pc:null, queue:[], releaseQueue:[],
                timer:null, flushing:false, flushPromise:null,
-               mode: targetMode,
+               mode: (s.mode === 'watch' || s.mode === 'control') ? s.mode : targetMode,
+               capability: s.capability || 'control',
+               permissionEnforced: !!s.permission_enforced,
                heldKeys: new Set(), heldButtons: new Map(), comboTimers: new Set(),
                real_w:s.real_w, real_h:s.real_h, tier:s.tier,
                fps:s.fps, bitrate_kbps:s.bitrate_kbps,
@@ -1674,6 +1708,16 @@ async function remoteStart(mode = 'control', opts = {}){
       const t = await api('/admin/api/remote/status',
         {session_id:cur.session_id});
       if(remote !== cur || cur.feedbackEpoch !== epoch) return;
+      // Server mode wins if it drifted (e.g. another tab switched);
+      // never fight an in-flight switch of our own.
+      if((t.mode === 'watch' || t.mode === 'control') &&
+         !cur.modePending && t.mode !== cur.mode){
+        cur.mode = t.mode;
+        remoteMode = t.mode;
+        if(t.capability) cur.capability = t.capability;
+        remoteSyncCcUi();
+        remoteHudUpdate();
+      }
       const changed = t.tier !== remote.tier ||
         (t.fps && t.fps !== remote.fps) ||
         (t.bitrate_kbps && t.bitrate_kbps !== remote.bitrate_kbps) ||
