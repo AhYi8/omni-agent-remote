@@ -36,7 +36,8 @@ function makeHarness() {
   const apiCalls = [];
   const pcs = [];
   let fetchImpl = async () => ({ ok: true, status: 200, text: async () => 'answer-sdp' });
-  let apiImpl = async () => ({ ok: true, sdp: 'answer-sdp' });
+  let modeVersionSeq = 0;
+  let apiImpl = async () => ({ ok: true, sdp: 'answer-sdp', mode: 'control', mode_version: ++modeVersionSeq });
 
   function setTimeoutFake(fn, ms = 0) {
     const id = nextId++;
@@ -172,7 +173,7 @@ function makeHarness() {
 
 function makeCur(h, extra = {}) {
   h.run(`remote = Object.assign({
-    session_id:'sid-1', host:'lenovo', gen:1, mode:'control',
+    session_id:'sid-1', host:'lenovo', gen:1, mode:'control', modeConfirmed:true, modeVersion:-1,
     queue:[], releaseQueue:[], heldKeys:new Set(), heldButtons:new Map(),
     comboTimers:new Set(), real_w:1920, real_h:1080, chanTxt:'直连',
     whep_url:'https://x/whep', view_user:'u', view_key:'k',
@@ -356,8 +357,10 @@ async function main() {
     console.log('ok whep plain status');
   }
 
-  // 10. 服务端 mode 防御接法：只接受更新 version；旧响应不覆盖即时切换；
-  //     给了 version 没给 mode 时按 watch 只读，绝不默认 control
+  // 10. 服务端 mode fail-closed：无有限 mode_version 确认前输入一律
+  //     只读（全缺失保留 control 意图但禁输入+释放按下状态；只有 mode
+  //     不放开；给了 version 没给 mode 按 watch）；有效 mode+version
+  //     后才按服务端 mode 放开；旧响应不覆盖即时切换
   {
     const h = makeHarness();
     const cur = makeCur(h, { modeVersion: 0 });
@@ -374,9 +377,64 @@ async function main() {
     // version without mode -> watch, never default control
     assert.equal(h.run("remoteApplyServerMode(remote, undefined, 7)"), true);
     assert.equal(cur.mode, 'watch');
-    // no fields at all (current main) -> no-op, keep existing behaviour
-    assert.equal(h.run("remoteApplyServerMode(remote, undefined, undefined)"), false);
+    // mode=control without version -> capability unconfirmed, stay watch
+    assert.equal(h.run("remoteApplyServerMode(remote, 'control', undefined)"), true);
+    assert.equal(cur.mode, 'watch', 'control without version must not release');
+    assert.equal(cur.modeVersion, 7, 'no version must not advance modeVersion');
+    // mode=watch without version -> safe direction, accepted
+    cur.mode = 'control';
+    assert.equal(h.run("remoteApplyServerMode(remote, 'watch', undefined)"), true);
     assert.equal(cur.mode, 'watch');
+    // current control + control without version -> downgrade to watch
+    cur.mode = 'control';
+    assert.equal(h.run("remoteApplyServerMode(remote, 'control', undefined)"), true);
+    assert.equal(cur.mode, 'watch', 'unconfirmed control must downgrade');
+    // invalid mode without version -> watch, never keep control
+    cur.mode = 'control';
+    assert.equal(h.run("remoteApplyServerMode(remote, null, undefined)"), true);
+    assert.equal(cur.mode, 'watch');
+    // non-finite version counts as no version
+    assert.equal(h.run("remoteApplyServerMode(remote, 'control', NaN)"), true);
+    assert.equal(cur.mode, 'watch');
+    // no fields at all + frontend control intent -> intent kept for UI,
+    // but input fail-closed and held state released until confirmation
+    cur.mode = 'control';
+    cur.modeConfirmed = true;
+    cur.heldKeys.add('a');
+    cur.heldButtons.set('left', { nx: 0.5, ny: 0.5 });
+    cur.queue.push({ type: 'key_down', key: 'b' });
+    assert.equal(h.run("remoteApplyServerMode(remote, undefined, undefined)"), true);
+    assert.equal(cur.mode, 'control', 'intent retained');
+    assert.equal(cur.modeConfirmed, false);
+    assert.equal(h.run('remoteInputBlocked()'), true, 'unconfirmed must block input');
+    assert.equal(cur.heldKeys.size, 0, 'held keys released');
+    assert.equal(cur.heldButtons.size, 0, 'held buttons released');
+    const releaseEvents = h.apiCalls
+      .filter(c => c.url === '/admin/api/remote/input')
+      .flatMap(c => c.body.events);
+    assert.ok(releaseEvents.some(e => e.type === 'key_up' && e.key === 'a'),
+      'key release sent via safety queue');
+    assert.ok(releaseEvents.some(e => e.type === 'up' && e.button === 'left'),
+      'button release sent via safety queue');
+    assert.equal(cur.queue.length, 0, 'pending normal input discarded');
+    h.run("remoteQueue({type:'key_down', key:'c'})");
+    assert.equal(cur.queue.length, 0, 'queue blocked while unconfirmed');
+    // repeated all-missing while already unconfirmed -> no-op
+    assert.equal(h.run("remoteApplyServerMode(remote, undefined, undefined)"), false);
+    // only mode=control, still no version -> must not release
+    assert.equal(h.run("remoteApplyServerMode(remote, 'control', undefined)"), true);
+    assert.equal(h.run('remoteInputBlocked()'), true);
+    // valid mode+version confirmation -> release per server mode
+    assert.equal(h.run("remoteApplyServerMode(remote, 'control', 8)"), true);
+    assert.equal(cur.mode, 'control');
+    assert.equal(cur.modeConfirmed, true);
+    assert.equal(h.run('remoteInputBlocked()'), false, 'confirmed control releases input');
+    // confirmed watch stays read-only
+    assert.equal(h.run("remoteApplyServerMode(remote, 'watch', 9)"), true);
+    assert.equal(h.run('remoteInputBlocked()'), true);
+    // old session object: late mode response must be dropped entirely
+    assert.equal(h.run("remoteApplyServerMode({mode:'watch'}, 'control', 99)"), false);
+    assert.equal(cur.mode, 'watch', 'stale session mode response ignored');
     console.log('ok server mode guard');
   }
 
