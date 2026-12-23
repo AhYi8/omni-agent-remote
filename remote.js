@@ -1554,8 +1554,12 @@ async function remoteStart(mode = 'control', opts = {}){
   const targetMode = (mode === 'watch') ? 'watch' : 'control';
   const host = $('remoteHost').value;
   if(!host){ toast('先选一台电脑'); return; }
-  if(!(opts && opts.force) && remote && remote.host === host && remoteGetMode() === targetMode){
-    toast(targetMode === 'watch' ? '当前已在观看模式' : '当前已在操控模式');
+  if(!(opts && opts.force) && remote && remote.host === host){
+    if(remoteGetMode() === targetMode){
+      toast(targetMode === 'watch' ? '当前已在观看模式' : '当前已在操控模式');
+      return;
+    }
+    remoteSetMode(targetMode);
     return;
   }
   const attempt = ++remoteStartSeq;

@@ -1496,14 +1496,81 @@ async function main() {
     assert.equal(h.getRemote().host, 'yy');
     assert.equal(h.getMode(), 'control');
 
-    // Same host 'yy' but different mode ('watch') -> MUST reconnect in watch mode
+    // Same host 'yy' connected in control -> click top #remoteWatchBtn (admin.html onclick) switches mode instantly without reconnecting
+    const getOnclick = id => {
+      const m = adminHtml.match(new RegExp(`id="${id}"[^>]*onclick="([^"]+)"`));
+      assert.ok(m, `missing onclick for #${id}`);
+      return m[1];
+    };
     const sidYyCtrl = h.getRemote().session_id;
-    await h.sandbox.remoteStart('watch');
+    const whepPcYyCtrl = h.getRemote().pc;
+    const pcYyCtrl = h.getRemote().p2pPc;
+    const dcYyCtrl = h.getRemote().p2pDc;
+    const intervalCountBefore = h.intervals.size;
+    h.doc.fullscreenElement = h.els.remoteWrap;
+    h.doc.dispatch('fullscreenchange');
     await flushMicrotasks();
-    assert.notEqual(h.getRemote().session_id, sidYyCtrl, 'changing mode via entry button must reconnect');
-    assert.equal(h.getRemote().host, 'yy');
+    assert.equal(h.isKeysLocked(), true);
+    h.dispatchWin('keydown', { code: 'KeyA', key: 'a' });
+    h.clearLogs();
+    h.resetFetchCalls();
+
+    await vm.runInContext(getOnclick('remoteWatchBtn'), h.ctx);
+    await flushMicrotasks();
+    assert.equal(h.getRemote().session_id, sidYyCtrl, 'same-host control -> watch via top button must NOT reconnect');
+    assert.equal(h.getRemote().pc, whepPcYyCtrl, 'WHEP PeerConnection must remain intact');
+    assert.equal(whepPcYyCtrl.closed, false);
+    assert.equal(h.getRemote().p2pPc, pcYyCtrl, 'P2P PeerConnection must remain intact');
+    assert.equal(h.getRemote().p2pDc, dcYyCtrl, 'P2P DataChannel must remain intact');
+    assert.equal(pcYyCtrl.closed, false);
+    assert.equal(h.intervals.size, intervalCountBefore, 'must not leak progress interval timer');
+    assert.equal(h.apiCalls.some(c => c.url === '/admin/api/remote/stop' || c.url === '/admin/api/remote/start' || c.url === '/admin/api/remote/webrtc_offer'), false);
+    assert.equal(h.getFetchCalls(), 0, 'must not reconnect WHEP');
+    assert.equal(vm.runInContext('remoteStarting', h.ctx), false);
     assert.equal(h.getMode(), 'watch');
     assert.equal(h.els.remoteWatchBtn.classList.contains('active'), true);
+    assert.equal(h.els.remoteStartBtn.classList.contains('active'), false);
+    assert.equal(h.els.ccModeWatchBtn.classList.contains('active'), true);
+    assert.equal(h.isKeysLocked(), false, 'switching to watch via top button must unlock keys');
+    // Held key 'a' must be safely released before watch blocks further input
+    const releasedOnSwitch = h.parsedDc().flatMap(x => Array.isArray(x) ? x : [x]);
+    assert.ok(releasedOnSwitch.some(e => e.type === 'key_up' && e.key === 'a'));
+    h.clearLogs();
+    h.dispatchWin('keydown', { code: 'KeyB', key: 'b' });
+    assert.equal(h.dcSent.length, 0, 'watch input blocking active after top-button switch');
+
+    // Click top #remoteStartBtn (admin.html onclick) while still on same host 'yy' -> switches back to control instantly without reconnecting
+    h.clearLogs();
+    h.resetFetchCalls();
+    await vm.runInContext(getOnclick('remoteStartBtn'), h.ctx);
+    await flushMicrotasks();
+    assert.equal(h.getRemote().session_id, sidYyCtrl, 'same-host watch -> control via top button must NOT reconnect');
+    assert.equal(h.getRemote().pc, whepPcYyCtrl);
+    assert.equal(whepPcYyCtrl.closed, false);
+    assert.equal(h.getRemote().p2pPc, pcYyCtrl);
+    assert.equal(h.getRemote().p2pDc, dcYyCtrl);
+    assert.equal(pcYyCtrl.closed, false);
+    assert.equal(h.intervals.size, intervalCountBefore);
+    assert.equal(h.apiCalls.some(c => c.url === '/admin/api/remote/stop' || c.url === '/admin/api/remote/start' || c.url === '/admin/api/remote/webrtc_offer'), false);
+    assert.equal(h.getFetchCalls(), 0);
+    assert.equal(vm.runInContext('remoteStarting', h.ctx), false);
+    assert.equal(h.getMode(), 'control');
+    assert.equal(h.els.remoteStartBtn.classList.contains('active'), true);
+    assert.equal(h.els.remoteWatchBtn.classList.contains('active'), false);
+    assert.equal(h.els.ccModeControlBtn.classList.contains('active'), true);
+    assert.equal(h.isKeysLocked(), true, 'switching back to control in fullscreen via top button restores key lock');
+    h.clearLogs();
+    h.dispatchWin('keydown', { code: 'KeyC', key: 'c' });
+    h.advance(20);
+    assert.ok(h.parsedDc().flatMap(x => Array.isArray(x) ? x : [x]).some(e => e.type === 'key_down' && e.key === 'c'),
+      'keyboard input restored after top-button switch back to control');
+
+    // Explicit {force: true} on same host + same mode MUST still reconnect
+    await h.sandbox.remoteStart('control', { force: true });
+    await flushMicrotasks();
+    assert.notEqual(h.getRemote().session_id, sidYyCtrl, 'force:true must reconnect even on same host & mode');
+    assert.equal(h.getRemote().host, 'yy');
+    assert.equal(h.getMode(), 'control');
   }
 
   console.log('test_remote_watch_mode: all checks passed');
