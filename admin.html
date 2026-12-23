@@ -191,8 +191,8 @@ background-clip:content-box}
     <div class="card"><h2>远程桌面</h2>
       <div class="remote-bar">
         <select id="remoteHost"></select>
-        <button id="remoteStartBtn" onclick="remoteStart()">连接并操控</button>
-        <button class="ghost" id="remoteWatchBtn" type="button" onclick="remoteStart('watch')">远程观看</button>
+        <button id="remoteStartBtn" class="active" aria-pressed="true" onclick="remoteStart()">连接并操控</button>
+        <button class="ghost" id="remoteWatchBtn" type="button" aria-pressed="false" onclick="remoteStart('watch')">远程观看</button>
         <button class="ghost" onclick="remoteStop()">断开</button>
         <button class="ghost" onclick="remoteFullscreen()">全屏</button>
         <button class="ghost hidden" id="remoteKbBtn" type="button" onclick="remoteToggleKeyboard()">键盘</button>
@@ -204,8 +204,8 @@ background-clip:content-box}
         <span class="tcc-label">Mac 权限状态：</span>
         <span class="tcc-pill idle" id="tccScreenBadge">屏幕录制：待检测</span>
         <span class="tcc-pill idle" id="tccAxBadge">辅助功能：待检测</span>
-        <button type="button" class="ghost tcc-mini-btn" onclick="remoteOpenMacTcc('screen')">打开屏幕录制设置</button>
-        <button type="button" class="ghost tcc-mini-btn" onclick="remoteOpenMacTcc('accessibility')">打开辅助功能设置</button>
+        <button type="button" class="ghost tcc-mini-btn" id="tccOpenScreenBtn" onclick="remoteOpenMacTcc('screen')">打开屏幕录制设置</button>
+        <button type="button" class="ghost tcc-mini-btn" id="tccOpenAxBtn" onclick="remoteOpenMacTcc('accessibility')">打开辅助功能设置</button>
       </div>
       <div id="remoteTccGuide" class="tcc-guide hidden">
         <div id="remoteTccGuideText"></div>
@@ -221,8 +221,8 @@ background-clip:content-box}
         <button id="remoteCcBtn" type="button" title="控制中心（可拖动位置）" aria-label="控制中心">⚙</button>
         <div id="remoteCc" class="hidden">
           <div class="cc-sec">
-            <div class="cc-title"><span>连接模式（即时切换）</span><span class="cc-badge" id="ccModeBadge">操控模式</span></div>
-            <div class="cc-grid">
+            <div class="cc-title"><span>连接模式（即时切换）</span><span class="cc-badge" id="ccModeBadge" aria-live="polite">操控模式</span></div>
+            <div class="cc-grid" role="group" aria-label="连接模式">
               <button type="button" class="cc-btn active" id="ccModeControlBtn" data-mode="control" aria-pressed="true" onclick="remoteSetMode('control')">操控模式</button>
               <button type="button" class="cc-btn" id="ccModeWatchBtn" data-mode="watch" aria-pressed="false" onclick="remoteSetMode('watch')">观看模式</button>
             </div>
@@ -317,11 +317,11 @@ background-clip:content-box}
               <span class="cc-badge off" id="ccTccScreenBadge" style="text-align:center;padding:4px 6px">屏幕录制：待检测</span>
               <span class="cc-badge off" id="ccTccAxBadge" style="text-align:center;padding:4px 6px">辅助功能：待检测</span>
             </div>
-            <div class="cc-grid">
+            <div class="cc-grid cc-control-only">
               <button type="button" class="cc-btn" onclick="remoteOpenMacTcc('screen')">打开屏幕录制</button>
               <button type="button" class="cc-btn" onclick="remoteOpenMacTcc('accessibility')">打开辅助功能</button>
             </div>
-            <div class="cc-note">若无法看画面请开「屏幕录制」；若鼠标键盘点不动请开「辅助功能」，勾选 streamer-mac 即可。</div>
+            <div class="cc-note" id="ccTccNote">若无法看画面请开「屏幕录制」；若鼠标键盘点不动请开「辅助功能」，勾选 streamer-mac 即可。</div>
           </div>
           <div class="cc-sec">
             <div class="cc-title"><span id="ccAudioTitle">声音传输（WASAPI）</span><span class="cc-badge off" id="ccAudioBadge">已静音</span></div>
@@ -352,12 +352,12 @@ background-clip:content-box}
               <img id="ccClipImgPreview" style="max-width:100%;max-height:110px;border-radius:6px;border:1px solid rgba(255,255,255,.15)" alt="剪贴板图片">
             </div>
           </div>
-          <div class="cc-sec">
+          <div class="cc-sec cc-control-only" id="ccFileSec">
             <div class="cc-title"><span>文件传输（支持拖拽到画面）</span></div>
             <div class="cc-grid3">
-              <button type="button" class="cc-btn cc-control-only" onclick="if(remoteIsWatchMode()){toast('观看模式禁止上传文件');return;}$('ccFileUpload').click()">上传文件</button>
-              <button type="button" class="cc-btn cc-control-only" onclick="remoteListFiles('downloads')">下载目录</button>
-              <button type="button" class="cc-btn cc-control-only" onclick="remoteListFiles('desktop')">桌面文件</button>
+              <button type="button" class="cc-btn" onclick="if(remoteIsWatchMode()){toast('观看模式禁止上传文件');return;}$('ccFileUpload').click()">上传文件</button>
+              <button type="button" class="cc-btn" onclick="remoteListFiles('downloads')">下载目录</button>
+              <button type="button" class="cc-btn" onclick="remoteListFiles('desktop')">桌面文件</button>
             </div>
             <input id="ccFileUpload" type="file" style="display:none" onchange="remoteUploadFile(this.files[0]);this.value=''">
             <div class="cc-note" id="ccFileStatus">上传自动保存到被控端 Downloads 目录（单文件上限 100 MB）。</div>
@@ -396,7 +396,7 @@ background-clip:content-box}
         <button type="button" class="cc-btn" onclick="remoteSendCombo(['Control','z'])">Ctrl+Z</button>
         <button type="button" class="cc-btn" onclick="remoteSendCombo(['Alt','Tab'])">Alt+Tab</button>
       </div>
-      <p class="muted">支持：P2P 直连、多显示器热切、声音传输（WASAPI / ScreenCaptureKit）、剪贴板文本/图片双向同步、拖拽文件传输、智能节能降帧、隐私屏、鼠标/拖拽/滚轮/键盘与组合键。 <a href="#" onclick="const el=$('remoteVkeys');if(el)el.style.display=el.style.display==='flex'?'none':'flex';return false;" style="color:#7fb2ff">显隐虚拟按键栏</a></p>
+      <p class="muted">支持：P2P 直连、多显示器热切、声音传输（WASAPI / ScreenCaptureKit）、剪贴板文本/图片双向同步、拖拽文件传输、智能节能降帧、隐私屏、鼠标/拖拽/滚轮/键盘与组合键。 <a href="#" id="remoteVkeysToggle" onclick="if(remoteIsWatchMode())return false;const el=$('remoteVkeys');if(el)el.style.display=el.style.display==='flex'?'none':'flex';return false;" style="color:#7fb2ff">显隐虚拟按键栏</a></p>
     </div>
   </section>
 

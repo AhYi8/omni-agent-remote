@@ -20,9 +20,9 @@ function remoteConnectedStatusText(cur){
   if(!cur) return '未连接';
   if(remoteIsWatchMode()){
     if(cur.p2pActive){
-      return '已连接（观看模式）· P2P 直连（仅观看画面与声音，已禁止操控输入）';
+      return '已连接（观看模式）· P2P 直连（仅观看画面与声音，已禁止向被控端发送操控输入）';
     }
-    return '已连接（观看模式）· 通道 ' + cur.chanTxt + '（仅观看画面，已禁止操控输入）';
+    return '已连接（观看模式）· 通道 ' + cur.chanTxt + '（仅观看画面，已禁止向被控端发送操控输入）';
   }
   if(cur.p2pActive){
     return '已连接 · P2P 直连（视频+键鼠低延迟直通）';
@@ -113,18 +113,14 @@ async function remoteLockKeys(){
   }
   const epoch = ++remoteLockEpoch;
   const w = $('remoteWrap');
-  const startedInFs = !!(w && (document.fullscreenElement === w || document.webkitFullscreenElement === w));
+  const startedInFs = !!(w && remoteIsFullscreen());
   const isValid = () => {
     if(epoch !== remoteLockEpoch || remoteIsWatchMode()) return false;
-    if(startedInFs){
-      const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
-      if(!w || fsEl !== w) return false;
-    }
+    if(startedInFs && (!w || !remoteIsFullscreen())) return false;
     return true;
   };
   const abortLock = (acquired) => {
-    const curFs = document.fullscreenElement || document.webkitFullscreenElement;
-    const stillFs = !w || curFs === w;
+    const stillFs = !w || remoteIsFullscreen();
     if(acquired && (remoteIsWatchMode() || !stillFs || !remoteKeysLocked)){
       try{ if(navigator.keyboard && navigator.keyboard.unlock) navigator.keyboard.unlock(); }catch(_){}
     }
@@ -243,6 +239,7 @@ function remoteFullscreen(){
   if(remotePseudoFs){
     remotePseudoFs = false;
     w.classList.remove('is-pseudo-fs');
+    remoteUnlockKeys();
     remoteUnlockLandscape();
     return;
   }
@@ -389,42 +386,44 @@ function remoteSyncModeUi(){
   const watch = remoteIsWatchMode();
   const wrap = $('remoteWrap');
   if(wrap && wrap.classList) wrap.classList.toggle('is-watch-mode', watch);
-  const cc = $('remoteCc');
-  if(cc && cc.classList) cc.classList.toggle('is-watch-mode', watch);
   const vkeys = $('remoteVkeys');
   if(vkeys && vkeys.classList) vkeys.classList.toggle('is-watch-mode', watch);
-  const ctrlBtn = $('ccModeControlBtn');
-  if(ctrlBtn){
-    if(ctrlBtn.classList) ctrlBtn.classList.toggle('active', !watch);
-    if(typeof ctrlBtn.setAttribute === 'function') ctrlBtn.setAttribute('aria-pressed', watch ? 'false' : 'true');
+  const vkeysToggle = $('remoteVkeysToggle');
+  if(vkeysToggle && vkeysToggle.classList) vkeysToggle.classList.toggle('hidden', watch);
+  const setModeBtn = (el, active) => {
+    if(!el) return;
+    if(el.classList) el.classList.toggle('active', active);
+    if(typeof el.setAttribute === 'function') el.setAttribute('aria-pressed', active ? 'true' : 'false');
+  };
+  setModeBtn($('remoteStartBtn'), !watch);
+  setModeBtn($('remoteWatchBtn'), watch);
+  const ccModeBtns = document.querySelectorAll('#remoteCc [data-mode]');
+  if(ccModeBtns && ccModeBtns.length){
+    ccModeBtns.forEach(el => setModeBtn(el, el.dataset.mode === 'watch' ? watch : !watch));
+  }else{
+    setModeBtn($('ccModeControlBtn'), !watch);
+    setModeBtn($('ccModeWatchBtn'), watch);
   }
-  const watchBtn = $('ccModeWatchBtn');
-  if(watchBtn){
-    if(watchBtn.classList) watchBtn.classList.toggle('active', watch);
-    if(typeof watchBtn.setAttribute === 'function') watchBtn.setAttribute('aria-pressed', watch ? 'true' : 'false');
-  }
-  document.querySelectorAll('#remoteCc [data-mode]').forEach(el=>{
-    const isActive = (el.dataset.mode === 'watch') ? watch : !watch;
-    el.classList.toggle('active', isActive);
-    if(typeof el.setAttribute === 'function') el.setAttribute('aria-pressed', isActive ? 'true' : 'false');
-  });
   const mb = $('ccModeBadge');
   if(mb){
     mb.textContent = watch ? '观看模式' : '操控模式';
-    mb.className = 'cc-badge' + (watch ? ' warn' : '');
+    mb.className = 'cc-badge' + (watch ? ' info' : '');
   }
   const mn = $('ccModeNote');
   if(mn){
-    mn.textContent = watch
-      ? '当前仅观看画面与声音，所有键鼠、触控与远端操作已拦截；可随时切回操控模式。'
-      : '可随时在操控与观看间切换，无需断开重连。';
+    if(watch){
+      mn.textContent = remote
+        ? '当前仅观看画面与声音，已禁止向被控端发送键鼠、文字和修改类操作；可随时切回操控模式。'
+        : '下次连接将使用观看模式（仅观看画面与声音，禁止操控输入）。';
+    }else{
+      mn.textContent = '可随时在操控与观看间切换，无需断开重连。';
+    }
   }
   const fsBtn = $('ccFullscreenBtn');
   if(fsBtn) fsBtn.textContent = watch ? '全屏观看' : '全屏+锁键';
 }
-function remoteSetMode(mode, opts = {}){
+function remoteSetMode(mode){
   const next = (mode === 'watch') ? 'watch' : 'control';
-  const silent = !!(opts && opts.silent);
   const prev = remoteGetMode();
   if(prev === next){
     remoteMode = next;
@@ -444,8 +443,7 @@ function remoteSetMode(mode, opts = {}){
     if(remote){
       remoteSendMacModMap(true);
       const w = $('remoteWrap');
-      const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
-      if(w && fsEl === w) remoteLockKeys();
+      if(w && remoteIsFullscreen()) remoteLockKeys();
     }
   }
   remoteSyncCcUi();
@@ -456,11 +454,9 @@ function remoteSetMode(mode, opts = {}){
       remoteStatus(remoteConnectedStatusText(remote));
     }
   }
-  if(!silent){
-    toast(next === 'watch'
-      ? '已切换为观看模式（已释放按键并禁止操控输入）'
-      : '已切换为操控模式（已恢复键鼠与控制能力）');
-  }
+  toast(next === 'watch'
+    ? '已切换为观看模式（已释放按键并禁止操控输入）'
+    : '已切换为操控模式（已恢复键鼠与控制能力）');
   if(next === 'control') remoteFocusVideo();
 }
 function remoteSyncCcUi(){
@@ -537,19 +533,49 @@ function remoteRenderTccUi(){
   };
   setPill('tccScreenBadge', '屏幕录制', remoteTcc.screen, 'ccTccScreenBadge');
   setPill('tccAxBadge', '辅助功能', remoteTcc.ax, 'ccTccAxBadge');
+  const watch = remoteIsWatchMode();
+  for(const bid of ['tccOpenScreenBtn', 'tccOpenAxBtn']){
+    const btn = $(bid);
+    if(btn){
+      btn.disabled = watch;
+      if(btn.classList) btn.classList.toggle('hidden', watch);
+    }
+  }
+  const ccTccNote = $('ccTccNote');
+  if(ccTccNote){
+    ccTccNote.textContent = watch
+      ? '当前为观看模式，不能操作被控端；如需修复 Mac 权限请切回操控模式。'
+      : '若无法看画面请开「屏幕录制」；若鼠标键盘点不动请开「辅助功能」，勾选 streamer-mac 即可。';
+  }
   if(!guide) return;
   const gText = $('remoteTccGuideText'), openBtn = $('remoteTccOpenBtn'), retryBtn = $('remoteTccRetryBtn');
   if(remoteTcc.screen === false){
     guide.classList.remove('hidden');
     guide.classList.add('err');
-    if(gText) gText.textContent = '这台 Mac 还没允许「屏幕录制」，所以暂时看不到画面。点下面按钮会直接打开被控 Mac 的「系统设置 → 隐私与安全性 → 屏幕录制」，勾选 streamer-mac 后点「我已勾选，重新连接」。';
-    if(openBtn) openBtn.textContent = '一键打开 Mac 屏幕录制设置';
-    if(retryBtn) retryBtn.textContent = '我已勾选，重新连接';
+    if(gText){
+      gText.textContent = watch
+        ? '当前为观看模式，不能操作被控端；这台 Mac 还没允许「屏幕录制」，请切回操控模式修复 Mac 权限后再重试观看。'
+        : '这台 Mac 还没允许「屏幕录制」，所以暂时看不到画面。点下面按钮会直接打开被控 Mac 的「系统设置 → 隐私与安全性 → 屏幕录制」，勾选 streamer-mac 后点「我已勾选，重新连接」。';
+    }
+    if(openBtn){
+      openBtn.textContent = '一键打开 Mac 屏幕录制设置';
+      openBtn.disabled = watch;
+      if(openBtn.classList) openBtn.classList.toggle('hidden', watch);
+    }
+    if(retryBtn) retryBtn.textContent = watch ? '重新连接观看' : '我已勾选，重新连接';
   } else if(remoteTcc.ax === false){
     guide.classList.remove('hidden');
     guide.classList.remove('err');
-    if(gText) gText.textContent = '画面能正常看，但这台 Mac 还没允许「辅助功能」，所以鼠标和键盘暂时点不动。点下面按钮会直接打开被控 Mac 的「系统设置 → 隐私与安全性 → 辅助功能」，勾选 streamer-mac 后几秒内会自动恢复操控。';
-    if(openBtn) openBtn.textContent = '一键打开 Mac 辅助功能设置';
+    if(gText){
+      gText.textContent = watch
+        ? '当前为观看模式，不能操作被控端；这台 Mac 还没允许「辅助功能」（不影响仅观看画面），请切回操控模式修复 Mac 权限后再重试操控。'
+        : '画面能正常看，但这台 Mac 还没允许「辅助功能」，所以鼠标和键盘暂时点不动。点下面按钮会直接打开被控 Mac 的「系统设置 → 隐私与安全性 → 辅助功能」，勾选 streamer-mac 后几秒内会自动恢复操控。';
+    }
+    if(openBtn){
+      openBtn.textContent = '一键打开 Mac 辅助功能设置';
+      openBtn.disabled = watch;
+      if(openBtn.classList) openBtn.classList.toggle('hidden', watch);
+    }
     if(retryBtn) retryBtn.textContent = '重新检测权限';
   } else {
     guide.classList.add('hidden');
@@ -600,7 +626,7 @@ function remoteRetryMacTcc(){
     remote.p2pDc.send(JSON.stringify({type:'action', name:'check_tcc'}));
     toast('正在重新检测 Mac 权限…');
   } else {
-    remoteStart(remoteGetMode());
+    remoteStart(remoteGetMode(), {force: true});
   }
 }
 function remoteToggleCc(){
@@ -1524,10 +1550,14 @@ function remoteEncoderTxt(enc){
   if(enc==='libx264') return '软件编码（兼容模式）';
   return enc;
 }
-async function remoteStart(mode = 'control'){
+async function remoteStart(mode = 'control', opts = {}){
   const targetMode = (mode === 'watch') ? 'watch' : 'control';
   const host = $('remoteHost').value;
   if(!host){ toast('先选一台电脑'); return; }
+  if(!(opts && opts.force) && remote && remote.host === host && remoteGetMode() === targetMode){
+    toast(targetMode === 'watch' ? '当前已在观看模式' : '当前已在操控模式');
+    return;
+  }
   const attempt = ++remoteStartSeq;
   const isStale = () => attempt !== remoteStartSeq;
   await remoteStop(true, {keepAttempt: true});
@@ -1580,7 +1610,7 @@ async function remoteStart(mode = 'control'){
     } else {
       remoteStatus('启动失败：'+msg);
     }
-    remoteMode = 'control';
+    remoteMode = targetMode;
     remoteSyncCcUi();
     if(typeof window.remoteSyncMobileUi === 'function') window.remoteSyncMobileUi();
     return;
@@ -1607,7 +1637,7 @@ async function remoteStart(mode = 'control'){
     (s.encoder?' · 编码 '+remoteEncoderTxt(s.encoder):'')+
     (s.real_w?' · 屏幕 '+s.real_w+'×'+s.real_h:'');
   remoteMode = targetMode;
-  const cur = {session_id:s.session_id, pc:null, queue:[], releaseQueue:[],
+  const cur = {session_id:s.session_id, host, pc:null, queue:[], releaseQueue:[],
                timer:null, flushing:false, flushPromise:null,
                mode: targetMode,
                heldKeys: new Set(), heldButtons: new Map(), comboTimers: new Set(),

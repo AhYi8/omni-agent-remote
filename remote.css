@@ -1,5 +1,7 @@
 .remote-bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
 .remote-bar select{width:220px;flex:0 1 220px}
+.remote-bar #remoteStartBtn:not(.active){background:var(--card2);color:var(--text);border:1px solid var(--border)}
+.remote-bar #remoteStartBtn.active,.remote-bar #remoteWatchBtn.active{background:var(--accent);color:#fff;border:1px solid var(--accent);font-weight:600}
 .remote-bar .hud-switch{display:inline-flex;align-items:center;gap:6px;color:var(--muted);
 cursor:pointer;user-select:none;padding:8px 4px}
 .remote-bar .hud-switch input{width:auto;margin:0;accent-color:var(--accent)}
@@ -67,6 +69,7 @@ background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);color:#e
 #remoteCc .cc-btn.active{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:650}
 #remoteCc .cc-note{margin-top:6px;font-size:11px;line-height:1.45;color:#9aa6be}
 #remoteCc .cc-badge{font-size:10px;padding:1px 6px;border-radius:999px;background:rgba(94,227,154,.16);color:#5ee39a}
+#remoteCc .cc-badge.info{background:rgba(79,140,255,.22);color:#8fc0ff}
 #remoteCc .cc-badge.off{background:rgba(255,255,255,.1);color:#aeb8cc}
 #remoteCc .cc-badge.warn{background:rgba(255,196,94,.18);color:#ffc45e}
 #remoteCc .cc-badge.err{background:rgba(255,122,114,.2);color:#ff7a72}
@@ -143,5 +146,7 @@ border-bottom:1px solid rgba(255,255,255,.1)}
 #remoteFloatMouse .fm-mid .fm-btn:last-child{border-bottom:0}
 #remoteKbBar.hidden,#remoteKbFab.hidden,#remoteFloatMouse.hidden,
 #remoteKbBtn.hidden,#remoteFloatMouseToggle.hidden{display:none}
-#remoteWrap.is-watch-mode .cc-control-only,#remoteVkeys.is-watch-mode{opacity:.48}
-#remoteWrap.is-watch-mode .cc-control-only:hover{opacity:.65}
+#remoteWrap.is-watch-mode .cc-control-only,#remoteVkeys.is-watch-mode{display:none!important}
+@media (pointer: coarse){
+  #ccModeControlBtn,#ccModeWatchBtn{min-height:42px}
+}

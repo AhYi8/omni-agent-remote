@@ -130,9 +130,22 @@ function makeHarness(opts = {}) {
 
   els.remoteHost = makeEl('remoteHost', 'select');
   els.remoteHost.value = opts.host || 'lenovo';
-  els.remoteStartBtn = makeEl('remoteStartBtn', 'button');
+  els.remoteStartBtn = makeEl('remoteStartBtn', 'button', ['active']);
   els.remoteWatchBtn = makeEl('remoteWatchBtn', 'button');
   els.remoteInfo = makeEl('remoteInfo', 'span');
+  els.remoteTccBar = makeEl('remoteTccBar', 'div', ['hidden']);
+  els.tccScreenBadge = makeEl('tccScreenBadge', 'span');
+  els.tccAxBadge = makeEl('tccAxBadge', 'span');
+  els.tccOpenScreenBtn = makeEl('tccOpenScreenBtn', 'button');
+  els.tccOpenAxBtn = makeEl('tccOpenAxBtn', 'button');
+  els.remoteTccGuide = makeEl('remoteTccGuide', 'div', ['hidden']);
+  els.remoteTccGuideText = makeEl('remoteTccGuideText', 'div');
+  els.remoteTccOpenBtn = makeEl('remoteTccOpenBtn', 'button');
+  els.remoteTccRetryBtn = makeEl('remoteTccRetryBtn', 'button');
+  els.ccTccSec = makeEl('ccTccSec', 'div', ['hidden']);
+  els.ccTccScreenBadge = makeEl('ccTccScreenBadge', 'span');
+  els.ccTccAxBadge = makeEl('ccTccAxBadge', 'span');
+  els.ccTccNote = makeEl('ccTccNote', 'div');
   els.remoteWrap = makeEl('remoteWrap', 'div');
   els.remoteVideo = makeEl('remoteVideo', 'video');
   els.remoteHud = makeEl('remoteHud', 'div', ['hidden']);
@@ -163,6 +176,7 @@ function makeHarness(opts = {}) {
   els.ccPrivacyBtn = makeEl('ccPrivacyBtn', 'button');
   els.remoteIme = makeEl('remoteIme', 'input');
   els.remoteVkeys = makeEl('remoteVkeys', 'div');
+  els.remoteVkeysToggle = makeEl('remoteVkeysToggle', 'a');
   els.remoteKbBtn = makeEl('remoteKbBtn', 'button', ['hidden']);
   els.remoteFloatMouseToggle = makeEl('remoteFloatMouseToggle', 'button', ['hidden']);
 
@@ -407,22 +421,33 @@ function makeHarness(opts = {}) {
 async function main() {
   // 1. Static HTML & CSS verification
   {
-    assert.ok(adminHtml.includes('<button id="remoteStartBtn" onclick="remoteStart()">连接并操控</button>'),
-      'keep original #remoteStartBtn');
-    assert.ok(adminHtml.includes('<button class="ghost" id="remoteWatchBtn" type="button" onclick="remoteStart(\'watch\')">远程观看</button>'),
-      'add #remoteWatchBtn right next to #remoteStartBtn');
+    assert.ok(adminHtml.includes('<button id="remoteStartBtn" class="active" aria-pressed="true" onclick="remoteStart()">连接并操控</button>'),
+      'keep original #remoteStartBtn with active/aria-pressed state');
+    assert.ok(adminHtml.includes('<button class="ghost" id="remoteWatchBtn" type="button" aria-pressed="false" onclick="remoteStart(\'watch\')">远程观看</button>'),
+      'add #remoteWatchBtn right next to #remoteStartBtn with aria-pressed');
     assert.ok(adminHtml.indexOf('id="remoteWatchBtn"') > adminHtml.indexOf('id="remoteStartBtn"'),
       '#remoteWatchBtn should appear after #remoteStartBtn');
     assert.ok(adminHtml.includes('id="ccModeControlBtn"') && adminHtml.includes("remoteSetMode('control')"),
       'Control Center must have control mode button');
     assert.ok(adminHtml.includes('id="ccModeWatchBtn"') && adminHtml.includes("remoteSetMode('watch')"),
       'Control Center must have watch mode button');
-    assert.ok(adminHtml.includes('id="ccModeBadge"'), 'Control Center must have mode badge');
-    assert.ok(adminHtml.includes('class="cc-btn cc-control-only" onclick="remoteListFiles(\'downloads\')"'),
-      'downloads file list button must carry .cc-control-only');
-    assert.ok(adminHtml.includes('class="cc-btn cc-control-only" onclick="remoteListFiles(\'desktop\')"'),
-      'desktop file list button must carry .cc-control-only');
-    assert.ok(remoteCss.includes('#remoteWrap.is-watch-mode'), 'watch mode CSS styling required');
+    assert.ok(adminHtml.includes('id="ccModeBadge" aria-live="polite"'),
+      'Control Center mode badge must have aria-live="polite"');
+    assert.ok(adminHtml.includes('role="group" aria-label="连接模式"'),
+      'Control Center mode button group must have role="group" aria-label="连接模式"');
+    assert.ok(adminHtml.includes('<div class="cc-sec cc-control-only" id="ccFileSec">'),
+      'entire file transfer section must be hidden in watch mode via .cc-control-only');
+    assert.ok(adminHtml.includes('<div class="cc-grid cc-control-only">') && adminHtml.includes("remoteOpenMacTcc('screen')"),
+      'Mac TCC open buttons inside CC must be hidden in watch mode');
+    assert.ok(remoteCss.includes('#remoteWrap.is-watch-mode .cc-control-only,#remoteVkeys.is-watch-mode{display:none!important}'),
+      'watch mode must hide .cc-control-only and #remoteVkeys with display:none!important');
+    assert.ok(!remoteCss.includes('#remoteWrap.is-watch-mode .cc-control-only,#remoteVkeys.is-watch-mode{opacity:'),
+      'must not use opacity-only dimming for watch mode');
+    assert.ok(remoteCss.includes('#remoteCc .cc-badge.info'), 'neutral blue info badge CSS required');
+    assert.ok(/@media\s*\(pointer:\s*coarse\)[\s\S]*#ccModeControlBtn,#ccModeWatchBtn\{min-height:42px\}/.test(remoteCss),
+      'coarse pointer 42px touch target CSS required for mode buttons');
+    assert.ok(remoteCss.includes('.remote-bar #remoteStartBtn.active,.remote-bar #remoteWatchBtn.active'),
+      'toolbar entry button active state CSS required');
     assert.ok(remoteCss.includes('#remoteHud .hud-watch'), 'HUD watch badge CSS required');
   }
 
@@ -439,7 +464,11 @@ async function main() {
     assert.equal(h.els.ccModeWatchBtn.getAttribute('aria-pressed'), 'true');
     assert.equal(h.els.ccModeControlBtn.getAttribute('aria-pressed'), 'false');
     assert.equal(h.els.ccModeBadge.textContent, '观看模式');
+    assert.equal(h.els.ccModeBadge.className, 'cc-badge info', 'watch badge must use neutral info style, not warn');
     assert.equal(h.els.remoteWrap.classList.contains('is-watch-mode'), true);
+    assert.equal(h.els.remoteVkeysToggle.classList.contains('hidden'), true);
+    assert.ok(!h.els.ccModeNote.textContent.includes('触控'), 'connected watch note must not claim touch is blocked');
+    assert.match(h.els.ccModeNote.textContent, /仅观看画面与声音/);
     assert.match(h.els.remoteInfo.textContent, /观看模式/);
     assert.match(h.els.remoteHud.innerHTML, /观看/);
     // Mac watch connect must not send modifier_map
@@ -713,13 +742,23 @@ async function main() {
     await new Promise(r => setImmediate(r));
     assert.equal(h.getMode(), 'watch');
 
-    // Failed watch start resets mode cleanly
+    // Failed watch start preserves watch mode intent until explicit disconnect
     await h.sandbox.remoteStop(true);
     h.setStartShouldFail(true);
     await h.sandbox.remoteStart('watch');
     assert.equal(h.getRemote(), null);
+    assert.equal(h.getMode(), 'watch', 'failed watch start must preserve watch intent');
+    assert.equal(h.els.remoteWrap.classList.contains('is-watch-mode'), true);
+    assert.equal(h.els.remoteWatchBtn.classList.contains('active'), true);
+    assert.equal(h.els.remoteStartBtn.classList.contains('active'), false);
+    assert.match(h.els.ccModeNote.textContent, /下次连接将使用观看模式/);
+
+    // Explicit disconnect resets back to default control mode
+    await h.sandbox.remoteStop(true);
     assert.equal(h.getMode(), 'control');
     assert.equal(h.els.remoteWrap.classList.contains('is-watch-mode'), false);
+    assert.equal(h.els.remoteStartBtn.classList.contains('active'), true);
+    assert.equal(h.els.remoteWatchBtn.classList.contains('active'), false);
   }
 
   // 6. Wire onclick attributes from admin.html + serialized HTTP fallback in-flight release
@@ -1322,6 +1361,149 @@ async function main() {
       assert.equal(h.dcSent.length, 0);
       assert.equal(h.inputApiCalls().length, 0);
     }
+  }
+
+  // 14. Mac TCC permission failure preserves watch intent, hides/disables open-settings CTA in watch mode, and restores on control mode
+  {
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+    };
+    const h = makeHarness({ host: 'yy' });
+    let failTcc = true;
+    h.setApiHook(url => {
+      if (url === '/admin/api/remote/start' && failTcc) {
+        return Promise.reject(new Error('tcc_screen_recording'));
+      }
+    });
+
+    await h.sandbox.remoteStart('watch');
+    await flushMicrotasks();
+    assert.equal(h.getRemote(), null);
+    assert.equal(h.getMode(), 'watch', 'Mac TCC failure from watch entry must preserve watch mode');
+    assert.equal(h.els.remoteTccGuide.classList.contains('hidden'), false);
+    assert.equal(h.els.remoteTccOpenBtn.disabled, true, 'open Mac settings CTA must be disabled in watch mode');
+    assert.equal(h.els.remoteTccOpenBtn.classList.contains('hidden'), true, 'open Mac settings CTA must be hidden in watch mode');
+    assert.equal(h.els.tccOpenScreenBtn.disabled, true);
+    assert.equal(h.els.tccOpenScreenBtn.classList.contains('hidden'), true);
+    assert.equal(h.els.tccOpenAxBtn.disabled, true);
+    assert.equal(h.els.tccOpenAxBtn.classList.contains('hidden'), true);
+    assert.match(h.els.remoteTccGuideText.textContent, /当前为观看模式，不能操作被控端/);
+
+    // Direct remoteOpenMacTcc still sends zero tool calls
+    h.clearLogs();
+    await h.sandbox.remoteOpenMacTcc('screen');
+    assert.equal(h.apiCalls.some(c => c.url === '/admin/api/tool'), false);
+
+    // Switching to control mode refreshes TCC guide & restores open-settings button
+    h.sandbox.remoteSetMode('control');
+    assert.equal(h.els.remoteTccOpenBtn.disabled, false);
+    assert.equal(h.els.remoteTccOpenBtn.classList.contains('hidden'), false);
+    assert.equal(h.els.tccOpenScreenBtn.disabled, false);
+    assert.equal(h.els.tccOpenScreenBtn.classList.contains('hidden'), false);
+
+    // Switch back to watch, fix permission, retry via remoteRetryMacTcc -> reconnects in watch mode
+    h.sandbox.remoteSetMode('watch');
+    assert.equal(h.els.remoteTccOpenBtn.disabled, true);
+    failTcc = false;
+    h.sandbox.remoteRetryMacTcc();
+    await flushMicrotasks();
+    assert.ok(h.getRemote(), 'retry after fixing permission should connect');
+    assert.equal(h.getMode(), 'watch', 'remoteRetryMacTcc after TCC fix must reconnect in watch mode');
+    assert.equal(h.els.remoteTccGuide.classList.contains('hidden'), true, 'guide hidden once permissions are granted');
+  }
+
+  // 15. Pseudo-fullscreen (is-pseudo-fs) restores keyboard lock on watch -> control and unlocks on exit
+  {
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+    };
+    const h = makeHarness();
+    // Force pseudo-fullscreen fallback (no native requestFullscreen)
+    h.els.remoteWrap.requestFullscreen = undefined;
+    h.els.remoteWrap.webkitRequestFullscreen = undefined;
+
+    await h.sandbox.remoteStart('watch');
+    await flushMicrotasks();
+    h.clearLogs();
+
+    h.sandbox.remoteFullscreen();
+    assert.equal(h.els.remoteWrap.classList.contains('is-pseudo-fs'), true);
+    assert.equal(h.isKeysLocked(), false, 'watch mode in pseudo-fs must not lock keys');
+
+    // Switch to control while in pseudo-fs -> must lock keyboard
+    h.sandbox.remoteSetMode('control');
+    await flushMicrotasks();
+    assert.equal(h.kbCalls.some(c => c.type === 'lock'), true, 'watch -> control in pseudo-fs must restore key lock');
+    assert.equal(h.isKeysLocked(), true);
+
+    // Exit pseudo-fs -> unlocks keys
+    h.clearLogs();
+    h.sandbox.remoteFullscreen();
+    assert.equal(h.els.remoteWrap.classList.contains('is-pseudo-fs'), false);
+    assert.equal(h.kbCalls.some(c => c.type === 'unlock'), true);
+    assert.equal(h.isKeysLocked(), false);
+  }
+
+  // 16. Entry button active state sync + same-host same-mode idempotency + host-switch reconnect
+  {
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+    };
+    const h = makeHarness({ host: 'lenovo' });
+    // Initial state: control entry active
+    assert.equal(h.els.remoteStartBtn.classList.contains('active'), true);
+    assert.equal(h.els.remoteWatchBtn.classList.contains('active'), false);
+
+    // Connect watch on lenovo
+    await h.sandbox.remoteStart('watch');
+    await flushMicrotasks();
+    const sidWatch = h.getRemote().session_id;
+    assert.equal(h.getRemote().host, 'lenovo');
+    assert.equal(h.els.remoteWatchBtn.classList.contains('active'), true);
+    assert.equal(h.els.remoteWatchBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(h.els.remoteStartBtn.classList.contains('active'), false);
+    assert.equal(h.els.remoteStartBtn.getAttribute('aria-pressed'), 'false');
+
+    // Click watch entry again on same host -> idempotent (zero stop/start/WHEP)
+    h.clearLogs();
+    h.resetFetchCalls();
+    await h.sandbox.remoteStart('watch');
+    await flushMicrotasks();
+    assert.equal(h.getRemote().session_id, sidWatch);
+    assert.equal(h.apiCalls.length, 0, 'same host + same watch mode must not call stop/start');
+    assert.equal(h.getFetchCalls(), 0, 'same host + same watch mode must not reconnect WHEP');
+    assert.ok(h.toasts.some(t => t.includes('已在观看模式')));
+
+    // Switch to control in CC -> toolbar entry buttons stay in sync; clicking control entry is idempotent
+    h.sandbox.remoteSetMode('control');
+    assert.equal(h.els.remoteStartBtn.classList.contains('active'), true);
+    assert.equal(h.els.remoteWatchBtn.classList.contains('active'), false);
+    h.clearLogs();
+    h.resetFetchCalls();
+    await h.sandbox.remoteStart();
+    await flushMicrotasks();
+    assert.equal(h.getRemote().session_id, sidWatch);
+    assert.equal(h.apiCalls.length, 0, 'same host + same control mode must not call stop/start');
+    assert.equal(h.getFetchCalls(), 0);
+    assert.ok(h.toasts.some(t => t.includes('已在操控模式')));
+
+    // Switch host to 'yy' and click control entry -> different host MUST reconnect
+    h.els.remoteHost.value = 'yy';
+    h.clearLogs();
+    await h.sandbox.remoteStart();
+    await flushMicrotasks();
+    assert.notEqual(h.getRemote().session_id, sidWatch, 'changing host must reconnect');
+    assert.equal(h.getRemote().host, 'yy');
+    assert.equal(h.getMode(), 'control');
+
+    // Same host 'yy' but different mode ('watch') -> MUST reconnect in watch mode
+    const sidYyCtrl = h.getRemote().session_id;
+    await h.sandbox.remoteStart('watch');
+    await flushMicrotasks();
+    assert.notEqual(h.getRemote().session_id, sidYyCtrl, 'changing mode via entry button must reconnect');
+    assert.equal(h.getRemote().host, 'yy');
+    assert.equal(h.getMode(), 'watch');
+    assert.equal(h.els.remoteWatchBtn.classList.contains('active'), true);
   }
 
   console.log('test_remote_watch_mode: all checks passed');
