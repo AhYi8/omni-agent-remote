@@ -425,6 +425,8 @@ function remoteSyncModeUi(){
 }
 function remoteSetMode(mode){
   const next = (mode === 'watch') ? 'watch' : 'control';
+  // 不本地伪造 mode_version：服务端单调递增，旧响应 version <= 当前值
+  // 会被 remoteApplyServerMode 拒绝，覆盖不了即时切换。
   const prev = remoteGetMode();
   if(prev === next){
     remoteMode = next;
@@ -1073,6 +1075,7 @@ function remoteSendClipboardImage(file){
   reader.readAsDataURL(file);
 }
 function remoteRenderMonitors(list, activeIdx){
+  if(remote && Number.isInteger(activeIdx)) remote.monitorIndex = activeIdx;
   const activeMon = Array.isArray(list) ? (list.find(m => m.index === activeIdx) || list[0]) : null;
   if(remote && activeMon && activeMon.width > 0 && activeMon.height > 0){
     remote.real_w = activeMon.width;
@@ -1097,6 +1100,7 @@ function remoteRenderMonitors(list, activeIdx){
       b.title = '坐标偏移 (' + m.x + ', ' + m.y + ')';
     }
     b.onclick = ()=>{
+      if(remote) remote.monitorIndex = m.index;
       if(remote && remote.p2pDc && remote.p2pDc.readyState === 'open'){
         remote.p2pDc.send(JSON.stringify({type:'monitor', index:m.index}));
         toast('正在切换到显示器 ' + (m.index + 1));
@@ -1293,6 +1297,113 @@ function remoteTierTxt(t){
     (t.stream_h||'?')+' · '+(t.fps||'?')+' 帧 · '+
     ((t.bitrate_kbps||0)/1000)+' Mbps';
 }
+
+// ---- 断线自恢复：退避、大白话原因、会话状态快照/恢复 ----
+// 指数退避 + ±25% 抖动 + 上限，避免多端/多任务同时重试把网关打满。
+function remoteBackoffDelay(attempt, base = 500, cap = 30000){
+  const n = Math.max(0, Math.floor(attempt) || 0);
+  const exp = Math.min(cap, base * Math.pow(2, n));
+  return Math.min(cap, Math.round(exp * (0.75 + Math.random() * 0.5)));
+}
+// 把技术错误翻译成用户能看懂的原因 + 下一步，不堆术语。
+function remotePlainReason(err){
+  const msg = String((err && err.message) || err || '');
+  if(/会话不存在|已过期|HTTP 404|status 404|\b404\b/.test(msg))
+    return '这次连接已经过期了（电脑可能重启过推流），请断开后重新连接';
+  if(/HTTP 401|HTTP 403|\b401\b|\b403\b|登录/.test(msg))
+    return '登录状态过期了，请重新登录后台后再连接';
+  if(/设备离线|电脑离线|HTTP 409|\b409\b/.test(msg))
+    return '电脑好像离线了（关机、睡眠或断网），它上线后会自动恢复，也可以检查电脑电源和网络';
+  if(/HTTP 502|HTTP 503|\b502\b|\b503\b/.test(msg))
+    return '网关暂时联系不上电脑，正在自动重试';
+  if(/Failed to fetch|NetworkError|network|fetch/i.test(msg))
+    return '你这边的网络好像断了，恢复后会自动重连';
+  if(/timeout|timed out|超时/i.test(msg))
+    return '等电脑回应超时了，可能是网络太慢或电脑正忙，正在自动重试';
+  if(/ice|ICE|直连/.test(msg))
+    return '直连通道没打通（可能是网络限制了 UDP），画面先走中继，正在重试直连';
+  return '连接暂时中断，正在自动重试';
+}
+// 断线瞬间拍快照：重连后按快照恢复，用户不用重新设置一遍。
+function remoteSnapshotSession(cur){
+  if(!cur) return null;
+  return {
+    mode: cur.mode || remoteGetMode(),
+    monitorIndex: Number.isInteger(cur.monitorIndex) ? cur.monitorIndex : 0,
+    privacyOn: !!cur.privacyOn,
+    audioOn: !!remoteAudioOn,
+    kbOpen: !!remoteKbOpen,
+    autoQos: cur.autoQos,
+    manualTarget: cur.manualTarget ? {...cur.manualTarget} : null,
+    powerSave: !!remotePowerSave,
+  };
+}
+// P2P 通道恢复后把会话状态推回被控端。只用现有 DataChannel 消息类型，
+// 不改协议。观看模式下绝不恢复隐私屏/键盘等操控类状态。
+function remoteRestoreSessionState(cur){
+  const dc = cur && cur.p2pDc;
+  if(!cur || !dc || dc.readyState !== 'open') return false;
+  const snap = {...(cur.sessionSnapshot || {}),
+    monitorIndex: Number.isInteger(cur.monitorIndex) ? cur.monitorIndex : 0,
+    privacyOn: !!cur.privacyOn, audioOn: !!remoteAudioOn,
+    kbOpen: !!remoteKbOpen, powerSave: !!remotePowerSave};
+  const send = obj => { try{ dc.send(JSON.stringify(obj)); }catch(_){} };
+  if(snap.monitorIndex > 0) send({type:'monitor', index:snap.monitorIndex});
+  if(cur.autoQos === false && cur.manualTarget){
+    send({type:'config', auto_qos:false,
+      bitrate_kbps:cur.manualTarget.bitrate_kbps, fps:cur.manualTarget.fps,
+      max_width:Number.isFinite(remotePrefs.maxWidth) ? remotePrefs.maxWidth : undefined});
+  }else{
+    remoteApplySavedPrefsOnConnect(cur);
+  }
+  send({type:'config', power_save: snap.powerSave});
+  if(snap.audioOn) send({type:'audio', enabled:true});
+  if(snap.privacyOn && cur.mode !== 'watch'){
+    send({type:'privacy', enabled:true});
+    cur.privacyOn = true;
+    remoteSyncPrivacyUi();
+  }
+  remoteSendMacModMap(true);
+  remoteSyncCcUi();
+  if(snap.kbOpen && cur.mode !== 'watch' && !remoteKbOpen){
+    const bar = remoteEnsureKbUi();
+    if(bar){ remoteKbOpen = true; bar.classList.remove('hidden'); }
+  }
+  return true;
+}
+// 服务端会话是 mode/capability 的唯一事实源（任务7）。main 上目前还没有
+// mode_version 字段，这里做防御性接法：一旦新建/恢复/状态响应带回
+// mode + 单调递增的 mode_version，只接受更新的 version，旧重连响应不得
+// 覆盖用户刚做的即时切换；响应给了 version 却没给 mode（capability
+// 无法确认）时按 watch 只读处理，绝不默认 control 绕过 watch。
+// 字段缺失（当前 main）时保持现有前端模式行为，接口缺口见交付报告。
+function remoteApplyServerMode(cur, mode, version){
+  if(!cur || remote !== cur) return false;
+  const hasVersion = Number.isFinite(version);
+  if(hasVersion && version <= (cur.modeVersion || 0)) return false;
+  if(mode !== 'watch' && mode !== 'control'){
+    if(hasVersion){
+      cur.modeVersion = version;
+      if(cur.mode !== 'watch'){
+        cur.mode = 'watch'; remoteMode = 'watch';
+        remoteReleaseActiveInputs();
+        remoteSyncCcUi();
+        remoteStatus('暂时确认不了当前权限，已先按观看模式处理；请确认后再切回操控');
+      }
+      return true;
+    }
+    return false;
+  }
+  if(hasVersion) cur.modeVersion = version;
+  if(cur.mode !== mode){
+    cur.mode = mode; remoteMode = mode;
+    if(mode === 'watch') remoteReleaseActiveInputs();
+    remoteSyncCcUi();
+    if(typeof window.remoteSyncMobileUi === 'function') window.remoteSyncMobileUi();
+    remoteStatus(remoteConnectedStatusText(cur));
+  }
+  return true;
+}
 // (Re)negotiate WHEP playback only. The control session (session_id,
 // input queue, status polling) is untouched, so mouse/keyboard keep
 // working while the picture reconnects. Needed because a tier change
@@ -1300,6 +1411,7 @@ function remoteTierTxt(t){
 // on the last frame instead of picking up the new stream.
 async function remoteConnectWhep(reason){
   if(!remote || remote.reconnecting) return;
+  const cur = remote;
   const gen = remote.gen;
   remote.reconnecting = true;
   remote.lastReconnect = Date.now();
@@ -1343,28 +1455,38 @@ async function remoteConnectWhep(reason){
     if(!r.ok) throw new Error('播放连接失败 HTTP '+r.status+
       '（反代 /remote/ 或 UDP/TCP 8189 可能没通）');
     await pc.setRemoteDescription({type:'answer', sdp: await r.text()});
-    if(!remote || remote.gen !== gen){ pc.close(); return; }
+    if(remote !== cur || remote.gen !== gen){ pc.close(); return; }
     if(old && old !== pc){ try{ old.close(); }catch(e){} }
     remoteMarkFrame();
-    remote.failSince = 0; remote.failCount = 0;
+    const wasFailing = (remote.failCount || 0) > 0;
+    remote.failSince = 0; remote.failCount = 0; remote.lastWhepError = null;
+    if(wasFailing) toast('画面已恢复');
     remote.noticeCode = null; remote.noticeAt = 0; remote.noticeFrames = 0;
     remoteStatus(remoteConnectedStatusText(remote));
   }catch(e){
-    if(remote && remote.gen === gen){
+    if(remote === cur && remote.gen === gen){
       // Transient 404 while ffmpeg restarts between tiers is normal:
-      // retry silently with backoff, only tell the user after 10s.
+      // retry silently at first, then explain in plain words with the
+      // retry count and next delay. Backoff grows to a 15s cap.
       if(!remote.failSince) remote.failSince = Date.now();
       remote.failCount = (remote.failCount||0)+1;
-      if(Date.now()-remote.failSince > 10000)
-        remoteStatus(remoteIsWatchMode() ? '画面暂时连不上，正在自动重试…' : '画面暂时连不上，正在自动重试…（操控不受影响）');
-      const backoff = Math.min(2000, 250*Math.pow(2, remote.failCount-1));
+      remote.lastWhepError = e;
+      const backoff = remoteBackoffDelay(remote.failCount-1, 250, 15000);
+      if(Date.now()-remote.failSince > 5000 || remote.failCount >= 3){
+        const why = /HTTP 404/.test(String(e && e.message || e))
+          ? '电脑推流正在重启或还没准备好'
+          : remotePlainReason(e);
+        remoteStatus('画面暂时连不上：'+why+'（第 '+remote.failCount+
+          ' 次重试，约 '+Math.max(1, Math.round(backoff/1000))+' 秒后再试'+
+          (remoteIsWatchMode() ? '）' : '，操控不受影响）'));
+      }
       clearTimeout(remote.reconnectTimer);
       remote.reconnectTimer = setTimeout(()=>{
-        if(remote && remote.gen===gen) remoteConnectWhep('');
+        if(remote === cur && remote.gen===gen) remoteConnectWhep('');
       }, backoff);
     }
   }finally{
-    if(remote && remote.gen === gen) remote.reconnecting = false;
+    if(remote === cur && remote.gen === gen) remote.reconnecting = false;
   }
 }
 // Debounced reconnect with cooldown so a flapping stream cannot spin
@@ -1373,9 +1495,10 @@ function remoteReconnectSoon(reason, force){
   if(!remote || remote.reconnecting || remote.p2pActive) return;
   const wait = force ? 0 :
     Math.max(0, 3000 - (Date.now()-(remote.lastReconnect||0)));
+  const cur = remote, gen = cur.gen;
   clearTimeout(remote.reconnectTimer);
   remote.reconnectTimer = setTimeout(()=>{
-    if(remote) remoteConnectWhep(reason);
+    if(remote === cur && cur.gen === gen) remoteConnectWhep(reason);
   }, wait);
 }
 function remoteMarkFrame(){
@@ -1694,8 +1817,15 @@ async function remoteStart(mode = 'control', opts = {}){
                reconnecting:false, lastReconnect:0, autoQos:true,
                lastFrameAt:0, lastVideoTime:-1,
                p2pPc:null, p2pDc:null, p2pActive:false, p2pStream:null,
+               monitorIndex:0, privacyOn:false, sessionSnapshot:null, modeVersion:0,
+               p2pGen:0, p2pAttempt:0, p2pEverActive:false,
+               p2pConnecting:false, p2pRecovering:false, iceRestarting:false,
+               p2pReconnectTimer:null, p2pReconnectGen:0, iceGraceTimer:null,
+               p2pConnectTimer:null, statusFailCount:0,
                statusTimer:null, stallTimer:null, reconnectTimer:null};
   remote = cur;
+  if(s && (s.mode !== undefined || s.mode_version !== undefined))
+    remoteApplyServerMode(cur, s.mode, s.mode_version);
   remoteSyncCcUi();
   if(typeof window.remoteSyncMobileUi === 'function') window.remoteSyncMobileUi();
   await remoteConnectWhep('');
@@ -1715,18 +1845,20 @@ async function remoteStart(mode = 'control', opts = {}){
       const t = await api('/admin/api/remote/status',
         {session_id:cur.session_id});
       if(remote !== cur || cur.feedbackEpoch !== epoch) return;
+      if((cur.statusFailCount || 0) >= 2){
+        // 复用现有状态轮询做设备上线提醒：之前联系不上、现在通了。
+        toast('电脑已重新上线，正在恢复画面和直连');
+        remoteReconnectSoon('电脑已重新上线', true);
+        remoteKickReconnect(cur);
+      }
+      cur.statusFailCount = 0;
+      cur.sessionExpiredNotified = false;
       // Server mode wins if it drifted (e.g. another tab switched);
-      // never fight an in-flight switch of our own.
-      if((t.mode === 'watch' || t.mode === 'control') &&
-         !cur.modePending && t.mode !== cur.mode &&
-         !(typeof t.mode_version === 'number' &&
-           t.mode_version < (cur.modeVersion || 0))){
-        cur.mode = t.mode;
-        remoteMode = t.mode;
-        if(typeof t.mode_version === 'number')
-          cur.modeVersion = t.mode_version;
-        if(t.capability) cur.capability = t.capability;
-        remoteSyncCcUi();
+      // never fight an in-flight switch of our own (任务7 modePending)。
+      if(t && !cur.modePending &&
+         (t.mode !== undefined || t.mode_version !== undefined)){
+        if(remoteApplyServerMode(cur, t.mode, t.mode_version) &&
+           t.capability) cur.capability = t.capability;
         remoteHudUpdate();
       }
       const changed = t.tier !== remote.tier ||
@@ -1749,13 +1881,148 @@ async function remoteStart(mode = 'control', opts = {}){
           remoteStatus(remoteConnectedStatusText(remote));
         remote.prevW = t.stream_w; remoteHudUpdate();
       }
-    }catch(e){}
+    }catch(e){
+      if(remote !== cur) return;
+      cur.statusFailCount = (cur.statusFailCount || 0) + 1;
+      const msg = String(e && e.message || e);
+      if(/会话不存在|已过期/.test(msg)){
+        if(!cur.sessionExpiredNotified){
+          cur.sessionExpiredNotified = true;
+          remoteStatus(remotePlainReason(e));
+          toast('这次连接已经过期，请断开后重新连接');
+        }
+      }else if(cur.statusFailCount === 2){
+        remoteStatus('暂时联系不上电脑：'+remotePlainReason(e));
+      }
+    }
   }, 5000);
+}
+
+// P2P 直连断线自恢复：先 ICE restart（不断会话、不断 DataChannel），
+// 不行再全新重协商（streamer 收到新 offer 会替换旧 peer，是既有路径）。
+// 防重复：同一会话同时只允许一个重连定时器/一次协商；代次校验让旧
+// 会话、旧 peer 的迟到回调全部失效，防旧会话复活。
+function remoteScheduleP2pReconnect(cur, reason){
+  if(!cur || remote !== cur) return;
+  if(cur.p2pReconnectTimer || cur.p2pConnecting || cur.iceRestarting) return;
+  // 从未连上过直连（多半是网络不支持 UDP）：只重试几次，别无限 churn；
+  // 连上过又断的，会话活着就一直退避重试，电脑上线后能自己回来。
+  if(!cur.p2pEverActive && (cur.p2pAttempt || 0) >= 3) return;
+  cur.sessionSnapshot = remoteSnapshotSession(cur);
+  if(cur.p2pEverActive) cur.p2pRecovering = true;
+  const delay = remoteBackoffDelay(cur.p2pAttempt || 0, 1000, 30000);
+  cur.p2pAttempt = (cur.p2pAttempt || 0) + 1;
+  const gen = cur.gen;
+  const rgen = cur.p2pReconnectGen = (cur.p2pReconnectGen || 0) + 1;
+  if(cur.p2pEverActive){
+    remoteStatus('直连断了，画面已切到中继；约 '+
+      Math.max(1, Math.round(delay/1000))+' 秒后自动重连直连，显示器/画质/模式会一起恢复…');
+  }
+  cur.p2pReconnectTimer = setTimeout(()=>{
+    cur.p2pReconnectTimer = null;
+    if(remote !== cur || cur.gen !== gen || cur.p2pReconnectGen !== rgen) return;
+    remoteTryP2p();
+  }, delay);
+}
+// 设备重新上线等明确信号时，跳过退避立即恢复。
+function remoteKickReconnect(cur){
+  if(!cur || remote !== cur) return;
+  clearTimeout(cur.p2pReconnectTimer); cur.p2pReconnectTimer = null;
+  cur.p2pReconnectGen = (cur.p2pReconnectGen || 0) + 1;
+  cur.p2pAttempt = 0;
+  if(!cur.p2pActive && !cur.p2pConnecting) remoteTryP2p();
+}
+async function remoteIceRestartP2p(cur, pc){
+  if(!cur || remote !== cur || cur.p2pPc !== pc || cur.iceRestarting) return false;
+  if(!pc || pc.connectionState === 'closed' ||
+     typeof pc.createOffer !== 'function') return false;
+  cur.iceRestarting = true;
+  cur.sessionSnapshot = remoteSnapshotSession(cur);
+  if(cur.p2pEverActive) cur.p2pRecovering = true;
+  const gen = cur.gen, pgen = cur.p2pGen;
+  const stale = () => remote !== cur || cur.gen !== gen ||
+    cur.p2pPc !== pc || cur.p2pGen !== pgen;
+  try{
+    remoteStatus('直连不稳，正在尝试快速恢复（ICE restart）…');
+    const offer = await pc.createOffer({iceRestart:true});
+    if(stale()) return false;
+    await pc.setLocalDescription(offer);
+    await new Promise(resolve=>{
+      if(pc.iceGatheringState === 'complete') return resolve();
+      const t = setTimeout(resolve, 2500);
+      pc.onicegatheringstatechange = ()=>{
+        if(pc.iceGatheringState === 'complete'){ clearTimeout(t); resolve(); }
+      };
+    });
+    if(stale()) return false;
+    const res = await api('/admin/api/remote/webrtc_offer', {
+      session_id: cur.session_id,
+      sdp: pc.localDescription.sdp,
+    });
+    if(stale() || !res.sdp) return false;
+    if(res.mode !== undefined || res.mode_version !== undefined)
+      remoteApplyServerMode(cur, res.mode, res.mode_version);
+    await pc.setRemoteDescription({type:'answer', sdp:res.sdp});
+    // 等 ICE 真正连通且 DataChannel 还活着，才算恢复成功。
+    const ok = await new Promise(resolve=>{
+      const deadline = Date.now() + 8000;
+      const tick = ()=>{
+        if(stale()) return resolve(false);
+        const iceOk = pc.iceConnectionState === 'connected' ||
+          pc.iceConnectionState === 'completed' ||
+          pc.connectionState === 'connected';
+        const dcOk = cur.p2pDc && cur.p2pDc.readyState === 'open';
+        if(iceOk && dcOk) return resolve(true);
+        if(pc.connectionState === 'closed' ||
+           (cur.p2pDc && cur.p2pDc.readyState === 'closed') ||
+           Date.now() > deadline) return resolve(false);
+        setTimeout(tick, 250);
+      };
+      tick();
+    });
+    if(ok && !stale()){
+      cur.p2pActive = true;
+      cur.p2pAttempt = 0;
+      const v = $('remoteVideo');
+      if(v && cur.p2pStream && v.srcObject !== cur.p2pStream){
+        v.srcObject = cur.p2pStream;
+        v.play().catch(()=>{});
+      }
+      remoteVideoMetrics(cur);
+      remoteRestoreSessionState(cur);
+      try{ cur.p2pDc.send(JSON.stringify({type:'force_idr'})); }catch(_){}
+      if(cur.p2pRecovering){ cur.p2pRecovering = false; toast('直连已恢复'); }
+      remoteHudUpdate();
+      remoteStatus(remoteConnectedStatusText(cur));
+      return true;
+    }
+    return false;
+  }catch(e){
+    return false;
+  }finally{
+    cur.iceRestarting = false;
+  }
 }
 async function remoteTryP2p(){
   const cur = remote;
   if(!cur || !cur.real_w || !cur.real_h) return;
+  if(cur.p2pConnecting) return; // 防重复协商
+  cur.p2pConnecting = true;
+  clearTimeout(cur.p2pReconnectTimer); cur.p2pReconnectTimer = null;
   const gen = cur.gen;
+  const pgen = cur.p2pGen = (cur.p2pGen || 0) + 1;
+  const stale = () => remote !== cur || cur.gen !== gen || cur.p2pGen !== pgen;
+  // 全新重协商前关掉旧 peer，旧回调靠代次校验失效。
+  if(cur.p2pPc){ try{ cur.p2pPc.close(); }catch(_){} cur.p2pPc = null; }
+  cur.p2pActive = false; cur.p2pDc = null;
+  clearTimeout(cur.p2pConnectTimer);
+  cur.p2pConnectTimer = setTimeout(()=>{
+    if(stale() || cur.p2pActive) return;
+    // 协商长时间没结果：关掉卡死的 peer，按退避重试。
+    if(cur.p2pPc){ try{ cur.p2pPc.close(); }catch(_){} cur.p2pPc = null; }
+    cur.p2pConnecting = false;
+    remoteScheduleP2pReconnect(cur, 'p2p-timeout');
+  }, 15000);
   try{
     const pc = new RTCPeerConnection({
       iceServers:[
@@ -1767,10 +2034,12 @@ async function remoteTryP2p(){
     remoteVideoMetrics(cur);
     pc.addTransceiver('video', {direction:'recvonly'});
     const dc = pc.createDataChannel('input', {ordered:true});
-    let videoReady = false, dcReady = false;
+    let videoReady = false, dcReady = false, activated = false;
     const activate = ()=>{
-      if(!remote || remote.gen !== gen) return;
+      if(stale() || activated) return;
       if(dcReady && videoReady && cur.p2pStream){
+        activated = true;
+        clearTimeout(cur.p2pConnectTimer);
         const v = $('remoteVideo');
         if(v && v.srcObject !== cur.p2pStream){
           v.srcObject = cur.p2pStream;
@@ -1778,10 +2047,12 @@ async function remoteTryP2p(){
         }
         cur.p2pDc = dc;
         cur.p2pActive = true;
+        cur.p2pEverActive = true;
+        cur.p2pAttempt = 0;
         remoteVideoMetrics(cur);
-        remoteApplySavedPrefsOnConnect(cur);
+        remoteRestoreSessionState(cur);
         try{ dc.send(JSON.stringify({type:'force_idr'})); }catch(_){}
-        remoteSendMacModMap(true);
+        if(cur.p2pRecovering){ cur.p2pRecovering = false; toast('直连已恢复'); }
         clearInterval(cur.pingTimer);
         const sendPing = ()=>{
           if(!remote || remote.gen !== gen || !cur.p2pActive ||
@@ -1798,7 +2069,7 @@ async function remoteTryP2p(){
       }
     };
     dc.onmessage = ev=>{
-      if(remote !== cur || cur.p2pPc !== pc) return;
+      if(stale() || cur.p2pPc !== pc) return;
       try{
         const msg = JSON.parse(ev.data);
         if(msg && msg.type === 'pong' && typeof msg.t === 'number'){
@@ -1891,9 +2162,10 @@ async function remoteTryP2p(){
         }
       }catch(_){}
     };
-    dc.onopen = ()=>{ dcReady = true; activate(); };
+    dc.onopen = ()=>{ if(stale()) return; dcReady = true; activate(); };
     dc.onclose = ()=>{
-      if(!remote || remote.gen !== gen) return;
+      if(stale()) return;
+      cur.sessionSnapshot = remoteSnapshotSession(cur);
       clearInterval(cur.pingTimer); cur.pingTimer = null;
       cur.p2pActive = false; cur.p2pDc = null; cur.rttMs = null;
       if(cur.whepStream){
@@ -1902,25 +2174,64 @@ async function remoteTryP2p(){
       }
       remoteVideoMetrics(cur);
       remoteHudUpdate();
+      // DataChannel 已关，ICE restart 救不回来，走全新重协商（退避）。
+      if(!cur.iceRestarting) remoteScheduleP2pReconnect(cur, 'dc-closed');
     };
     pc.ontrack = ev=>{
-      if(remote !== cur || cur.p2pPc !== pc) return;
+      if(stale() || cur.p2pPc !== pc) return;
       cur.p2pStream = ev.streams && ev.streams[0] ?
         ev.streams[0] : new MediaStream([ev.track]);
       cur.p2pPeer = pc;
       videoReady = true; activate();
     };
-    pc.onconnectionstatechange = ()=>{
-      if(remote !== cur || cur.p2pPc !== pc) return;
-      if(pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed'){
-        clearInterval(cur.pingTimer); cur.pingTimer = null;
-        cur.p2pActive = false; cur.p2pDc = null; cur.rttMs = null;
-        if(cur.whepStream){
-          const v = $('remoteVideo');
-          if(v && v.srcObject !== cur.whepStream) v.srcObject = cur.whepStream;
+    const onP2pDown = (why)=>{
+      if(stale()) return;
+      cur.sessionSnapshot = remoteSnapshotSession(cur);
+      clearInterval(cur.pingTimer); cur.pingTimer = null;
+      clearTimeout(cur.p2pConnectTimer);
+      const wasActive = cur.p2pActive;
+      cur.p2pActive = false; cur.rttMs = null;
+      if(cur.whepStream){
+        const v = $('remoteVideo');
+        if(v && v.srcObject !== cur.whepStream) v.srcObject = cur.whepStream;
+      }
+      remoteVideoMetrics(cur);
+      remoteHudUpdate();
+      if(pc.connectionState === 'closed'){
+        cur.p2pDc = null;
+        remoteScheduleP2pReconnect(cur, why);
+        return;
+      }
+      // 先 ICE restart 快速恢复，不行再退避全新重协商。
+      remoteIceRestartP2p(cur, pc).then(ok=>{
+        if(!ok && !stale()){
+          cur.p2pDc = null;
+          remoteScheduleP2pReconnect(cur, why);
         }
-        remoteVideoMetrics(cur);
-        remoteHudUpdate();
+      });
+    };
+    pc.onconnectionstatechange = ()=>{
+      if(stale() || cur.p2pPc !== pc) return;
+      if(pc.connectionState === 'failed' || pc.connectionState === 'closed'){
+        clearTimeout(cur.iceGraceTimer);
+        onP2pDown('pc-'+pc.connectionState);
+      }else if(pc.connectionState === 'disconnected'){
+        // disconnected 常是短暂抖动：给几秒自愈，不行再 ICE restart。
+        clearTimeout(cur.iceGraceTimer);
+        cur.iceGraceTimer = setTimeout(()=>{
+          if(stale() || cur.p2pPc !== pc) return;
+          if(pc.connectionState === 'disconnected' ||
+             pc.connectionState === 'failed') onP2pDown('pc-disconnected');
+        }, 3000);
+      }else if(pc.connectionState === 'connected'){
+        clearTimeout(cur.iceGraceTimer);
+      }
+    };
+    pc.oniceconnectionstatechange = ()=>{
+      if(stale() || cur.p2pPc !== pc) return;
+      if(pc.iceConnectionState === 'failed'){
+        clearTimeout(cur.iceGraceTimer);
+        onP2pDown('ice-failed');
       }
     };
     const offer = await pc.createOffer();
@@ -1932,16 +2243,26 @@ async function remoteTryP2p(){
         if(pc.iceGatheringState === 'complete'){ clearTimeout(t); resolve(); }
       };
     });
-    if(!remote || remote.gen !== gen){ pc.close(); return; }
+    if(stale()){ pc.close(); return; }
     const res = await api('/admin/api/remote/webrtc_offer', {
       session_id: cur.session_id,
       sdp: pc.localDescription.sdp,
     });
-    if(!remote || remote.gen !== gen || !res.sdp){ pc.close(); return; }
+    if(stale() || !res.sdp){ pc.close(); return; }
+    if(res.mode !== undefined || res.mode_version !== undefined)
+      remoteApplyServerMode(cur, res.mode, res.mode_version);
     await pc.setRemoteDescription({type:'answer', sdp:res.sdp});
   }catch(e){
-    if(cur.p2pPc){ try{ cur.p2pPc.close(); }catch(_){} cur.p2pPc = null; }
-    console.warn('P2P fallback to MediaMTX:', e.message || e);
+    if(!stale()){
+      if(cur.p2pPc === pc){ try{ pc.close(); }catch(_){} cur.p2pPc = null; }
+      console.warn('P2P fallback to MediaMTX:', e.message || e);
+      if(cur.p2pEverActive)
+        remoteStatus('直连暂时恢复不了：'+remotePlainReason(e)+'（画面先走中继）');
+      cur.p2pConnecting = false;
+      remoteScheduleP2pReconnect(cur, 'offer-failed');
+    }
+  }finally{
+    if(!stale()) cur.p2pConnecting = false;
   }
 }
 function remoteReleaseHeldKeys(){
@@ -2039,6 +2360,11 @@ async function remoteStop(notify=true, opts = {}){
   clearInterval(remote.stallTimer);
   clearInterval(remote.pingTimer);
   clearTimeout(remote.reconnectTimer);
+  clearTimeout(remote.p2pReconnectTimer);
+  clearTimeout(remote.iceGraceTimer);
+  clearTimeout(remote.p2pConnectTimer);
+  remote.p2pReconnectGen = (remote.p2pReconnectGen || 0) + 1;
+  remote.p2pGen = (remote.p2pGen || 0) + 1;
   try{ if(remote.pc) remote.pc.close(); }catch(e){}
   try{ if(remote.p2pPc) remote.p2pPc.close(); }catch(e){}
   const video = $('remoteVideo');
