@@ -366,3 +366,15 @@ test('HUD labels static screen instead of alarming 0fps', () => {
   assert.match(src, /stillScreen = m\?\.route === 'p2p' && remote\.idle/);
   assert.match(src, /stillScreen \? '静止'/);
 });
+
+test('HUD falls back to decode fps when render fps is stuck at 0', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'remote.js'), 'utf8');
+  const fn = src.match(/function remoteEffectiveFps\(sample\)\{[\s\S]*?\n\}/);
+  assert.ok(fn, 'remoteEffectiveFps not found');
+  const eff = new Function(fn[0] + '; return remoteEffectiveFps;')();
+  assert.equal(eff({renderFps: 0, decodeFps: 13}), 13);
+  assert.equal(eff({renderFps: 25, decodeFps: 30}), 25);
+  assert.equal(eff({renderFps: 0, decodeFps: 0}), 0);
+  assert.equal(eff({}), null);
+  assert.match(src, /const effFps = remoteEffectiveFps\(sample\)/);
+});
