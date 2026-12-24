@@ -631,6 +631,7 @@ class AdminRoutes:
                          "host": name, "device": name,
                          "session_id": rec["id"],
                          "pane_id": rec.get("pane_id", ""),
+                         "replace": body.get("replace") is True,
                          "active_sessions": len(self.remote.list()),
                          "channel": channel,
                          "mode": rec["mode"],

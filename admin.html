@@ -1569,6 +1569,34 @@ $('pwChange').onclick = async ()=>{
   // the user actually opens 多屏中控 (oarOnTabSwitch restores focus).
   for(const {pane} of entries.values()) pane.setFocused(false);
   refreshFocusClasses();
+  // 409 device_conflict cross-view focus: owner live in the other
+  // view -> switch to that tab and focus its cell. Orphan sessions
+  // (owner not live anywhere in this page) never reach here; the
+  // pane takes them over with replace=true instead.
+  window.oarFocusExistingPane = function(existingPaneId){
+    if(!existingPaneId) return false;
+    const clickTab = tab => {
+      const btn = document.querySelector(
+        '.tabs button[data-tab="' + tab + '"]');
+      if(btn) btn.click();
+    };
+    if(typeof defaultRemotePane !== 'undefined' &&
+       (defaultRemotePane.getPaneId() === existingPaneId ||
+        defaultRemotePane.id === existingPaneId) &&
+       defaultRemotePane.getState().connected){
+      clickTab('remote');
+      return true;
+    }
+    for(const [index, {pane}] of entries){
+      if((pane.getPaneId() === existingPaneId ||
+          pane.id === existingPaneId) && pane.getState().connected){
+        clickTab('multipane');
+        focusIndex(index);
+        return true;
+      }
+    }
+    return false;
+  };
   window.oarPaneManager = manager;
   window.oarApplyPaneLayout = applyLayout;
 })();

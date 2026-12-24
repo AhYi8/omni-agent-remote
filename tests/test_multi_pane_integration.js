@@ -49,4 +49,24 @@ assert(admin.includes("ccBtn.style.left = ccBtn.style.top = ''"),
        'clone clears ⚙ inline position');
 assert(admin.includes('remotePositionOverlays()'),
        'overlays repositioned after layout/tab switch');
+// Orphan takeover: cross-view focus hook + replace retry + toast.
+assert(admin.includes('window.oarFocusExistingPane'),
+       'cross-view conflict focus hook installed');
+assert(admin.includes("clickTab('remote')") &&
+       admin.includes("clickTab('multipane')"),
+       'hook switches to the owning view');
+assert(remote.includes('remoteLivePanes'), 'live pane registry');
+assert(remote.includes('paneLiveConflictOwner'), 'orphan detection');
+assert(remote.includes('body.replace = true'), 'takeover retry sends replace');
+assert(remote.includes('已接管这台电脑的旧连接'), 'takeover toast plain language');
+
+// Single-screen page must not auto-create a session on load/tab
+// switch: connecting is button-only, so merely opening 远程桌面
+// (or selecting a device) never occupies it on the gateway.
+assert(admin.includes('onclick="remoteStart()"'), 'single connect is a button');
+assert(admin.includes("onclick=\"remoteStart('watch')\""), 'single watch is a button');
+const tabSwitch = admin.slice(admin.indexOf('window.oarOnTabSwitch = function'),
+                              admin.indexOf('buttons.forEach'));
+assert(!tabSwitch.includes('remoteStart') && !tabSwitch.includes('.connect('),
+       'tab switch never auto-connects');
 console.log('multi-pane integration ok');

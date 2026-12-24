@@ -38,8 +38,13 @@
 //   onDeviceConflict(existingPaneId, detail) -> bool: standalone hook for
 //         a 409 device_conflict; return true if the original pane was
 //         located/focused. The manager installs its own focuser (by
-//         pane_id) which takes precedence while managed. The frontend
-//         never auto-replaces another pane's session.
+//         pane_id) which takes precedence while managed. A session
+//         whose owning pane is not live in this page (closed tab, old
+//         layout's pane_id, or a pane that exists but is not connected
+//         to that device) is an orphan: the start is retried once with
+//         replace=true (admin-authenticated endpoint, same admin) and
+//         a plain-language toast says the old connection was taken
+//         over. A live in-page owner is focused, never replaced.
 //   onEvent(type, detail): 'status' | 'connected' | 'disconnected' |
 //         'reconnecting' | 'recovered' | 'mode-changed' | 'focus-changed',
 //         detail always carries the pane id.
@@ -71,6 +76,10 @@ function remoteStablePaneId(rawId){
   if(!base) base = 'pane';
   return base.slice(0, 64 - suffix.length) + suffix;
 }
+// Every live pane in this page (single-screen default + multi-pane
+// cells), so a 409 device_conflict can tell a real in-page owner from
+// an orphaned gateway session left by a closed tab / old layout.
+const remoteLivePanes = new Set();
 function createRemotePane(options){
 options = options || {};
 const paneId = options.id || 'pane';
@@ -100,8 +109,46 @@ let paneInjectedConflictHandler =
 function paneFocusConflictPane(existingPaneId, detail){
   const fn = (typeof paneConflictFocuser === 'function')
     ? paneConflictFocuser : paneInjectedConflictHandler;
-  if(typeof fn !== 'function') return false;
-  try{ return !!fn(existingPaneId, detail || {}); }catch(_){ return false; }
+  if(typeof fn === 'function'){
+    try{ if(fn(existingPaneId, detail || {})) return true; }catch(_){}
+  }
+  // Cross-view owner (single-screen <-> multi-pane): the layout layer
+  // switches tab and focuses the owning cell.
+  const hook = (typeof globalThis !== 'undefined')
+    ? globalThis.oarFocusExistingPane : null;
+  if(typeof hook === 'function'){
+    try{ return !!hook(existingPaneId, detail || {}); }catch(_){}
+  }
+  return false;
+}
+// The in-page pane that actually holds the conflicting session, or
+// null when the gateway session is an orphan. A pane that merely
+// exists (e.g. the single-screen pane-0, never connected, while an
+// old layout left a pane-0 session on the gateway) does NOT count:
+// it must be connected, and match by session id, or by pane_id +
+// host. Destroyed panes never count.
+function paneLiveConflictOwner(conflict, host){
+  if(!conflict) return null;
+  const wantPane = conflict.existing_pane_id || '';
+  const wantSession = conflict.existing_session_id || '';
+  for(const other of remoteLivePanes){
+    if(typeof paneApi !== 'undefined' && other === paneApi) continue;
+    try{
+      if(typeof other.isDestroyed === 'function' && other.isDestroyed())
+        continue;
+      const st = (typeof other.getState === 'function')
+        ? other.getState() : null;
+      if(!st || !st.connected) continue;
+      if(wantSession && st.sessionId === wantSession) return other;
+      const otherPaneId = (typeof other.getPaneId === 'function')
+        ? other.getPaneId() : other.pane_id;
+      if(wantPane && (otherPaneId === wantPane || other.id === wantPane) &&
+         remoteHostKey(st.host) === remoteHostKey(host)) return other;
+      if(!wantPane && !wantSession &&
+         remoteHostKey(st.host) === remoteHostKey(host)) return other;
+    }catch(_){}
+  }
+  return null;
 }
 // Parse a gateway 409 from whatever shape the api layer threw: an error
 // object carrying code/existing_* fields (admin api() attaches the
@@ -2396,15 +2443,30 @@ async function remoteStart(mode = 'control', opts = {}){
     }catch(e){}
   }, 600);
   let s;
-  // Every start carries this cell's stable pane_id (never replace):
-  // reopening the same cell replaces its own orphaned session, while a
-  // device owned by another pane comes back as 409 device_conflict.
-  try{ s = await api('/admin/api/remote/start',
-    {host, mode: targetMode, pane_id: paneGatewayId}); }
-  catch(e){
+  // Every start carries this cell's stable pane_id: reopening the
+  // same cell replaces its own orphaned session, while a device owned
+  // by another pane comes back as 409 device_conflict. If that owner
+  // is not live in this page (orphan: closed tab, old layout, or a
+  // pane that exists but never connected), retry once with
+  // replace=true to take the old connection over instead of leaving
+  // the user stuck with "已在另一个窗格中打开" and no such pane.
+  try{
+   for(let replaceTry = 0; ; replaceTry++){
+    try{
+      const body = {host, mode: targetMode, pane_id: paneGatewayId};
+      if(replaceTry) body.replace = true;
+      s = await api('/admin/api/remote/start', body);
+      if(replaceTry) toast('已接管这台电脑的旧连接');
+      break;
+    }catch(e){
     if(isStale()) return;
     const msg = String(e && e.message || e);
     const conflict = paneStartConflictInfo(e);
+    if(conflict && conflict.code === 'device_conflict' &&
+       replaceTry === 0 && !paneLiveConflictOwner(conflict, host)){
+      remoteStatus('这台电脑留着一个旧连接，正在接管…');
+      continue;
+    }
     if(conflict){
       // 409: this pane created no session; restore host intent and
       // never auto-replace the other pane's session.
@@ -2421,7 +2483,9 @@ async function remoteStart(mode = 'control', opts = {}){
         return {ok: false, code: 'session_limit',
           session_limit: conflict.session_limit};
       }
-      const focused = paneFocusConflictPane(conflict.existing_pane_id, {
+      const liveOwner = paneLiveConflictOwner(conflict, host);
+      const focused = !!liveOwner && paneFocusConflictPane(
+        conflict.existing_pane_id, {
         host: host,
         existing_session_id: conflict.existing_session_id,
         existing_pane_id: conflict.existing_pane_id,
@@ -2433,8 +2497,8 @@ async function remoteStart(mode = 'control', opts = {}){
         toast('这台电脑已在另一个窗格打开，不能重复连接');
         remoteStatus('连接被拒绝：这台电脑已被另一个窗格占用' +
           (conflict.existing_pane_id
-            ? '（原窗格 ' + conflict.existing_pane_id + '，可能在另一个标签页或已关闭页面）'
-            : '（可能在另一个标签页或已关闭页面）') +
+            ? '（原窗格 ' + conflict.existing_pane_id + '）'
+            : '') +
           '，请先在原处断开再连接，本格未连接');
       }
       paneEmit('device-conflict', {host: host,
@@ -2466,6 +2530,8 @@ async function remoteStart(mode = 'control', opts = {}){
     remoteSyncCcUi();
     if(typeof paneSyncMobileUi === 'function') paneSyncMobileUi();
     return;
+    }
+   }
   }
   finally{
     startDone = true;
@@ -4739,6 +4805,7 @@ const paneApi = {
   async destroy(){
     if(paneDestroyed) return;
     paneDestroyed = true;
+    remoteLivePanes.delete(paneApi);
     paneFocused = false;
     // Invalidate any in-flight remoteStart immediately: its late
     // response must not assign `remote`, arm timers or send input,
@@ -5053,6 +5120,7 @@ const paneApi = {
   OVERLAY_DEFAULT_CC: OVERLAY_DEFAULT_CC,
   DIAG_MAX_EVENTS: DIAG_MAX_EVENTS,
 };
+remoteLivePanes.add(paneApi);
 return paneApi;
 }
 

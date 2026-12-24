@@ -725,10 +725,12 @@ async function main() {
 
 
   // 18. Gateway pane_id contract: stable legal mapping, start payload
-  //     carries it (never replace), same cell reconnect reuses it,
-  //     409 device_conflict focuses the original pane without
-  //     replacing or touching this pane's host intent, and
-  //     session_limit gets a plain-language prompt.
+  //     carries it (replace only for orphan takeover), same cell
+  //     reconnect reuses it, 409 device_conflict with a live in-page
+  //     owner focuses that pane without replacing, an orphan session
+  //     (owner absent or present-but-not-connected) is taken over
+  //     with one replace=true retry, and session_limit gets a
+  //     plain-language prompt.
   {
     const legal = /^[A-Za-z0-9_-]{1,64}$/;
     const h11 = makeHarness();
@@ -804,6 +806,10 @@ async function main() {
         }
         return {ok: true};
       }});
+    // Original pane really holds the conflicting session (host kept
+    // different so the local same-host guard does not pre-empt the
+    // server 409 being simulated; matched by session id).
+    pOrig.remote = {host: 'otherhost', session_id: 'sid-existing'};
     const m13 = h13.ctx.createRemotePaneManager();
     m13.add(pOrig); m13.add(pNew);
     m13.focus('格/2');
@@ -818,7 +824,7 @@ async function main() {
       'focus moved to the original pane');
     assert.equal(starts13.length, 1, 'exactly one start attempt');
     assert.ok(!('replace' in starts13[0]),
-      'device_conflict does not auto-replace');
+      'live-owner device_conflict does not auto-replace');
     assert.equal(pNew.remote, null, 'conflicting pane created no session');
     assert.equal(pNew.getHost(), '', 'host intent untouched by conflict');
     assert.equal(rNew.els.remoteHost.value, '',
@@ -829,12 +835,15 @@ async function main() {
     // device_conflict via legacy api() shape: only the code text (and
     // a JSON fragment) survives in Error.message.
     const h13b = makeHarness();
+    const starts13b = [];
     const p13b = h13b.ctx.createRemotePane({id: 'solo', focused: true,
       root: makeRoot('').root,
-      api: async url => {
-        if (url === '/admin/api/remote/start')
+      api: async (url, body) => {
+        if (url === '/admin/api/remote/start'){
+          starts13b.push(body);
           throw new Error('{"code":"device_conflict",' +
             '"existing_session_id":"sid-x","existing_pane_id":"ghost-1"}');
+        }
         return {ok: true};
       }});
     const result13b = await p13b.connect('lenovo');
@@ -843,8 +852,13 @@ async function main() {
     assert.equal(result13b.existing_pane_id, 'ghost-1');
     assert.equal(result13b.focusedExisting, false,
       'orphan existing pane cannot be focused locally');
-    assert.equal(p13b.getHost(), '', 'orphan conflict leaves intent intact');
-    assert.equal(p13b.remote, null, 'orphan conflict creates no session');
+    assert.equal(starts13b.length, 2,
+      'orphan conflict retried once for takeover');
+    assert.ok(!('replace' in starts13b[0]), 'first start has no replace');
+    assert.equal(starts13b[1].replace, true,
+      'takeover retry sends replace=true');
+    assert.equal(p13b.getHost(), '', 'failed takeover leaves intent intact');
+    assert.equal(p13b.remote, null, 'failed takeover creates no session');
 
     // session_limit: plain-language prompt, intent intact.
     const h14 = makeHarness();
@@ -1233,6 +1247,7 @@ async function main() {
       const pNew = h.ctx.createRemotePane({id: 'pane-2', root: rNew.root,
         focused: false, toast: m => toasts.push(m),
         api: makeAdminApi(fetch409(conflictBody(orig.getPaneId()), sent))});
+      orig.remote = {host: 'otherhost', session_id: 'sid-orig'};
       manager.add(orig);
       manager.add(pNew);
       manager.focus('pane-2');
@@ -1253,23 +1268,28 @@ async function main() {
       const startBody = JSON.parse(sent[0][1].body);
       assert.equal(startBody.pane_id, 'pane-2',
         'start carried this cell pane_id');
-      assert.ok(!('replace' in startBody), 'never auto-replaces');
+      assert.ok(!('replace' in startBody), 'live owner never auto-replaced');
     }
 
-    // 20c. Orphan device_conflict: plain-language prompt, previous
-    //      host intent/selector restored.
+    // 20c. Orphan device_conflict whose takeover retry also 409s
+    //      (race): plain-language prompt, previous host
+    //      intent/selector restored.
     {
       const h = makeHarness();
       const toasts = [];
       const r = makeRoot('macbook');
+      const sent = [];
       const pane = h.ctx.createRemotePane({id: 'pane-3', root: r.root,
         host: 'macbook', focused: true, toast: m => toasts.push(m),
-        api: makeAdminApi(fetch409(conflictBody('ghost-9')))});
+        api: makeAdminApi(fetch409(conflictBody('ghost-9'), sent))});
       const result = await pane.connect('lenovo');
       assert.equal(result.code, 'device_conflict');
       assert.equal(result.existing_pane_id, 'ghost-9');
       assert.equal(result.focusedExisting, false,
         'orphan existing pane cannot be focused locally');
+      assert.equal(sent.length, 2, 'orphan takeover retried once');
+      assert.equal(JSON.parse(sent[1][1].body).replace, true,
+        'takeover retry body carries replace=true');
       assert.equal(pane.remote, null, 'orphan conflict creates no session');
       assert.equal(pane.getHost(), 'macbook',
         'previous host intent restored after orphan 409');
@@ -1280,6 +1300,63 @@ async function main() {
       assert.ok(r.els.remoteInfo.textContent.includes('已被另一个窗格占用'),
         'orphan status explains the occupying pane: ' +
         r.els.remoteInfo.textContent);
+    }
+
+    // 20e. Orphan takeover succeeds: gateway still holds a pane-0
+    //      session for dell (old layout), the single-screen pane-0
+    //      exists in this page but never connected -> not a live
+    //      owner, so the multi-pane cell retries replace=true,
+    //      connects, and toasts the takeover in plain language.
+    {
+      const h = makeHarness();
+      assert.equal(h.ctx.defaultRemotePane.getState().connected, false,
+        'single-screen pane-0 present but not connected');
+      const toasts = [];
+      const starts = [];
+      h.sandbox.RTCPeerConnection = class {
+        constructor(){ this.iceGatheringState = 'complete'; }
+        addTransceiver() {}
+        async createOffer(){ return {type: 'offer', sdp: 'offer-sdp'}; }
+        async setLocalDescription(offer){ this.localDescription = offer; }
+        async setRemoteDescription() {}
+        close() {}
+      };
+      h.sandbox.btoa = x => Buffer.from(x, 'binary').toString('base64');
+      h.sandbox.fetch = async () =>
+        ({ok: true, text: async () => 'answer-sdp'});
+      const pane = h.ctx.createRemotePane({id: 'mpane-0',
+        root: makeRoot('').root, focused: true,
+        toast: m => toasts.push(m),
+        api: async (url, body) => {
+          if (url === '/admin/api/remote/start'){
+            starts.push(body);
+            if (!body.replace){
+              const err = new Error('device_conflict');
+              err.code = 'device_conflict';
+              err.existing_session_id = 'sid-orphan';
+              err.existing_pane_id = 'pane-0';
+              throw err;
+            }
+            return {session_id: 'sid-new', host: 'dell',
+              mode: 'control', mode_version: 1, capability: 'control',
+              channel: 'direct', whep_url: 'https://whep/dell',
+              view_user: 'u', view_key: 'k'};
+          }
+          return {ok: true};
+        }});
+      await pane.connect('dell');
+      assert.equal(starts.length, 2, 'takeover issued a second start');
+      assert.equal(starts[0].pane_id, 'mpane-0');
+      assert.ok(!('replace' in starts[0]), 'first start has no replace');
+      assert.equal(starts[1].replace, true, 'retry replaces orphan');
+      assert.equal(starts[1].pane_id, 'mpane-0',
+        'retry keeps this cell pane_id');
+      assert.ok(pane.remote && pane.remote.session_id === 'sid-new',
+        'pane connected after takeover');
+      assert.equal(pane.getHost(), 'dell', 'host intent kept');
+      assert.ok(toasts.some(m => m.includes('已接管这台电脑的旧连接')),
+        'takeover toast shown: ' + toasts.join(' | '));
+      await pane.destroy();
     }
 
     // 20d. session_limit through admin api(): limit prompt, host restored.
