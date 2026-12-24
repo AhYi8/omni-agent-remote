@@ -28,6 +28,54 @@ const paneStoragePrefix = options.storagePrefix || '';
 const paneListeners = [];
 const paneObservers = [];
 let paneFocusRequester = null; // set by manager: () => manager.focus(paneId)
+let paneDuplicateHostChecker = null; // set by manager: (host) => other pane|null
+const paneDestroyHooks = [];
+function paneDuplicateHost(host){
+  if(!host || typeof paneDuplicateHostChecker !== 'function') return null;
+  try{ return paneDuplicateHostChecker(host) || null; }catch(_){ return null; }
+}
+function paneDuplicateHostError(host){
+  return new Error('duplicate host pane: ' + host +
+    ' (pass allowDuplicateHost to allow)');
+}
+// Clear on* property handlers (onclick & friends) on every element in
+// this pane's root, including dynamically created children. Listener
+// removal alone does not drop property handlers, and a destroyed pane's
+// DOM may be reused by the layout layer for a fresh pane.
+function paneClearOnHandlers(){
+  if(!paneRoot) return;
+  const known = ['onclick','ondblclick','onmousedown','onmouseup',
+    'onmousemove','onmouseover','onmouseout','onmouseenter','onmouseleave',
+    'onwheel','oncontextmenu','onkeydown','onkeyup','onkeypress',
+    'ontouchstart','ontouchmove','ontouchend','ontouchcancel',
+    'oninput','onchange','onfocus','onblur','onsubmit','onload',
+    'onerror','onresize','onscroll','onpointerdown','onpointerup',
+    'onpointermove','onpointercancel','ondragstart','ondragover',
+    'ondrop','onpaste','oncopy','oncut'];
+  const seen = new Set();
+  const stack = [paneRoot];
+  while(stack.length){
+    const el = stack.pop();
+    if(!el || seen.has(el)) continue;
+    seen.add(el);
+    for(const name of known){
+      try{ if(typeof el[name] === 'function') el[name] = null; }catch(_){}
+    }
+    try{
+      for(const name of Object.keys(el)){
+        if(/^on[a-z]+$/.test(name) && typeof el[name] === 'function')
+          el[name] = null;
+      }
+    }catch(_){}
+    try{
+      if(typeof el.querySelectorAll === 'function')
+        for(const child of el.querySelectorAll('*')) stack.push(child);
+    }catch(_){}
+    try{
+      if(el.children) for(const child of el.children) stack.push(child);
+    }catch(_){}
+  }
+}
 function paneRequestFocus(){
   if(paneDestroyed || paneFocused) return;
   if(typeof paneFocusRequester === 'function') paneFocusRequester();
@@ -2099,7 +2147,6 @@ async function remoteStart(mode = 'control', opts = {}){
   if(paneDestroyed) return; // destroyed pane must not revive
   const targetMode = (mode === 'watch') ? 'watch' : 'control';
   const host = (opts && opts.host) || ($('remoteHost') ? $('remoteHost').value : '') || paneHost || '';
-  if(host) paneHost = host;
   if(!host){ toast('先选一台电脑'); return; }
   if(!(opts && opts.force) && remote && remote.host === host){
     if(remoteGetMode() === targetMode){
@@ -2109,8 +2156,19 @@ async function remoteStart(mode = 'control', opts = {}){
     remoteSetMode(targetMode);
     return;
   }
+  // Same-host guard at connect time, not only at manager.add(): the
+  // host may have been empty at add() and chosen later, or changed to
+  // a host another pane already claims. Reject before touching this
+  // pane's existing session or host intent, and never create a session.
+  // Restarting this pane's own live session on the same host is exempt.
+  if(!(remote && remote.host === host) && paneDuplicateHost(host)){
+    toast('这台电脑已在另一个窗格打开，不能重复连接');
+    remoteStatus('连接被拒绝：这台电脑已在另一个窗格打开（同 host 不允许双开）');
+    throw paneDuplicateHostError(host);
+  }
+  paneHost = host;
   const attempt = ++remoteStartSeq;
-  const isStale = () => attempt !== remoteStartSeq;
+  const isStale = () => paneDestroyed || attempt !== remoteStartSeq;
   await remoteStop(true, {keepAttempt: true});
   if(isStale()) return;
   remoteStarting = true;
@@ -2127,7 +2185,7 @@ async function remoteStart(mode = 'control', opts = {}){
     if(startDone || isStale()){ clearInterval(progTimer); return; }
     try{
       const p = await api('/admin/api/remote/progress', {host});
-      if(startDone || isStale() || !p || !p.phase || p.phase==='idle') return;
+      if(startDone || isStale() || paneDestroyed || !p || !p.phase || p.phase==='idle') return;
       const ver = p.version ? ' v'+p.version : '';
       const fn = p.file || '推流组件';
       if(p.phase==='downloading'){
@@ -2216,7 +2274,17 @@ async function remoteStart(mode = 'control', opts = {}){
   remoteSyncCcUi();
   if(typeof paneSyncMobileUi === 'function') paneSyncMobileUi();
   await remoteConnectWhep('');
-  if(isStale() || remote !== cur) return;
+  if(isStale() || paneDestroyed || remote !== cur){
+    // Destroyed (or superseded) while WHEP was connecting: do not arm
+    // timers/input for a dead pane. If this session is somehow still
+    // the live one, stop it server-side instead of leaving it behind.
+    if(paneDestroyed && remote === cur){
+      remote = null;
+      if(cur.session_id)
+        api('/admin/api/remote/stop', {session_id: cur.session_id}).catch(()=>{});
+    }
+    return;
+  }
   remoteTryP2p();
   const v = $('remoteVideo');
   if(v) v.focus();
@@ -2983,7 +3051,28 @@ function remoteNorm(e){
   paneAddListener(window, 'resize', ()=>{ if(remotePrefs.fitMode === 'none') remoteApplyFitMode(); });
   let lastMove = 0;
   let lastTouchAt = 0;
-  let mouseFocusSwallow = false; // mouseup pairing the focus-claim mousedown
+  // mouseup pairing the focus-claim mousedown, keyed by button: only
+  // that button's mouseup is swallowed, other buttons flow normally.
+  // Entries expire so a lost mouseup cannot swallow a later legit one.
+  const mouseFocusSwallow = new Map(); // button -> expiry timer
+  const MOUSE_FOCUS_SWALLOW_MS = 3000;
+  function mouseSwallowArm(button){
+    const old = mouseFocusSwallow.get(button);
+    if(old) clearTimeout(old);
+    mouseFocusSwallow.set(button, setTimeout(()=>{
+      mouseFocusSwallow.delete(button);
+    }, MOUSE_FOCUS_SWALLOW_MS));
+  }
+  function mouseSwallowTake(button){
+    if(!mouseFocusSwallow.has(button)) return false;
+    clearTimeout(mouseFocusSwallow.get(button));
+    mouseFocusSwallow.delete(button);
+    return true;
+  }
+  paneDestroyHooks.push(()=>{
+    for(const t of mouseFocusSwallow.values()) clearTimeout(t);
+    mouseFocusSwallow.clear();
+  });
   let touchFocusSwallow = false; // rest of the focus-claim touch gesture
   const isSyntheticMouse = () => (performance.now() - lastTouchAt) < 500;
   paneAddListener(v, 'mousemove', e=>{
@@ -2998,7 +3087,10 @@ function remoteNorm(e){
   });
   paneAddListener(v, 'mousedown', e=>{
     if(isSyntheticMouse()) return;
-    if(paneClaimFocusFromPointer()){ mouseFocusSwallow = true; e.preventDefault(); return; }
+    if(paneClaimFocusFromPointer()){
+      mouseSwallowArm(['left','middle','right'][e.button] || 'left');
+      e.preventDefault(); return;
+    }
     if(!remote || remoteInputBlocked()) return;
     v.focus(); e.preventDefault();
     const button = ['left','middle','right'][e.button] || 'left';
@@ -3008,9 +3100,9 @@ function remoteNorm(e){
     remoteQueue({type:'down', button, ...pt});
   });
   paneAddListener(window, 'mouseup', e=>{
-    if(mouseFocusSwallow){ mouseFocusSwallow = false; return; }
-    if(!paneFocused || !remote || remoteInputBlocked() || isSyntheticMouse()) return;
     const button = ['left','middle','right'][e.button] || 'left';
+    if(mouseSwallowTake(button)) return;
+    if(!paneFocused || !remote || remoteInputBlocked() || isSyntheticMouse()) return;
     if(remote.heldButtons) remote.heldButtons.delete(button);
     remoteQueue({type:'up', button, ...remoteNorm(e)});
   });
@@ -4402,6 +4494,15 @@ const paneApi = {
     if(paneDestroyed) return;
     paneDestroyed = true;
     paneFocused = false;
+    // Invalidate any in-flight remoteStart immediately: its late
+    // response must not assign `remote`, arm timers or send input,
+    // and the just-created server session gets stopped (see the
+    // isStale branch in remoteStart).
+    remoteStartSeq++;
+    remoteStarting = false;
+    paneDuplicateHostChecker = null;
+    for(const hook of paneDestroyHooks){ try{ hook(); }catch(_){} }
+    paneDestroyHooks.length = 0;
     // Stop media tracks before remoteStop drops the stream references.
     const streams = new Set();
     try{
@@ -4424,6 +4525,7 @@ const paneApi = {
     for(const mo of paneObservers){ try{ mo.disconnect(); }catch(_){} }
     paneObservers.length = 0;
     paneRemoveListeners();
+    paneClearOnHandlers();
     paneFocusRequester = null;
     if(remoteAudioCtx && typeof remoteAudioCtx.close === 'function'){
       try{ await remoteAudioCtx.close(); }catch(_){}
@@ -4432,6 +4534,16 @@ const paneApi = {
   },
   connect(host, mode){
     if(paneDestroyed) return Promise.reject(new Error('remote pane destroyed: ' + paneId));
+    // Duplicate-host pre-check before mutating host intent, so a
+    // rejected connect leaves getHost()/the selector untouched.
+    const target = host || paneHost ||
+      (($('remoteHost') && $('remoteHost').value) || '');
+    if(target && !(remote && remote.host === target) &&
+       paneDuplicateHost(target)){
+      toast('这台电脑已在另一个窗格打开，不能重复连接');
+      remoteStatus('连接被拒绝：这台电脑已在另一个窗格打开（同 host 不允许双开）');
+      return Promise.reject(paneDuplicateHostError(target));
+    }
     if(host){
       paneHost = host;
       const sel = $('remoteHost');
@@ -4450,6 +4562,9 @@ const paneApi = {
     return (sel && sel.value) || '';
   },
   setFocusRequester(fn){ paneFocusRequester = (typeof fn === 'function') ? fn : null; },
+  setDuplicateHostChecker(fn){
+    paneDuplicateHostChecker = (typeof fn === 'function') ? fn : null;
+  },
   setMode(mode){ return remoteSetMode(mode); },
   getMode(){ return remoteGetMode(); },
   isInputBlocked(){ return remoteInputBlocked(); },
@@ -4676,16 +4791,25 @@ function createRemotePaneManager(managerOptions){
       const existing = panes.get(pane.id);
       if(existing && existing !== pane)
         throw new Error('duplicate pane id: ' + pane.id);
-      const host = (typeof pane.getHost === 'function' && pane.getHost()) || '';
-      if(host && !allowDup){
+      const findDuplicate = host => {
+        if(!host || allowDup) return null;
         for(const other of panes.values()){
-          if(other !== pane && typeof other.getHost === 'function' &&
-             other.getHost() === host)
-            throw new Error('duplicate host pane: ' + host +
-              ' (pass allowDuplicateHost to allow)');
+          if(other !== pane &&
+             !(typeof other.isDestroyed === 'function' && other.isDestroyed()) &&
+             typeof other.getHost === 'function' &&
+             other.getHost() === host) return other;
         }
-      }
+        return null;
+      };
+      const host = (typeof pane.getHost === 'function' && pane.getHost()) || '';
+      if(findDuplicate(host))
+        throw new Error('duplicate host pane: ' + host +
+          ' (pass allowDuplicateHost to allow)');
       panes.set(pane.id, pane);
+      // Re-check at connect/remoteStart time too: host may be empty
+      // now and chosen later, or changed onto another pane's host.
+      if(typeof pane.setDuplicateHostChecker === 'function')
+        pane.setDuplicateHostChecker(findDuplicate);
       if(typeof pane.setFocusRequester === 'function')
         pane.setFocusRequester(()=>this.focus(pane.id));
       if(panes.size === 1) pane.setFocused(true);
@@ -4707,6 +4831,8 @@ function createRemotePaneManager(managerOptions){
       const wasFocused = pane.isFocused();
       panes.delete(id);
       if(typeof pane.setFocusRequester === 'function') pane.setFocusRequester(null);
+      if(typeof pane.setDuplicateHostChecker === 'function')
+        pane.setDuplicateHostChecker(null);
       await pane.destroy();
       if(wasFocused && panes.size) this.focus(panes.keys().next().value);
     },

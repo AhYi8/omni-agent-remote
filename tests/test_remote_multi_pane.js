@@ -50,7 +50,7 @@ function makeRoot(host) {
   els.ccAudioVol.value = '80';
   const root = makeEl('root');
   root.querySelector = sel => (sel.startsWith('#') ? (els[sel.slice(1)] || null) : null);
-  root.querySelectorAll = () => [];
+  root.querySelectorAll = sel => (sel === '*' ? Object.values(els) : []);
   return {root, els};
 }
 
@@ -276,13 +276,29 @@ async function main() {
   const fakeTrack = () => ({stop() { tracksStopped++; }});
   b.els.remoteVideo.srcObject = {getTracks: () => [fakeTrack(), fakeTrack()]};
   paneB.remote.p2pStream = {getTracks: () => [fakeTrack()]};
+  paneB.remote.whepStream = {getTracks: () => [fakeTrack()]};
+  const dynBtn = makeEl('dynBtn');
+  dynBtn.onclick = () => {};
+  b.els.remoteWrap.appendChild(dynBtn);
+  b.els.remoteVideo.onclick = () => {};
+  b.els.remoteCcBtn.onmousedown = () => {};
+  a.els.remoteVideo.onclick = () => {};
   assert.ok((b.els.remoteVideo.listeners.mousedown || []).length > 0,
     'B video has element listeners before destroy');
   assert.equal(h.observers.length, 2, 'one MutationObserver per pane');
   await paneB.destroy();
   assert.equal(paneB.remote, null, 'B session stopped on destroy');
   assert.ok(paneA.remote, 'A session survives B destroy');
-  assert.equal(tracksStopped, 3, 'all media tracks stopped on destroy');
+  assert.equal(tracksStopped, 4,
+    'video + p2pStream + whepStream tracks all stopped on destroy');
+  assert.equal(b.els.remoteVideo.onclick, null,
+    'element onclick handler cleared on destroy');
+  assert.equal(b.els.remoteCcBtn.onmousedown, null,
+    'element onmousedown handler cleared on destroy');
+  assert.equal(dynBtn.onclick, null,
+    'dynamically created child onclick cleared on destroy');
+  assert.equal(typeof a.els.remoteVideo.onclick, 'function',
+    'other pane on* handlers untouched by destroy');
   assert.equal(h.observers[1].disconnected, true, 'B observer disconnected');
   assert.equal(h.observers[0].disconnected, false, 'A observer untouched');
   for (const type of ['mousedown', 'mousemove', 'wheel', 'touchstart', 'touchend'])
@@ -343,6 +359,13 @@ async function main() {
       'resize syncs pane A own UI');
     assert.ok(rb.els.remoteWrap.children.length > beforeB,
       'resize syncs pane B own UI (not default pane)');
+    const midA = ra.els.remoteWrap.children.length;
+    const midB = rb.els.remoteWrap.children.length;
+    h2.dispatchWindow('orientationchange', {});
+    assert.ok(ra.els.remoteWrap.children.length > midA,
+      'orientationchange syncs pane A own UI');
+    assert.ok(rb.els.remoteWrap.children.length > midB,
+      'orientationchange syncs pane B own UI (not default pane)');
   }
 
   // 12. setMode with unchanged intent but unconfirmed mode resends the
@@ -368,6 +391,148 @@ async function main() {
     assert.equal(pane.isInputBlocked(), false, 'confirmed after resend');
     pane.setMode('control');
     assert.equal(calls.length, 1, 'no resend once confirmed');
+  }
+
+  // 13. Duplicate host is re-checked at connect/remoteStart time:
+  //     panes added with empty host, then both connect the same host;
+  //     changing host onto another pane's host is also rejected, with
+  //     no session created and host intent untouched.
+  {
+    const h5 = makeHarness();
+    const r1 = makeRoot(''), r2 = makeRoot('');
+    const starts1 = [], starts2 = [];
+    const pendingApi = starts => async (url, body) => {
+      if (url === '/admin/api/remote/start') {
+        starts.push(body);
+        return new Promise(() => {}); // session creation stays in flight
+      }
+      return {ok: true};
+    };
+    const p1 = h5.ctx.createRemotePane({id: 'D1', root: r1.root,
+      focused: true, api: pendingApi(starts1)});
+    const p2 = h5.ctx.createRemotePane({id: 'D2', root: r2.root,
+      focused: false, api: pendingApi(starts2)});
+    const m5 = h5.ctx.createRemotePaneManager();
+    m5.add(p1); m5.add(p2); // empty host at add time: allowed
+    p1.connect('lenovo'); // claims lenovo, start in flight
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    assert.equal(starts1.length, 1, 'first pane connect creates session');
+    await assert.rejects(p2.connect('lenovo'), /duplicate host pane: lenovo/,
+      'second pane connect same host rejected');
+    assert.equal(starts2.length, 0, 'rejected connect creates no session');
+    assert.equal(p2.getHost(), '', 'rejected connect leaves host intent empty');
+    assert.equal(r2.els.remoteHost.value, '',
+      'rejected connect leaves selector untouched');
+    await assert.rejects(
+      p2.remoteStart('control', {host: 'lenovo'}),
+      /duplicate host pane: lenovo/,
+      'direct remoteStart same host rejected via manager check');
+    assert.equal(starts2.length, 0, 'rejected remoteStart creates no session');
+    p2.connect('macbook');
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    assert.equal(starts2.length, 1, 'different host connect proceeds');
+    assert.equal(p2.getHost(), 'macbook');
+    await assert.rejects(p2.connect('lenovo'), /duplicate host pane: lenovo/,
+      'changing host onto duplicate rejected');
+    assert.equal(p2.getHost(), 'macbook',
+      'rejected host change keeps previous host intent');
+    assert.equal(starts2.length, 1, 'rejected host change creates no session');
+    // Explicit opt-in still allows duplicate connect.
+    const h5b = makeHarness();
+    const ra = makeRoot(''), rb = makeRoot('');
+    const sa = [], sb = [];
+    const m5b = h5b.ctx.createRemotePaneManager({allowDuplicateHost: true});
+    const pa = h5b.ctx.createRemotePane({id: 'E1', root: ra.root,
+      focused: true, api: pendingApi(sa)});
+    const pb = h5b.ctx.createRemotePane({id: 'E2', root: rb.root,
+      focused: false, api: pendingApi(sb)});
+    m5b.add(pa); m5b.add(pb);
+    pa.connect('lenovo'); pb.connect('lenovo');
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    assert.equal(sa.length + sb.length, 2,
+      'allowDuplicateHost opt-in permits duplicate connect');
+  }
+
+  // 14. Destroy during in-flight remoteStart: late start response must
+  //     not revive the pane, must stop the just-created server
+  //     session, and must not send input.
+  {
+    const h6 = makeHarness();
+    const r = makeRoot('lenovo');
+    const calls = [];
+    let resolveStart = null;
+    const events6 = [];
+    const pane = h6.ctx.createRemotePane({id: 'R', root: r.root,
+      focused: true,
+      onEvent: (type, detail) => events6.push(type),
+      api: async (url, body) => {
+        calls.push([url, body]);
+        if (url === '/admin/api/remote/start')
+          return new Promise(res => { resolveStart = res; });
+        return {ok: true};
+      }});
+    const connecting = pane.connect('lenovo');
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    assert.ok(resolveStart, 'start request in flight');
+    await pane.destroy();
+    assert.equal(pane.isDestroyed(), true);
+    resolveStart({session_id: 'sid-late', host: 'lenovo', mode: 'control',
+      mode_version: 1, capability: 'control', channel: 'direct'});
+    await connecting;
+    await Promise.resolve();
+    assert.equal(pane.remote, null, 'late start response does not revive pane');
+    assert.equal(pane.getState().connected, false, 'no session residue');
+    assert.ok(calls.some(([url, body]) =>
+      url === '/admin/api/remote/stop' && body.session_id === 'sid-late'),
+      'just-created server session stopped after destroy race');
+    assert.ok(!events6.includes('connected'),
+      'no connected event from late response');
+    pane.remoteQueue({type: 'down', button: 'left', nx: 0.5, ny: 0.5});
+    await Promise.resolve();
+    assert.ok(!calls.some(([url]) => url === '/admin/api/remote/input'),
+      'destroyed pane sends no input after late response');
+  }
+
+  // 15. Focus-claim mouse swallow pairs by button and expires: other
+  //     buttons' mouseup flows normally, and after the swallow window
+  //     a legit mouseup for the same button is not eaten.
+  {
+    const h7 = makeHarness();
+    const ra = makeRoot('lenovo'), rb = makeRoot('macbook');
+    const pa = h7.ctx.createRemotePane({id: 'FA', root: ra.root, focused: true});
+    const pb = h7.ctx.createRemotePane({id: 'FB', root: rb.root, focused: false});
+    const m7 = h7.ctx.createRemotePaneManager();
+    m7.add(pa); m7.add(pb);
+    pa.remote = fakeSession('lenovo', 'control');
+    pb.remote = fakeSession('macbook', 'control');
+    const queued = [];
+    pb.remoteQueue = ev => queued.push(ev);
+    rb.els.remoteVideo.dispatch('mousedown',
+      {clientX: 100, clientY: 100, button: 0}); // focus claim, left
+    assert.equal(m7.focused().id, 'FB', 'focus claim focuses B');
+    assert.equal(queued.length, 0, 'focus-claim mousedown not sent');
+    rb.els.remoteVideo.dispatch('mousedown',
+      {clientX: 100, clientY: 100, button: 2}); // right, now focused
+    assert.deepEqual(queued.map(e => [e.type, e.button]),
+      [['down', 'right']], 'right mousedown sent after focus');
+    h7.dispatchWindow('mouseup', {clientX: 100, clientY: 100, button: 2});
+    assert.deepEqual(queued.map(e => [e.type, e.button]),
+      [['down', 'right'], ['up', 'right']],
+      'other button mouseup not swallowed');
+    h7.dispatchWindow('mouseup', {clientX: 100, clientY: 100, button: 0});
+    assert.equal(queued.length, 2,
+      'paired left mouseup of focus claim swallowed');
+    // Expiry: claim again, let the swallow window lapse, then the
+    // same button's mouseup must flow.
+    m7.focus('FA');
+    rb.els.remoteVideo.dispatch('mousedown',
+      {clientX: 100, clientY: 100, button: 0});
+    assert.equal(m7.focused().id, 'FB', 'second focus claim focuses B');
+    h7.flushTimers(); // swallow entry expires
+    h7.dispatchWindow('mouseup', {clientX: 100, clientY: 100, button: 0});
+    assert.equal(queued.at(-1).type, 'up',
+      'mouseup after swallow expiry not eaten');
+    assert.equal(queued.at(-1).button, 'left');
   }
 
   console.log('test_remote_multi_pane: all checks passed');
