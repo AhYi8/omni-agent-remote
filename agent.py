@@ -23,7 +23,7 @@ import urllib.error
 from pathlib import Path
 from urllib.parse import urlparse, quote
 
-CLIENT_VERSION = "0.2.8"
+CLIENT_VERSION = "0.2.9"
 IS_LINUX = sys.platform.startswith("linux")
 OS_NAME = "linux" if IS_LINUX else "macos"
 BASE_DIR = (Path.home() / ".local" / "share" / "McpGatewayAgent") if IS_LINUX else (
