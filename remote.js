@@ -1779,6 +1779,19 @@ async function remotePasteLocalClipboard(){
   }
 }
 setTimeout(remoteSyncCcUi, 0);
+// presentedFrames (renderFps) can sit at 0 while frames are decoding
+// fine: requestVideoFrameCallback does not fire for a hidden/offscreen
+// pane, and some browsers stall it after a track swap. Trusting a 0
+// renderFps made the HUD scream 0fps on a healthy stream (lenovo
+// 2026-12-24, sender at 13fps). Fall back to decodeFps in that case;
+// a real stall has both at ~0.
+function remoteEffectiveFps(sample){
+  const render = sample?.renderFps, decode = sample?.decodeFps;
+  if(Number.isFinite(render) && render > 0.5) return render;
+  if(Number.isFinite(decode) && decode > 0.5) return decode;
+  if(Number.isFinite(render)) return render;
+  return Number.isFinite(decode) ? decode : null;
+}
 function remoteHudVisible(){
   const hud = $('remoteHud');
   if(hud) hud.style.display = remoteHudOn ? '' : 'none';
@@ -1816,12 +1829,12 @@ function remoteHudUpdate(){
   // Static screens legitimately emit ~0 fps (streamer stops sending
   // unchanged frames); label that 静止 instead of alarming 0fps.
   // 0fps without idle means frames stopped while motion was expected.
+  const effFps = remoteEffectiveFps(sample);
   const stillScreen = m?.route === 'p2p' && remote.idle &&
-    !(sample?.renderFps > 0.5);
+    !(effFps > 0.5);
   const shortFps = stillScreen ? '静止' :
-    (Number.isFinite(sample?.renderFps) ? format(sample.renderFps, 0)+'fps' :
-    (Number.isFinite(sample?.decodeFps) ? format(sample.decodeFps, 0)+'fps' :
-    (Number.isFinite(target.fps) ? format(target.fps, 0)+'fps' : '--')));
+    (Number.isFinite(effFps) ? format(effFps, 0)+'fps' :
+    (Number.isFinite(target.fps) ? format(target.fps, 0)+'fps' : '--'));
   const shortRtt = m?.route === 'p2p' && Number.isFinite(remote.rttMs)
     ? ' · '+format(remote.rttMs, 0)+'ms' : '';
   hud.innerHTML =
@@ -4462,7 +4475,7 @@ function remoteEvalDiagHealth(cur, sample){
   const target = cur.manualTarget || cur;
   if(!cur.idle && Number.isFinite(sample?.mbps) && Number.isFinite(target?.bitrate_kbps) && target.bitrate_kbps > 0){
     const targetMbps = target.bitrate_kbps / 1000;
-    const actualFps = Number.isFinite(sample?.renderFps) ? sample.renderFps : sample?.decodeFps;
+    const actualFps = remoteEffectiveFps(sample);
     if(sample.mbps < targetMbps * 0.5 && Number.isFinite(actualFps) && Number.isFinite(target?.fps) && actualFps < target.fps * 0.65){
       bump('warn', '实收码率/帧率低于目标');
     }
