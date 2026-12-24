@@ -826,12 +826,96 @@ function remoteForceIdr(){
   try{ remote.p2pDc.send(JSON.stringify({type:'force_idr'})); toast('已请求刷新关键帧'); }catch(_){}
   remoteFocusVideo();
 }
+// Split channels are created only after the remote explicitly advertises v1.
+const REMOTE_BULK_CHUNK = 16 * 1024 - 5;
+const REMOTE_BULK_HIGH = 128 * 1024;
+const REMOTE_IMAGE_LIMIT = 9 * 1024 * 1024;
+function remoteBulkChannel(cur){
+  if(cur?.splitReady && cur.splitBulk?.readyState === 'open') return cur.splitBulk;
+  return cur?.p2pDc;
+}
+function remotePackBulk(kind, id, bytes){
+  const frame = new Uint8Array(5 + bytes.length);
+  frame[0] = kind;
+  new DataView(frame.buffer).setUint32(1, id, false);
+  frame.set(bytes, 5);
+  return frame;
+}
+function remoteBulkReceive(cur, frame){
+  if(!(frame instanceof ArrayBuffer) || frame.byteLength <= 5 ||
+     frame.byteLength > REMOTE_BULK_CHUNK + 5) return;
+  const h = new DataView(frame);
+  const rx = h.getUint8(0) === 2 ? cur._downFile :
+             h.getUint8(0) === 3 ? cur._clipImg : null;
+  if(!rx?.binary || rx.id !== h.getUint32(1, false) || rx.invalid) return;
+  rx.received += frame.byteLength - 5;
+  if(rx.received > rx.size){ rx.invalid = true; rx.chunks = []; return; }
+  rx.chunks.push(new Uint8Array(frame, 5));
+}
+async function remoteBulkWritable(dc, current){
+  const end = Date.now() + 15000;
+  while(current() && dc.bufferedAmount >= REMOTE_BULK_HIGH){
+    if(Date.now() >= end) throw new Error('传输等待超时');
+    await new Promise(r=>setTimeout(r, 10));
+  }
+  return current();
+}
+function remoteNextTransfer(cur){
+  cur.bulkId = ((cur.bulkId || 0) + 1) >>> 0;
+  return cur.bulkId;
+}
+function remoteBulkAction(cur, msg){
+  const dc = remoteBulkChannel(cur);
+  if(dc?.readyState === 'open') dc.send(JSON.stringify(msg));
+}
+function remoteSetupSplit(cur, pc, dc, handle){
+  if(cur.splitMotion || cur.splitBulk ||
+     (pc.sctp?.maxMessageSize != null && pc.sctp.maxMessageSize < REMOTE_BULK_CHUNK + 5)) return;
+  try{
+    const motion = pc.createDataChannel('motion-v1', {ordered:false, maxRetransmits:0});
+    cur.splitMotion = motion;
+    const bulk = pc.createDataChannel('bulk-v1', {ordered:true});
+    cur.splitBulk = bulk;
+    bulk.binaryType = 'arraybuffer';
+    let requested = false;
+    const ready = ()=>{
+      if(remote !== cur || cur.p2pPc !== pc || dc.readyState !== 'open' ||
+         requested || bulk.readyState !== 'open' || motion.readyState !== 'open') return;
+      dc.send(JSON.stringify({type:'dc_ready', version:1}));
+      requested = true;
+    };
+    motion.onopen = bulk.onopen = ready;
+    motion.onclose = ()=>{
+      if(remote === cur && cur.p2pPc === pc){
+        cur.splitReady = false;
+        if(bulk.readyState === 'open') bulk.close();
+      }
+    };
+    bulk.onclose = ()=>{
+      if(remote === cur && cur.p2pPc === pc){
+        cur.splitReady = false;
+        if(cur._downFile?.binary){
+          cur._downFile = null;
+          const st = $('ccFileStatus');
+          if(st) st.textContent = '下载中断：连接已断开';
+        }
+        if(cur._clipImg?.binary) cur._clipImg = null;
+        if(motion.readyState === 'open') motion.close();
+      }
+    };
+    bulk.onmessage = ev=>handle(ev, true);
+    ready();
+  }catch(_){
+    try{ cur.splitMotion?.close(); }catch(_){}
+    try{ cur.splitBulk?.close(); }catch(_){}
+  }
+}
 function remoteListFiles(dir){
   if(remoteInputBlocked()){ toast('观看模式禁止浏览被控端文件'); return; }
   if(!(remote && remote.p2pDc && remote.p2pDc.readyState === 'open')){
     toast('需要 P2P 直连后才能浏览文件'); return;
   }
-  remote.p2pDc.send(JSON.stringify({type:'file_list', dir}));
+  remoteBulkAction(remote, {type:'file_list', dir});
 }
 function remoteRenderFileList(dir, files){
   const el = $('ccFileList');
@@ -852,7 +936,7 @@ function remoteRenderFileList(dir, files){
     b.onclick = ()=>{
       if(remoteInputBlocked()){ toast('观看模式禁止下载被控端文件'); return; }
       if(remote && remote.p2pDc && remote.p2pDc.readyState === 'open'){
-        remote.p2pDc.send(JSON.stringify({type:'file_down_req', dir, name:f.name}));
+        remoteBulkAction(remote, {type:'file_down_req', dir, name:f.name});
       }
     };
     el.appendChild(b);
@@ -860,6 +944,7 @@ function remoteRenderFileList(dir, files){
 }
 function remoteSaveDownloadedFile(name, chunks){
   const byteArrays = chunks.map(b64=>{
+    if(typeof b64 !== 'string') return b64;
     const bin = atob(b64);
     const arr = new Uint8Array(bin.length);
     for(let i=0;i<bin.length;i++) arr[i]=bin.charCodeAt(i);
@@ -882,7 +967,9 @@ async function remoteUploadFile(file){
   }
   if(file.size > 100 * 1024 * 1024){ toast('单文件上限 100 MB'); return; }
   const cur = remote;
-  const dc = cur.p2pDc;
+  const dc = remoteBulkChannel(cur);
+  const binary = dc !== cur.p2pDc;
+  const control = cur.p2pDc;
   const gen = cur.gen;
   const st = $('ccFileStatus');
   const canSend = () => {
@@ -892,50 +979,63 @@ async function remoteUploadFile(file){
       return false;
     }
     if(!remote || remote !== cur || remote.gen !== gen ||
-       remote.p2pDc !== dc || dc.readyState !== 'open'){
+       remote.p2pDc !== control || dc.readyState !== 'open'){
       if(st) st.textContent = '上传中断：P2P 连接已断开';
       toast('上传中断：连接已断开');
       return false;
     }
     return true;
   };
-  if(st) st.textContent = '准备上传：' + file.name + '…';
-  let buf;
+  if(cur.bulkUpload) return;
+  cur.bulkUpload = true;
   try{
-    buf = new Uint8Array(await file.arrayBuffer());
-  }catch(_){
-    if(st) st.textContent = '上传失败：读取文件失败';
-    toast('读取文件失败');
-    return;
-  }
-  if(!canSend()) return;
-  const id = Date.now() & 0xfffffff;
-  dc.send(JSON.stringify({type:'file_up_start', id, name:file.name, size:file.size}));
-  const chunkSz = 16384;
-  for(let off = 0; off < buf.length; off += chunkSz){
-    while(dc.bufferedAmount > 2 * 1024 * 1024 && dc.readyState === 'open' &&
-          !remoteInputBlocked() && remote === cur && remote.gen === gen && remote.p2pDc === dc){
-      await new Promise(r=>setTimeout(r, 20));
+    if(st) st.textContent = '准备上传：' + file.name + '…';
+    let buf;
+    try{
+      buf = new Uint8Array(await file.arrayBuffer());
+    }catch(_){
+      if(st) st.textContent = '上传失败：读取文件失败';
+      toast('读取文件失败');
+      return;
     }
     if(!canSend()) return;
-    const slice = buf.subarray(off, off + chunkSz);
-    let bin = '';
-    for(let i=0;i<slice.length;i+=4096){
-      bin += String.fromCharCode.apply(null, slice.subarray(i, i+4096));
-    }
-    if(!canSend()) return;
-    dc.send(JSON.stringify({type:'file_up_chunk', id, data:btoa(bin)}));
-    if(st){
-      const pct = Math.min(100, Math.round(((off + slice.length) * 100) / Math.max(1, buf.length)));
-      st.textContent = '正在上传 ' + file.name + '：' + pct + '%';
-    }
-    if((off / chunkSz) % 8 === 7){
-      await new Promise(r=>setTimeout(r, 8));
+    const id = remoteNextTransfer(cur);
+    dc.send(JSON.stringify({type:'file_up_start', id, name:file.name, size:file.size}));
+    const chunkSz = binary ? REMOTE_BULK_CHUNK : 16384;
+    for(let off = 0; off < buf.length; off += chunkSz){
+      if(binary && (!await remoteBulkWritable(dc, canSend) || !canSend())) return;
+      while(!binary && dc.bufferedAmount > 2 * 1024 * 1024 && dc.readyState === 'open' &&
+            !remoteInputBlocked() && remote === cur && remote.gen === gen && remote.p2pDc === control){
+        await new Promise(r=>setTimeout(r, 20));
+      }
       if(!canSend()) return;
+      const slice = buf.subarray(off, off + chunkSz);
+      if(binary){
+        dc.send(remotePackBulk(1, id, slice));
+      }else{
+        let bin = '';
+        for(let i=0;i<slice.length;i+=4096){
+          bin += String.fromCharCode.apply(null, slice.subarray(i, i+4096));
+        }
+        if(!canSend()) return;
+        dc.send(JSON.stringify({type:'file_up_chunk', id, data:btoa(bin)}));
+      }
+      if(st){
+        const pct = Math.min(100, Math.round(((off + slice.length) * 100) / Math.max(1, buf.length)));
+        st.textContent = '正在上传 ' + file.name + '：' + pct + '%';
+      }
+      if((off / chunkSz) % 8 === 7){
+        await new Promise(r=>setTimeout(r, 8));
+        if(!canSend()) return;
+      }
     }
+    if(!canSend()) return;
+    dc.send(JSON.stringify({type:'file_up_end', id}));
+  }catch(e){
+    if(st) st.textContent = '上传中断：' + (e.message || '连接已断开');
+  }finally{
+    cur.bulkUpload = false;
   }
-  if(!canSend()) return;
-  dc.send(JSON.stringify({type:'file_up_end', id}));
 }
 (function(){
   const wrap = $('remoteWrap');
@@ -1019,7 +1119,10 @@ let remoteSyncedImgUrl = '';
 function remoteShowSyncedImg(b64){
   const img = $('ccClipImgPreview'), wrap = $('ccClipImgWrap');
   if(!img || !wrap || !b64) return;
-  remoteSyncedImgUrl = 'data:image/bmp;base64,' + b64;
+  if(remoteSyncedImgUrl?.startsWith('blob:')) URL.revokeObjectURL(remoteSyncedImgUrl);
+  remoteSyncedImgUrl = Array.isArray(b64)
+    ? URL.createObjectURL(new Blob(b64, {type:'image/bmp'}))
+    : 'data:image/bmp;base64,' + b64;
   img.src = remoteSyncedImgUrl;
   wrap.style.display = '';
   toast('已同步远端剪贴板图片');
@@ -1048,11 +1151,12 @@ function remoteSendClipboardImage(file){
   if(!(remote && remote.p2pDc && remote.p2pDc.readyState === 'open')){
     toast('需要 P2P 直连后才能同步图片'); return;
   }
+  const cur = remote, control = cur.p2pDc;
   const reader = new FileReader();
   reader.onload = ()=>{
     const img = new Image();
-    img.onload = ()=>{
-      if(remoteInputBlocked()) return;
+    img.onload = async ()=>{
+      if(remote !== cur || cur.p2pDc !== control || remoteInputBlocked()) return;
       const maxW = 1920;
       let w = img.width, h = img.height;
       if(w > maxW){ h = Math.round(h * maxW / w); w = maxW; }
@@ -1061,6 +1165,7 @@ function remoteSendClipboardImage(file){
       const ctx = c.getContext('2d');
       ctx.drawImage(img, 0, 0, w, h);
       const idata = ctx.getImageData(0, 0, w, h).data;
+      if(40 + w * h * 4 > REMOTE_IMAGE_LIMIT){ toast('图片太大，无法同步'); return; }
       const dib = new Uint8Array(40 + w * h * 4);
       const dv = new DataView(dib.buffer);
       dv.setUint32(0, 40, true);
@@ -1077,13 +1182,31 @@ function remoteSendClipboardImage(file){
           dib[d] = idata[s+2]; dib[d+1] = idata[s+1]; dib[d+2] = idata[s]; dib[d+3] = idata[s+3];
         }
       }
+      const dc = remoteBulkChannel(cur), id = remoteNextTransfer(cur);
+      if(dc !== control){
+        if(cur.bulkImage) return;
+        cur.bulkImage = true;
+        const current = ()=>remote === cur && cur.p2pDc === control &&
+          !remoteInputBlocked() && dc.readyState === 'open';
+        try{
+          if(!await remoteBulkWritable(dc, current) || !current()) return;
+          dc.send(JSON.stringify({type:'clip_img_start', id, total:dib.length}));
+          for(let off=0; off<dib.length; off+=REMOTE_BULK_CHUNK){
+            if(!await remoteBulkWritable(dc, current) || !current()) return;
+            dc.send(remotePackBulk(3, id, dib.subarray(off, off+REMOTE_BULK_CHUNK)));
+          }
+          if(!current()) return;
+          dc.send(JSON.stringify({type:'clip_img_end', id}));
+          toast('已发送图片到远端剪贴板（'+w+'×'+h+'）');
+        }catch(_){ toast('图片同步中断'); }
+        finally{ cur.bulkImage = false; }
+        return;
+      }
       let bin = '';
       for(let i = 0; i < dib.length; i += 8192){
         bin += String.fromCharCode.apply(null, dib.subarray(i, i + 8192));
       }
       const b64 = btoa(bin);
-      const id = Date.now() & 0xfffffff;
-      const dc = remote.p2pDc;
       dc.send(JSON.stringify({type:'clip_img_start', id, total:b64.length}));
       for(let i = 0; i < b64.length; i += 24576){
         dc.send(JSON.stringify({type:'clip_img_chunk', id, data:b64.slice(i, i + 24576)}));
@@ -2123,11 +2246,22 @@ async function remoteTryP2p(){
         }
       }
     };
-    dc.onmessage = ev=>{
+    cur.splitReady = false;
+    cur.splitMotion = cur.splitBulk = null;
+    cur.motionSeq = 0;
+    const handle = (ev, binary = false)=>{
       if(stale() || cur.p2pPc !== pc) return;
       try{
+        if(binary && typeof ev.data !== 'string'){ remoteBulkReceive(cur, ev.data); return; }
         const msg = JSON.parse(ev.data);
-        if(msg && msg.type === 'pong' && typeof msg.t === 'number'){
+        if(!msg) return;
+        if(binary && !/^(file_|clip_img_|notice$)/.test(msg.type)) return;
+        if(!binary && msg.type === 'dc_caps' && msg.version === 1){
+          remoteSetupSplit(cur, pc, dc, handle);
+        } else if(!binary && msg.type === 'dc_ready' && msg.version === 1 &&
+                  cur.splitMotion?.readyState === 'open' && cur.splitBulk?.readyState === 'open'){
+          cur.splitReady = true;
+        } else if(msg && msg.type === 'pong' && typeof msg.t === 'number'){
           cur.rttMs = Math.max(0, performance.now() - msg.t);
           remoteHudUpdate();
         } else if(msg && msg.type === 'cursor' && typeof msg.shape === 'string'){
@@ -2144,13 +2278,16 @@ async function remoteTryP2p(){
           }
           toast('已同步远端剪贴板（'+msg.text.length+' 字）');
         } else if(msg && msg.type === 'clip_img_start'){
-          cur._clipImg = {id:msg.id, chunks:[]};
-        } else if(msg && msg.type === 'clip_img_chunk' && cur._clipImg && cur._clipImg.id === msg.id){
+          if(binary && (!Number.isSafeInteger(msg.total) || msg.total < 1 ||
+             msg.total > REMOTE_IMAGE_LIMIT)) return;
+          cur._clipImg = {id:msg.id, chunks:[], binary, size:msg.total, received:0};
+        } else if(msg && msg.type === 'clip_img_chunk' && !binary && cur._clipImg && !cur._clipImg.binary && cur._clipImg.id === msg.id){
           cur._clipImg.chunks.push(msg.data || '');
-        } else if(msg && msg.type === 'clip_img_end' && cur._clipImg && cur._clipImg.id === msg.id){
-          const b64 = cur._clipImg.chunks.join('');
+        } else if(msg && msg.type === 'clip_img_end' && cur._clipImg && cur._clipImg.binary === binary && cur._clipImg.id === msg.id){
+          const img = cur._clipImg;
           cur._clipImg = null;
-          remoteShowSyncedImg(b64);
+          if(!binary) remoteShowSyncedImg(img.chunks.join(''));
+          else if(!img.invalid && img.received === img.size) remoteShowSyncedImg(img.chunks);
         } else if(msg && msg.type === 'file_up_done'){
           const st = $('ccFileStatus');
           const loc = msg.path ? (' -> ' + msg.path) : '';
@@ -2163,14 +2300,21 @@ async function remoteTryP2p(){
         } else if(msg && msg.type === 'file_list_res'){
           remoteRenderFileList(msg.dir, msg.files || []);
         } else if(msg && msg.type === 'file_down_start'){
-          cur._downFile = {id:msg.id, name:msg.name, size:msg.size, chunks:[]};
+          if(binary && (!Number.isSafeInteger(msg.size) || msg.size < 0 ||
+             msg.size > 100 * 1024 * 1024)) return;
+          cur._downFile = {id:msg.id, name:msg.name, size:msg.size, chunks:[], binary, received:0};
           const st = $('ccFileStatus');
           if(st) st.textContent = '正在下载：' + msg.name + '…';
-        } else if(msg && msg.type === 'file_down_chunk' && cur._downFile && cur._downFile.id === msg.id){
+        } else if(msg && msg.type === 'file_down_chunk' && !binary && cur._downFile && !cur._downFile.binary && cur._downFile.id === msg.id){
           cur._downFile.chunks.push(msg.data || '');
-        } else if(msg && msg.type === 'file_down_end' && cur._downFile && cur._downFile.id === msg.id){
+        } else if(msg && msg.type === 'file_down_end' && cur._downFile && cur._downFile.binary === binary && cur._downFile.id === msg.id){
           const df = cur._downFile; cur._downFile = null;
-          remoteSaveDownloadedFile(df.name, df.chunks);
+          if(!binary || (!df.invalid && df.received === df.size)){
+            remoteSaveDownloadedFile(df.name, df.chunks);
+          }else{
+            const st = $('ccFileStatus');
+            if(st) st.textContent = '下载不完整，请重试';
+          }
         } else if(msg && msg.type === 'audio' && remoteAudioOn){
           remotePlayAdpcm(msg);
         } else if(msg && msg.type === 'monitors' && Array.isArray(msg.list)){
@@ -2217,12 +2361,14 @@ async function remoteTryP2p(){
         }
       }catch(_){}
     };
+    dc.onmessage = ev=>handle(ev);
     dc.onopen = ()=>{ if(stale()) return; dcReady = true; activate(); };
     dc.onclose = ()=>{
       if(stale()) return;
       cur.sessionSnapshot = remoteSnapshotSession(cur);
       clearInterval(cur.pingTimer); cur.pingTimer = null;
       cur.p2pActive = false; cur.p2pDc = null; cur.rttMs = null;
+      cur.splitReady = false; cur._downFile = cur._clipImg = null;
       if(cur.whepStream){
         const v = $('remoteVideo');
         if(v && v.srcObject !== cur.whepStream) v.srcObject = cur.whepStream;
@@ -2449,6 +2595,31 @@ function remoteMapEventsForP2p(events, rw, rh){
     return ev;
   });
 }
+function remoteSendP2pInput(cur, events){
+  const control = cur.p2pDc, motion = cur.splitMotion;
+  if(!cur.splitReady || motion?.readyState !== 'open'){
+    control.send(JSON.stringify(events));
+    return;
+  }
+  const next = ()=>cur.motionSeq = ((cur.motionSeq || 0) + 1) >>> 0;
+  // Fence a reliable click against earlier motion. The click carries its own position.
+  // Reliable payloads are sent first so an optional motion send cannot lose a release.
+  const reliable = [], datagrams = [];
+  let fence;
+  for(const event of events){
+    if(event.type === 'move' || event.type === 'wheel'){
+      datagrams.push({type:'motion', seq:next(), event});
+    }else{
+      if(event.type === 'down' || event.type === 'up') fence = next();
+      reliable.push(event);
+    }
+  }
+  if(reliable.length) control.send(JSON.stringify({type:'input', events:reliable, motion_seq:fence}));
+  for(const msg of datagrams){
+    if(motion.bufferedAmount >= 16 * 1024) break;
+    try{ motion.send(JSON.stringify(msg)); }catch(_){ break; }
+  }
+}
 async function remoteFlush(){
   const cur = remote;
   if(!cur || cur.flushing) return cur && cur.flushPromise;
@@ -2466,8 +2637,7 @@ async function remoteFlush(){
   if(cur.p2pActive && cur.p2pDc && cur.p2pDc.readyState==='open' &&
      cur.real_w && cur.real_h){
     try{
-      cur.p2pDc.send(JSON.stringify(
-        remoteMapEventsForP2p(events, cur.real_w, cur.real_h)));
+      remoteSendP2pInput(cur, remoteMapEventsForP2p(events, cur.real_w, cur.real_h));
       return;
     }catch(e){}
   }

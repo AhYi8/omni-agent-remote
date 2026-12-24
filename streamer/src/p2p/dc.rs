@@ -38,7 +38,10 @@ pub enum P2pControl {
 enum DcEnvelope {
     Input {
         events: Vec<InputEvent>,
+        motion_seq: Option<u32>,
     },
+    Motion { seq: u32, event: InputEvent },
+    DcReady { version: u32 },
     Ping {
         t: f64,
     },
@@ -104,6 +107,9 @@ enum DcEnvelope {
 
 pub(super) enum DcAction {
     Input(Vec<InputEvent>),
+    OrderedInput(Vec<InputEvent>, u32),
+    Motion(u32, InputEvent),
+    Ready(u32),
     Ping(f64),
     ForceIdr,
     Config {
@@ -135,6 +141,9 @@ impl DcAction {
     pub fn kind_name(&self) -> &'static str {
         match self {
             DcAction::Input(_) => "input",
+            DcAction::OrderedInput(..) => "input",
+            DcAction::Motion(..) => "motion",
+            DcAction::Ready(_) => "dc_ready",
             DcAction::Ping(_) => "ping",
             DcAction::ForceIdr => "force_idr",
             DcAction::Config { .. } => "config",
@@ -167,6 +176,7 @@ impl DcAction {
     pub fn allowed_in_watch(&self) -> bool {
         match self {
             DcAction::Ping(_)
+            | DcAction::Ready(_)
             | DcAction::ForceIdr
             | DcAction::Config { .. }
             | DcAction::Audio(_)
@@ -183,7 +193,10 @@ pub(super) fn parse_dc_message(data: &[u8]) -> DcAction {
     // Tagged control envelope (v0.1.23+).
     if let Ok(env) = serde_json::from_slice::<DcEnvelope>(data) {
         return match env {
-            DcEnvelope::Input { events } => DcAction::Input(events),
+            DcEnvelope::Input { events, motion_seq: Some(seq) } => DcAction::OrderedInput(events, seq),
+            DcEnvelope::Input { events, motion_seq: None } => DcAction::Input(events),
+            DcEnvelope::Motion { seq, event } => DcAction::Motion(seq, event),
+            DcEnvelope::DcReady { version } => DcAction::Ready(version),
             DcEnvelope::Ping { t } => DcAction::Ping(t),
             DcEnvelope::ForceIdr => DcAction::ForceIdr,
             DcEnvelope::Config {

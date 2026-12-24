@@ -2,7 +2,7 @@
 //! Zero extra dependencies; streams uploads directly to disk to keep RAM flat.
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
@@ -137,11 +137,15 @@ impl ActiveUpload {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(b64)
             .map_err(|e| format!("base64 解码失败: {e}"))?;
+        self.write_bytes(&bytes)
+    }
+
+    pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<u64, String> {
         if self.written + bytes.len() as u64 > MAX_FILE_BYTES {
             return Err("超出文件大小限制".to_string());
         }
         self.file
-            .write_all(&bytes)
+            .write_all(bytes)
             .map_err(|e| format!("写入失败: {e}"))?;
         self.written += bytes.len() as u64;
         Ok(self.written)
@@ -208,7 +212,7 @@ pub fn list_dir_entries(kind: &str) -> Vec<serde_json::Value> {
     list_dir_entries_checked(kind).unwrap_or_default()
 }
 
-pub fn read_file_chunks(kind: &str, raw_name: &str) -> Result<(String, u64, Vec<String>), String> {
+pub fn open_download(kind: &str, raw_name: &str) -> Result<(String, u64, File), String> {
     let name = sanitize_filename(raw_name).ok_or_else(|| "非法文件名".to_string())?;
     let dir = resolve_safe_dir(kind).ok_or_else(|| "找不到目录".to_string())?;
     let path = dir.join(&name);
@@ -219,18 +223,10 @@ pub fn read_file_chunks(kind: &str, raw_name: &str) -> Result<(String, u64, Vec<
     if meta.len() > MAX_FILE_BYTES {
         return Err(format!("文件过大（上限 {} MB）", MAX_FILE_BYTES / 1024 / 1024));
     }
-    let mut f = File::open(&path).map_err(|e| format!("打开失败: {e}"))?;
-    let mut buf = vec![0u8; CHUNK_RAW_BYTES];
-    let mut chunks = Vec::new();
-    loop {
-        let n = f.read(&mut buf).map_err(|e| format!("读取失败: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        chunks.push(base64::engine::general_purpose::STANDARD.encode(&buf[..n]));
-    }
-    Ok((name, meta.len(), chunks))
+    let file = File::open(&path).map_err(|e| format!("打开失败: {e}"))?;
+    Ok((name, meta.len(), file))
 }
+
 
 #[cfg(test)]
 mod tests {
