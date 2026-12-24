@@ -165,6 +165,7 @@ impl DcAction {
             DcAction::FileUpStart { .. } => "file_up_start",
             DcAction::FileUpChunk { .. } => "file_up_chunk",
             DcAction::FileUpEnd { .. } => "file_up_end",
+            DcAction::FileUpCancel { .. } => "file_up_cancel",
             DcAction::FileDownReq { .. } => "file_down_req",
             DcAction::ModifierMap { .. } => "modifier_map",
             DcAction::Unknown => "unknown",
