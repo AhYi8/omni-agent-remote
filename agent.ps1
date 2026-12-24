@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.6.26'
+$script:ClientVersion = '0.6.27'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -2588,7 +2588,7 @@ public static uint Unicode(string text) {
 # ---------- self update ----------
 
 function Invoke-UpdateCheck {
-    param($Cfg)
+    param($Cfg, [switch]$DirectRetry)
     try {
         $base = ($Cfg.server -replace '^wss://', 'https://' -replace '^ws://', 'http://') -replace '/agent$', ''
         $manifest = Invoke-RestMethod "$base/downloads/manifest.json" -TimeoutSec 20
@@ -2667,6 +2667,15 @@ Start-ScheduledTask -TaskName 'McpGatewayAgent'
         return [ordered]@{ client_version = $script:ClientVersion
                            windows_mcp_version = $curWmcp; up_to_date = $true }
     } catch {
+        # A dead local system proxy (e.g. v2rayN core exited while the
+        # Windows proxy setting still points at 127.0.0.1:20808) must
+        # not block self-update forever: retry once with the process
+        # proxy disabled so gateway HTTP goes direct.
+        if (-not $DirectRetry) {
+            try { [Net.WebRequest]::DefaultWebProxy = $null } catch {}
+            Write-Log 'update check retrying direct (proxy bypass)'
+            return Invoke-UpdateCheck $Cfg -DirectRetry
+        }
         Write-Log "update check failed: $($_.Exception.Message)"
         return [ordered]@{ client_version = $script:ClientVersion
                            error = "$($_.Exception.Message)" }
@@ -2706,7 +2715,87 @@ WScript.Quit rc
 }
 Repair-Launcher
 
+# Watchdog: the logon task restart policy only fires when the agent
+# process EXITS. A process that stays alive but wedged (stuck connect,
+# dead-proxy retry loop with no progress) would stay offline forever.
+# A second task checks every 2 minutes: no agent process -> start the
+# main task; agent alive but its log shows disconnected and has not
+# moved for 4+ minutes (retry loop itself is stuck) -> restart it.
+# Connected-and-idle is fine: the log tail then says hello_ok/connected,
+# not disconnected, so a stale log alone never triggers a restart.
+function Repair-Watchdog {
+    try {
+        $wd = Join-Path $script:BaseDir 'watchdog.ps1'
+        $want = @'
+$ErrorActionPreference = 'SilentlyContinue'
+$base = 'C:\ProgramData\McpGatewayAgent'
+$log = Join-Path $base 'watchdog.log'
+function WLog($m) {
+    try { "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $m" |
+        Out-File $log -Append -Encoding ascii } catch {}
+}
+$agent = Get-CimInstance Win32_Process |
+    Where-Object { $_.CommandLine -match 'agent\.ps1' -and
+                   $_.ProcessId -ne $PID }
+if (-not $agent) {
+    WLog 'agent process missing, starting McpGatewayAgent'
+    Start-ScheduledTask -TaskName 'McpGatewayAgent'
+    exit 0
+}
+$agentLog = Join-Path $base 'agent.log'
+if (Test-Path $agentLog) {
+    $ageMin = ((Get-Date) - (Get-Item $agentLog).LastWriteTime).TotalMinutes
+    if ($ageMin -gt 4) {
+        $tail = Get-Content $agentLog -Tail 5 -ErrorAction SilentlyContinue
+        if (($tail -join "`n") -match 'disconnected') {
+            WLog "agent wedged (log stale $([int]$ageMin)m, disconnected), restarting"
+            $agent | ForEach-Object {
+                Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+            }
+            Start-Sleep -Seconds 2
+            Start-ScheduledTask -TaskName 'McpGatewayAgent'
+        }
+    }
+}
+'@
+        $have = if (Test-Path $wd) { Get-Content $wd -Raw } else { '' }
+        if ($have -ne $want) {
+            $want | Set-Content -Path $wd -Encoding ascii
+        }
+        $vbs = Join-Path $script:BaseDir 'watchdog-launch.vbs'
+        $wantVbs = @"
+Set sh = CreateObject("WScript.Shell")
+sh.Run "powershell.exe -WindowStyle Hidden -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""$wd""", 0, False
+"@
+        $haveVbs = if (Test-Path $vbs) { Get-Content $vbs -Raw } else { '' }
+        if ($haveVbs -notmatch 'watchdog\.ps1') {
+            $wantVbs | Set-Content -Path $vbs -Encoding ascii
+        }
+        $existing = Get-ScheduledTask -TaskName 'McpGatewayWatchdog' `
+            -ErrorAction SilentlyContinue
+        if (-not $existing) {
+            $action = New-ScheduledTaskAction -Execute 'wscript.exe' `
+                -Argument "`"$vbs`""
+            $trigger = New-ScheduledTaskTrigger -AtLogOn
+            $trigger.Repetition = (New-ScheduledTaskTrigger -Once `
+                -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 2) `
+                -RepetitionDuration (New-TimeSpan -Days 3650)).Repetition
+            $settings = New-ScheduledTaskSettingsSet `
+                -MultipleInstances IgnoreNew -StartWhenAvailable `
+                -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+            Register-ScheduledTask -TaskName 'McpGatewayWatchdog' `
+                -Action $action -Trigger $trigger -Settings $settings `
+                -Force | Out-Null
+            Write-Log 'watchdog task registered (2min check)'
+        }
+    } catch {
+        Write-Log "watchdog repair failed: $($_.Exception.Message)"
+    }
+}
+Repair-Watchdog
+
 $backoff = 2
+$connectAttempt = 0
 while ($true) {
     $ws = $null
     try {
@@ -2718,10 +2807,25 @@ while ($true) {
 
         $ws = New-Object System.Net.WebSockets.ClientWebSocket
         $ws.Options.KeepAliveInterval = [TimeSpan]::FromSeconds(30)
+        # Alternate direct / system-proxy on every attempt. A dead
+        # local proxy (system proxy still pointing at a port nothing
+        # listens on) used to make every reconnect fail forever even
+        # though the machine was online and the gateway reachable
+        # directly (lenovo 2026-12-24). Direct first; networks that
+        # truly need the proxy succeed on the next attempt.
+        $connectAttempt++
+        $direct = ($connectAttempt % 2) -eq 1
+        if ($direct) {
+            try { $ws.Options.Proxy = $null } catch {}
+        }
         $uri = New-Object Uri($cfg.server)
-        $ws.ConnectAsync($uri,
-            [Threading.CancellationToken]::None).GetAwaiter().GetResult() | Out-Null
-        Write-Log "connected to $($cfg.server)"
+        $cts = New-Object Threading.CancellationTokenSource
+        $cts.CancelAfter([TimeSpan]::FromSeconds(20))
+        try {
+            $ws.ConnectAsync($uri, $cts.Token).GetAwaiter().GetResult() |
+                Out-Null
+        } finally { $cts.Dispose() }
+        Write-Log "connected to $($cfg.server) ($(if ($direct) { 'direct' } else { 'system proxy' }))"
 
         $services = @()
         if (Test-Dsh) { $services += 'dsh' }
@@ -2753,12 +2857,14 @@ while ($true) {
                     Save-Config
                     $authed = $true
                     $backoff = 2
+                    $connectAttempt = 0
                     Write-Log "enrolled host_id=$($msg.host_id)"
                     Start-FfmpegPredownload (($cfg.server -replace '^wss://', 'https://' -replace '^ws://', 'http://') -replace '/agent$', '')
                 }
                 'hello_ok' {
                     $authed = $true
                     $backoff = 2
+                    $connectAttempt = 0
                     Write-Log 'hello_ok'
                     # Background ffmpeg pre-download first: if the update
                     # check below self-updates and exits, the restarted
@@ -2795,5 +2901,5 @@ while ($true) {
         $script:McpSession = $null
     }
     Start-Sleep -Seconds $backoff
-    $backoff = [Math]::Min($backoff * 2, 60)
+    $backoff = [Math]::Min($backoff * 2, 30)
 }
