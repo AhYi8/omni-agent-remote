@@ -116,6 +116,14 @@ sha256 按生产文件字节计算（CRLF），改行尾等于改版本，禁止
   - stdout 状态日志事件：`{"event": "p2p", "state": "answering"|"new"|"checking"|"connected"|"completed"|"disconnected"}`。
 - **失败回退**：信令或连接任意环节失败均为非致命；浏览器保持/回退到 MediaMTX WHEP 播放与 `POST /admin/api/remote/input`，streamer 在 P2P 断开后自动恢复 RTSP 推流。
 
+### 4.4 可选三通道（split v1）
+
+- 首先建立旧版有序可靠 `input`。Streamer 发送 `{"type":"dc_caps","version":1}`；仅新浏览器收到后才发起无序、零重传的 `motion-v1` 及有序可靠的 `bulk-v1`。两者打开后，浏览器在 `input` 发 `{"type":"dc_ready","version":1}`，streamer 核对两条通道后原样回复。浏览器获确认后才发送新格式。
+- 未完成握手、对端旧版或附加通道关闭时，新操作使用旧版单通道；中断的二进制传输不跨通道续传。网关及 WHEP/HTTP 回退不变。
+- 键盘、文本、鼠标按下与抬起均留在可靠 `input`。`motion-v1` 只接受 `{"type":"motion","seq":u32,"event":InputEvent}`，且事件只能为 `move` 或 `wheel`。按 u32 半区间规则去重、丢旧包，包括回绕。可靠鼠标按下/抬起仍携带坐标，所在的 `input` 批可带 `motion_seq`，淘汰比本批最后一个按下/抬起更旧的后到移动包；可靠事件本身不丢。丢包时可跳过移动或滚轮增量。
+- `bulk-v1` 上头、尾、请求和回执仍为 §4.2 的 JSON；`clip_img_start.total` 改计原始字节（上限 9 MiB），剪贴板格式仍为 DIB/BMP。中间块为「1 字节类型 + 4 字节大端 u32 ID + 1 至 (16 KiB − 5 字节) 原始数据」：1=上传、2=下载、3=剪贴板图片。头、块、尾每次同通道；没有 base64 外壳。
+- 两端均限制文件发送缓冲（高水位 128 KiB）；streamer 逐块读取，限制每轮写入量。各通道共享 SCTP 和网络链路，不承诺固定延迟。文件权限、落盘目录及中断后半成品清理不在此改动内。
+
 ## 5. 静态文件（第 1 步拆分后生效）
 
 `GET /static/remote.js`、`GET /static/remote.css`：网关白名单伺服仓库根目录同名文件，
