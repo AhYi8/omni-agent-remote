@@ -4,6 +4,7 @@ admin gating, MediaMTX auth callback, with a fake WS agent."""
 import hashlib
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -33,7 +34,15 @@ def unit_tests():
     # Windows client: ffmpeg pre-downloads in background on connect,
     # not on first remote-desktop click (static check; no pwsh here)
     agent = (ROOT / "agent.ps1").read_text(encoding="utf-8")
-    assert "$script:ClientVersion = '0.6.26'" in agent
+    # Version-agnostic: source of truth is agent-src/01-header.ps1;
+    # generated agent.ps1 must carry the same version (catches a bump
+    # without rebuild) and never regress below the floor this feature
+    # shipped in. Normal release bumps need no test edit.
+    _hdr = (ROOT / "agent-src" / "01-header.ps1").read_text(encoding="utf-8")
+    _m = re.search(r"\$script:ClientVersion = '(\d+)\.(\d+)\.(\d+)'", _hdr)
+    assert _m, "ClientVersion assignment not found in agent-src header"
+    assert tuple(map(int, _m.groups())) >= (0, 6, 25), _m.group(0)
+    assert f"$script:ClientVersion = '{'.'.join(_m.groups())}'" in agent
     # PS5.1 without BOM parses as GBK: agent.ps1 must stay pure ASCII
     # (non-ASCII once crashed every updated client on startup)
     raw = (ROOT / "agent.ps1").read_bytes()

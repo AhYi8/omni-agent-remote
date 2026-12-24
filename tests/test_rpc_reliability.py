@@ -10,6 +10,7 @@ import base64
 import importlib.util
 import json
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -50,7 +51,12 @@ class FakeWs:
 
 def test_agent_fast_lane_and_concurrency():
     agent = load_agent()
-    assert agent.CLIENT_VERSION == "0.2.9"
+    # Version-agnostic: well-formed X.Y.Z, never below the floor this
+    # feature shipped in (0.2.8); release bumps need no test edit.
+    assert re.fullmatch(r"\d+\.\d+\.\d+", agent.CLIENT_VERSION), \
+        agent.CLIENT_VERSION
+    assert tuple(map(int, agent.CLIENT_VERSION.split("."))) >= (0, 2, 8), \
+        agent.CLIENT_VERSION
     assert agent.RPC_WORKERS >= 2 and agent.RPC_QUEUE_MAX >= 1
     agent._rpc_start()
     ws = FakeWs()
@@ -246,7 +252,15 @@ def test_system_info_linux():
 
 def test_powershell_dispatch():
     text = (ROOT / "agent.ps1").read_text(encoding="utf-8")
-    assert "$script:ClientVersion = '0.6.26'" in text
+    # Version-agnostic: source of truth is agent-src/01-header.ps1;
+    # generated agent.ps1 must carry the same version (catches a bump
+    # without rebuild) and never regress below the floor this feature
+    # shipped in. Normal release bumps need no test edit.
+    _hdr = (ROOT / "agent-src" / "01-header.ps1").read_text(encoding="utf-8")
+    _m = re.search(r"\$script:ClientVersion = '(\d+)\.(\d+)\.(\d+)'", _hdr)
+    assert _m, "ClientVersion assignment not found in agent-src header"
+    assert tuple(map(int, _m.groups())) >= (0, 6, 25), _m.group(0)
+    assert f"$script:ClientVersion = '{'.'.join(_m.groups())}'" in text
     assert "function Dispatch-Request" in text
     assert "RpcMaxInFlight" in text
     assert "expired in queue" in text

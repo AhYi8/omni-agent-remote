@@ -134,7 +134,15 @@ def test_agent_ps1_async_prompt_and_isolation():
     agent_ps1 = (ROOT / "agent.ps1").read_bytes()
     assert all(b < 128 for b in agent_ps1), "agent.ps1 must stay pure ASCII"
     text = agent_ps1.decode("ascii")
-    assert "$script:ClientVersion = '0.6.26'" in text
+    # Version-agnostic: source of truth is agent-src/01-header.ps1;
+    # generated agent.ps1 must carry the same version (catches a bump
+    # without rebuild) and never regress below the floor this feature
+    # shipped in. Normal release bumps need no test edit.
+    _hdr = (ROOT / "agent-src" / "01-header.ps1").read_text(encoding="utf-8")
+    _m = re.search(r"\$script:ClientVersion = '(\d+)\.(\d+)\.(\d+)'", _hdr)
+    assert _m, "ClientVersion assignment not found in agent-src header"
+    assert tuple(map(int, _m.groups())) >= (0, 6, 25), _m.group(0)
+    assert f"$script:ClientVersion = '{'.'.join(_m.groups())}'" in text
     assert "function Cleanup-DshJobs" in text
     assert "function Start-DshPromptAsync" in text
     assert "status = 'accepted'" in text
