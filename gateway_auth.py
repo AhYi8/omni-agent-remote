@@ -52,6 +52,11 @@ class Config:
             "REMOTE_WHEP_BASE", raw.get("remote_whep_base", "/remote"))
         self.remote_session_ttl = int(os.environ.get(
             "REMOTE_SESSION_TTL", raw.get("remote_session_ttl", 7200)))
+        # Multi-pane remote: cap on simultaneous live sessions
+        # (16 = largest layout); same device still gets one pane.
+        self.remote_max_sessions = max(1, min(64, int(os.environ.get(
+            "REMOTE_MAX_SESSIONS",
+            raw.get("remote_max_sessions", 16)))))
         # 443 relay: tunnel target is always the local MediaMTX RTSP
         # port (never client-chosen: not an arbitrary TCP proxy).
         self.remote_tunnel_target_host = os.environ.get(

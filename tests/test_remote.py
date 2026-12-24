@@ -216,8 +216,10 @@ def unit_tests():
     rec, err = sessions.set_mode(watch_rec["id"], "control")
     assert err == "watch_capability" and rec["mode"] == "watch"
     assert rec["mode_version"] == 1  # denied switch does not bump
+    # same device, second session: explicit replace (multi-pane
+    # conflict policy would otherwise refuse a second pane)
     ctrl_rec = sessions.create("pc", "host1", mode="watch",
-                               capability="control")
+                               capability="control", replace=True)
     assert ctrl_rec["mode"] == "watch"
     assert ctrl_rec["mode_version"] == 1
     rec, err = sessions.set_mode(ctrl_rec["id"], "control")

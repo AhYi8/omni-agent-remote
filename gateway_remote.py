@@ -165,6 +165,29 @@ def clean_remote_events(events, real_w, real_h):
     return out
 
 
+REMOTE_MAX_SESSIONS_DEFAULT = 16
+
+
+class RemoteSessionConflict(Exception):
+    """Same device already has a live session in another pane."""
+
+    def __init__(self, host_name, existing):
+        super().__init__(
+            f"device {host_name} already has a live remote session")
+        self.host_name = host_name
+        self.existing = dict(existing)
+
+
+class RemoteSessionLimit(Exception):
+    """Global live-session cap reached (multi-pane abuse guard)."""
+
+    def __init__(self, limit, active):
+        super().__init__(
+            f"remote session limit reached ({active}/{limit})")
+        self.limit = limit
+        self.active = active
+
+
 class RemoteSessions:
     """Remote-desktop sessions: random publish/view keys, expiry, audit
     hooks live in the handler. Persisted to state (keys at rest, like
@@ -204,20 +227,52 @@ class RemoteSessions:
         if dead:
             self._save()
 
+    @property
+    def max_sessions(self):
+        try:
+            return max(1, min(64, int(getattr(
+                self.cfg, "remote_max_sessions",
+                REMOTE_MAX_SESSIONS_DEFAULT))))
+        except (TypeError, ValueError):
+            return REMOTE_MAX_SESSIONS_DEFAULT
+
     def create(self, host_name, host_id, mode="control",
-               capability="control"):
+               capability="control", pane_id="", replace=False):
+        """Create a live session for one device/pane.
+
+        Multi-pane rules: different devices run in parallel; the
+        same device gets exactly one pane. A second pane for the
+        same device raises RemoteSessionConflict instead of silently
+        replacing (and breaking) the first pane. Reopening the same
+        pane (same pane_id) or an explicit replace=True replaces
+        that device's old session, which keeps single-pane reopen
+        and orphan-session recovery working. The global live cap
+        (default 16, the largest layout) raises RemoteSessionLimit.
+        """
+        pane_id = str(pane_id or "")[:64]
         with self.lock:
             self._prune()
-            # one live session per host: replace any previous
-            for k in [k for k, v in self.sessions.items()
-                      if v.get("host") == host_name]:
-                del self.sessions[k]
+            existing = [v for v in self.sessions.values()
+                        if v.get("host") == host_name]
+            if existing:
+                replaceable = [
+                    v for v in existing
+                    if replace or (pane_id
+                                   and v.get("pane_id") == pane_id)]
+                if len(replaceable) != len(existing):
+                    raise RemoteSessionConflict(host_name, existing[0])
+                for v in replaceable:
+                    self.sessions.pop(v["id"], None)
+            if len(self.sessions) >= self.max_sessions:
+                raise RemoteSessionLimit(
+                    self.max_sessions, len(self.sessions))
             sid = secrets.token_urlsafe(24)
             capability = normalize_remote_mode(capability)
             mode = ("watch" if capability == "watch"
                     else normalize_remote_mode(mode))
             rec = {
                 "id": sid, "host": host_name, "host_id": host_id,
+                "pane_id": pane_id,
                 "capability": capability, "mode": mode,
                 "mode_version": 1,
                 "path": remote_path(host_id),
@@ -231,6 +286,15 @@ class RemoteSessions:
             self.sessions[sid] = rec
             self._save()
             return dict(rec)
+
+    def list(self):
+        """Live sessions, oldest first (copies; keys included --
+        callers must not forward publish/view keys to browsers)."""
+        with self.lock:
+            self._prune()
+            return [dict(v) for v in sorted(
+                self.sessions.values(),
+                key=lambda v: v.get("created_at", 0))]
 
     def get(self, sid):
         with self.lock:

@@ -15,7 +15,7 @@ from gateway_auth import summarize_args
 from gateway_common import (
     STARTED_AT, STATE_LOCK, VERSION, atomic_write_json, log)
 from gateway_remote import (
-    REMOTE_DIRECT_FPS, REMOTE_DIRECT_KBPS, REMOTE_RELAY_FPS, REMOTE_RELAY_KBPS, REMOTE_STREAM_H, REMOTE_STREAM_W, REMOTE_TIERS, choose_remote_channel, clean_remote_events, normalize_remote_mode, remote_session_allows_control, remote_session_mode, remote_session_mode_version, remote_tier)
+    REMOTE_DIRECT_FPS, REMOTE_DIRECT_KBPS, REMOTE_RELAY_FPS, REMOTE_RELAY_KBPS, REMOTE_STREAM_H, REMOTE_STREAM_W, REMOTE_TIERS, RemoteSessionConflict, RemoteSessionLimit, choose_remote_channel, clean_remote_events, normalize_remote_mode, remote_session_allows_control, remote_session_mode, remote_session_mode_version, remote_tier)
 from gateway_tools import LOCAL_TOOLS, MAX_BODY, TOOL_GROUPS
 
 
@@ -515,13 +515,51 @@ class AdminRoutes:
                     "control", "watch"):
                 self._send_json(400, {"error": "bad mode"})
                 return
+            pane_id = str(body.get("pane_id") or "").strip()
+            if pane_id and (len(pane_id) > 64 or not all(
+                    c.isalnum() or c in "-_" for c in pane_id)):
+                self._send_json(400, {"error": "bad pane_id"})
+                return
             # Admin sessions are issued with control capability; the
             # current mode may start at watch and switch instantly.
             # Watch-capability sessions (future share links) can never
             # raise themselves to control via /remote/mode.
-            rec = self.remote.create(
-                name, record["id"], mode=mode or "control",
-                capability="control")
+            # Multi-pane: different devices in parallel, one pane per
+            # device; same pane_id reopening or replace=true replaces
+            # that device's old session instead of conflicting.
+            try:
+                rec = self.remote.create(
+                    name, record["id"], mode=mode or "control",
+                    capability="control", pane_id=pane_id,
+                    replace=body.get("replace") is True)
+            except RemoteSessionConflict as e:
+                existing = e.existing
+                self.audit.write({
+                    "event": "remote_start_conflict", "ip": ip,
+                    "host": name, "device": name, "pane_id": pane_id,
+                    "existing_session_id": existing.get("id", ""),
+                    "existing_pane_id": existing.get("pane_id", "")})
+                self._send_json(409, {
+                    "error": (f"设备「{name}」已在另一个分屏中打开，"
+                              "同一台设备只能开一个分屏；请先关闭那个"
+                              "分屏，或直接在原分屏里操作。"),
+                    "code": "device_conflict", "host": name,
+                    "device": name,
+                    "existing_session_id": existing.get("id", ""),
+                    "existing_pane_id": existing.get("pane_id", "")})
+                return
+            except RemoteSessionLimit as e:
+                self.audit.write({
+                    "event": "remote_start_limit", "ip": ip,
+                    "host": name, "device": name, "pane_id": pane_id,
+                    "active_sessions": e.active, "limit": e.limit})
+                self._send_json(409, {
+                    "error": (f"同时打开的远程分屏已达上限 {e.limit} 个，"
+                              "请先关闭不用的分屏。"),
+                    "code": "session_limit", "host": name,
+                    "device": name, "active_sessions": e.active,
+                    "session_limit": e.limit})
+                return
             host_hdr = (self.headers.get("Host") or "").strip()
             rtsp_host = self.cfg.remote_rtsp_host or\
                 host_hdr.split(":")[0]
@@ -558,7 +596,10 @@ class AdminRoutes:
                 agent.stream_progress = None
                 self.remote.delete(rec["id"])
                 self.audit.write({"event": "remote_start_fail", "ip": ip,
-                             "host": name, "error": str(e)[:200]})
+                             "host": name, "device": name,
+                             "session_id": rec["id"],
+                             "pane_id": rec.get("pane_id", ""),
+                             "error": str(e)[:200]})
                 self._send_json(502, {"error":
                     f"电脑启动推流失败（客户端可能还没更新）: {e}"})
                 return
@@ -585,7 +626,11 @@ class AdminRoutes:
             # open P2P or send HTTP input with this session.
             permission_enforced = self._remote_push_mode(agent, rec)
             self.audit.write({"event": "remote_start", "ip": ip,
-                         "host": name, "channel": channel,
+                         "host": name, "device": name,
+                         "session_id": rec["id"],
+                         "pane_id": rec.get("pane_id", ""),
+                         "active_sessions": len(self.remote.list()),
+                         "channel": channel,
                          "mode": rec["mode"],
                          "capability": rec["capability"],
                          "mode_version": rec["mode_version"],
@@ -594,6 +639,9 @@ class AdminRoutes:
                          "encoder": str((out or {}).get("encoder", ""))})
             self._send_json(200, {
                 "ok": True, "session_id": rec["id"], "host": name,
+                "device": name, "pane_id": rec.get("pane_id", ""),
+                "active_sessions": len(self.remote.list()),
+                "session_limit": self.remote.max_sessions,
                 "path": rec["path"],
                 "whep_url": f"{self.cfg.remote_whep_base}/{rec['path']}/whep",
                 "view_user": "viewer", "view_key": rec["view_key"],
@@ -618,12 +666,32 @@ class AdminRoutes:
                 self._send_json(200, {"phase": "idle"})
                 return
             self._send_json(200, p)
+        elif path == "/admin/api/remote/list" and method == "POST":
+            # Live panes for the multi-pane layout. Never includes
+            # publish/view keys.
+            sessions = [{
+                "session_id": r["id"], "host": r["host"],
+                "device": r["host"], "pane_id": r.get("pane_id", ""),
+                "mode": remote_session_mode(r),
+                "capability": normalize_remote_mode(
+                    r.get("capability")),
+                "mode_version": remote_session_mode_version(r),
+                "channel": r.get("channel", ""),
+                "created_at": r.get("created_at", 0),
+                "expires_at": r.get("expires_at", 0),
+            } for r in self.remote.list()]
+            self._send_json(200, {
+                "ok": True, "sessions": sessions,
+                "count": len(sessions),
+                "session_limit": self.remote.max_sessions})
         elif path == "/admin/api/remote/status" and method == "POST":
             rec = self.remote.get(body.get("session_id", ""))
             if rec is None:
                 self._send_json(404, {"error": "会话不存在或已过期"})
                 return
             status = {"ok": True, "session_id": rec["id"],
+                      "host": rec["host"], "device": rec["host"],
+                      "pane_id": rec.get("pane_id", ""),
                       "tier": rec.get("tier", 0),
                       "stream_w": rec.get("stream_w", 0),
                       "stream_h": rec.get("stream_h", 0),
@@ -684,7 +752,9 @@ class AdminRoutes:
                     except Exception:
                         pass
             self.audit.write({"event": "remote_stop", "ip": ip,
-                         "host": rec["host"],
+                         "host": rec["host"], "device": rec["host"],
+                         "session_id": rec["id"],
+                         "pane_id": rec.get("pane_id", ""),
                          "mode": remote_session_mode(rec),
                          "capability": normalize_remote_mode(
                              rec.get("capability")),
@@ -723,7 +793,10 @@ class AdminRoutes:
                 out = {}  # old client without feedback: ignore
             if action != "sample":
                 self.audit.write({"event": "remote_feedback", "ip": ip,
-                             "host": rec["host"], "action": action,
+                             "host": rec["host"], "device": rec["host"],
+                             "session_id": rec["id"],
+                             "pane_id": rec.get("pane_id", ""),
+                             "action": action,
                              "lag_ms": lag_ms})
             self._send_json(200, {"ok": True,
                                   "tier": out.get("tier"),
@@ -820,11 +893,15 @@ class AdminRoutes:
             if err == "watch_capability":
                 self.audit.write({
                     "event": "remote_mode_denied", "ip": ip,
-                    "host": rec["host"], "mode": "watch",
+                    "host": rec["host"], "device": rec["host"],
+                    "session_id": rec["id"],
+                    "pane_id": rec.get("pane_id", ""), "mode": "watch",
                     "capability": "watch", "requested": mode})
                 self._send_json(403, {
                     "error": "只读会话不能切换为操控模式",
-                    "session_id": rec["id"],
+                    "session_id": rec["id"], "host": rec["host"],
+                    "device": rec["host"],
+                    "pane_id": rec.get("pane_id", ""),
                     "mode": "watch", "capability": "watch",
                     "mode_version":
                         remote_session_mode_version(rec)})
@@ -835,11 +912,15 @@ class AdminRoutes:
                 permission_enforced = self._remote_push_mode(agent, rec)
             self.audit.write({
                 "event": "remote_mode", "ip": ip, "host": rec["host"],
+                "device": rec["host"], "session_id": rec["id"],
+                "pane_id": rec.get("pane_id", ""),
                 "mode": rec["mode"], "capability": rec["capability"],
                 "mode_version": remote_session_mode_version(rec),
                 "permission_enforced": permission_enforced})
             self._send_json(200, {
                 "ok": True, "session_id": rec["id"],
+                "host": rec["host"], "device": rec["host"],
+                "pane_id": rec.get("pane_id", ""),
                 "mode": rec["mode"],
                 "capability": rec["capability"],
                 "mode_version": remote_session_mode_version(rec),
@@ -909,7 +990,10 @@ class AdminRoutes:
                     self.remote.update(rec["id"], denied_audit_at=now)
                     self.audit.write({
                         "event": "remote_input_denied", "ip": ip,
-                        "host": rec["host"], "mode": "watch",
+                        "host": rec["host"], "device": rec["host"],
+                        "session_id": rec["id"],
+                        "pane_id": rec.get("pane_id", ""),
+                        "mode": "watch",
                         "capability": normalize_remote_mode(
                             rec.get("capability"))})
                 self._send_json(403, {
