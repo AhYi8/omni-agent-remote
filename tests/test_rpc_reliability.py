@@ -50,7 +50,7 @@ class FakeWs:
 
 def test_agent_fast_lane_and_concurrency():
     agent = load_agent()
-    assert agent.CLIENT_VERSION == "0.2.8"
+    assert agent.CLIENT_VERSION == "0.2.9"
     assert agent.RPC_WORKERS >= 2 and agent.RPC_QUEUE_MAX >= 1
     agent._rpc_start()
     ws = FakeWs()
@@ -246,7 +246,7 @@ def test_system_info_linux():
 
 def test_powershell_dispatch():
     text = (ROOT / "agent.ps1").read_text(encoding="utf-8")
-    assert "$script:ClientVersion = '0.6.25'" in text
+    assert "$script:ClientVersion = '0.6.26'" in text
     assert "function Dispatch-Request" in text
     assert "RpcMaxInFlight" in text
     assert "expired in queue" in text
