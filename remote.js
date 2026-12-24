@@ -1,5 +1,141 @@
 // Remote desktop frontend (split from admin.html).
-// Expects shared console globals from admin.html: $ (getElementById), 	oast, pi.
+// Multi-pane core: the whole remote-control implementation lives inside
+// createRemotePane(options) so each grid cell (2/4/9/16 split screen) owns an
+// independent Pane instance: state, DOM scope, events, session, mode
+// (mode_version + fail-closed), HUD/control center, diagnostics and
+// disconnect recovery are all per-pane. A default pane is created at load and
+// its API is re-exported as the legacy globals, so single-pane behaviour and
+// admin.html inline handlers are unchanged.
+// Pane options: {id, root, host, focused, storagePrefix, onEvent, toast, api}
+//   root: this pane's DOM container; every id lookup is scoped inside it, so
+//         the layout layer clones the existing remote DOM per cell and ids
+//         may repeat across cells. Create the pane after its DOM exists.
+//   onEvent(type, detail): 'status' | 'connected' | 'disconnected' |
+//         'reconnecting' | 'recovered' | 'mode-changed' | 'focus-changed',
+//         detail always carries the pane id.
+// Keyboard input goes only to the focused pane; audio plays only from the
+// focused pane. Expects shared console globals from admin.html: $
+// (getElementById), toast, api (overridable per pane via options).
+function createRemotePane(options){
+options = options || {};
+const paneId = options.id || 'pane';
+let paneRoot = options.root || null;
+let paneHost = options.host || '';
+let paneFocused = options.focused !== false;
+let paneDestroyed = false;
+let paneSyncMobileUi = null;
+const paneStoragePrefix = options.storagePrefix || '';
+const paneListeners = [];
+const paneObservers = [];
+let paneFocusRequester = null; // set by manager: () => manager.focus(paneId)
+let paneDuplicateHostChecker = null; // set by manager: (host) => other pane|null
+const paneDestroyHooks = [];
+function paneDuplicateHost(host){
+  if(!host || typeof paneDuplicateHostChecker !== 'function') return null;
+  try{ return paneDuplicateHostChecker(host) || null; }catch(_){ return null; }
+}
+function paneDuplicateHostError(host){
+  return new Error('duplicate host pane: ' + host +
+    ' (pass allowDuplicateHost to allow)');
+}
+// Clear on* property handlers (onclick & friends) on every element in
+// this pane's root, including dynamically created children. Listener
+// removal alone does not drop property handlers, and a destroyed pane's
+// DOM may be reused by the layout layer for a fresh pane.
+function paneClearOnHandlers(){
+  if(!paneRoot) return;
+  const known = ['onclick','ondblclick','onmousedown','onmouseup',
+    'onmousemove','onmouseover','onmouseout','onmouseenter','onmouseleave',
+    'onwheel','oncontextmenu','onkeydown','onkeyup','onkeypress',
+    'ontouchstart','ontouchmove','ontouchend','ontouchcancel',
+    'oninput','onchange','onfocus','onblur','onsubmit','onload',
+    'onerror','onresize','onscroll','onpointerdown','onpointerup',
+    'onpointermove','onpointercancel','ondragstart','ondragover',
+    'ondrop','onpaste','oncopy','oncut'];
+  const seen = new Set();
+  const stack = [paneRoot];
+  while(stack.length){
+    const el = stack.pop();
+    if(!el || seen.has(el)) continue;
+    seen.add(el);
+    for(const name of known){
+      try{ if(typeof el[name] === 'function') el[name] = null; }catch(_){}
+    }
+    try{
+      for(const name of Object.keys(el)){
+        if(/^on[a-z]+$/.test(name) && typeof el[name] === 'function')
+          el[name] = null;
+      }
+    }catch(_){}
+    try{
+      if(typeof el.querySelectorAll === 'function')
+        for(const child of el.querySelectorAll('*')) stack.push(child);
+    }catch(_){}
+    try{
+      if(el.children) for(const child of el.children) stack.push(child);
+    }catch(_){}
+  }
+}
+function paneRequestFocus(){
+  if(paneDestroyed || paneFocused) return;
+  if(typeof paneFocusRequester === 'function') paneFocusRequester();
+  else paneSetFocused(true);
+}
+// Click-to-focus: first pointer-down on an unfocused pane only takes
+// focus; that click is consumed locally and never sent to the remote.
+// Returns true when the event was consumed by the focus switch.
+function paneClaimFocusFromPointer(){
+  if(paneDestroyed) return true;
+  if(paneFocused) return false;
+  paneRequestFocus();
+  return true;
+}
+function paneEmit(type, detail){
+  if(typeof options.onEvent === 'function'){
+    try{ options.onEvent(type, Object.assign({paneId: paneId}, detail || {})); }catch(_){}
+  }
+}
+function paneAddListener(target, type, fn, opts){
+  if(target && typeof target.addEventListener === 'function'){
+    target.addEventListener(type, fn, opts);
+    paneListeners.push([target, type, fn, opts]);
+  }
+}
+function paneRemoveListeners(){
+  for(const entry of paneListeners){
+    try{ entry[0].removeEventListener(entry[1], entry[2], entry[3]); }catch(_){}
+  }
+  paneListeners.length = 0;
+}
+// Scoped $: with a root, never fall back to another pane's elements.
+const $ = function(id){
+  if(paneRoot){
+    if(typeof paneRoot.querySelector === 'function'){
+      return paneRoot.querySelector('#' + id) ||
+        paneRoot.querySelector('[data-remote-id="' + id + '"]') || null;
+    }
+    return null;
+  }
+  if(typeof globalThis.$ === 'function') return globalThis.$(id);
+  return document.getElementById(id);
+};
+function paneQueryAll(sel){
+  if(paneRoot && typeof paneRoot.querySelectorAll === 'function'){
+    return paneRoot.querySelectorAll(sel);
+  }
+  return document.querySelectorAll(sel);
+}
+function paneById(id){
+  if(paneRoot) return $(id);
+  return document.getElementById(id);
+}
+const toast = options.toast || function(){ return globalThis.toast.apply(null, arguments); };
+const api = options.api || function(){ return globalThis.api.apply(null, arguments); };
+const localStorage = {
+  getItem: k => globalThis.localStorage.getItem(paneStoragePrefix + k),
+  setItem: (k, v) => globalThis.localStorage.setItem(paneStoragePrefix + k, v),
+  removeItem: k => globalThis.localStorage.removeItem(paneStoragePrefix + k),
+};
 // ---- remote desktop: WHEP playback + mouse/keyboard control ----
 let remote = null; // {session_id, pc, queue, timer, ...}
 let remoteMode = 'control'; // 'control' | 'watch'
@@ -76,7 +212,7 @@ const QUALITY_PRESETS = {
   hd:       {bitrate_kbps: 10000, fps: 60, max_width: 1920},
   orig:     {bitrate_kbps: 24000, fps: 60, max_width: 0},
 };
-function remoteStatus(msg){ $('remoteInfo').textContent = msg; }
+function remoteStatus(msg){ const el=$('remoteInfo'); if(el) el.textContent = msg; paneEmit('status', {message: msg}); }
 function remoteFocusVideo(){
   setTimeout(()=>{ const v=$('remoteVideo'); if(v) v.focus(); }, 60);
 }
@@ -244,8 +380,8 @@ function remoteOnFullscreenChange(){
     remoteUnlockLandscape();
   }
 }
-document.addEventListener('fullscreenchange', remoteOnFullscreenChange);
-document.addEventListener('webkitfullscreenchange', remoteOnFullscreenChange);
+paneAddListener(document, 'fullscreenchange', remoteOnFullscreenChange);
+paneAddListener(document, 'webkitfullscreenchange', remoteOnFullscreenChange);
 function remoteFullscreen(){
   const w = $('remoteWrap');
   if(!w) return;
@@ -412,7 +548,7 @@ function remoteSyncModeUi(){
   };
   setModeBtn($('remoteStartBtn'), !watch);
   setModeBtn($('remoteWatchBtn'), watch);
-  const ccModeBtns = document.querySelectorAll('#remoteCc [data-mode]');
+  const ccModeBtns = paneQueryAll('#remoteCc [data-mode]');
   if(ccModeBtns && ccModeBtns.length){
     ccModeBtns.forEach(el => setModeBtn(el, el.dataset.mode === 'watch' ? watch : !watch));
   }else{
@@ -482,6 +618,9 @@ function remoteSetMode(mode){
   if(prev === next){
     remoteMode = next;
     if(remote) remote.mode = next;
+    // 意图未变但服务端尚未确认（fail-closed 未确认 control）：允许重发
+    // 确认请求，否则一次丢失/失败的确认会让输入永远放不开。
+    if(remote && remoteModeUnconfirmed()) remoteRequestServerMode(remote, next);
     remoteSyncCcUi();
     return;
   }
@@ -507,7 +646,7 @@ function remoteSetMode(mode){
   // instantly; confirmation/refusal/failure handled in one request.
   if(remote) remoteRequestServerMode(remote, next);
   remoteSyncCcUi();
-  if(typeof window.remoteSyncMobileUi === 'function') window.remoteSyncMobileUi();
+  if(typeof paneSyncMobileUi === 'function') paneSyncMobileUi();
   if(remote){
     remoteHudUpdate();
     if(remote.noticeCode !== 'secure_desktop' && remote.noticeCode !== 'display_asleep'){
@@ -531,15 +670,15 @@ function remoteSyncCcUi(){
   }
   const ab = $('ccAutoQosBtn');
   if(ab) ab.classList.toggle('active', isAuto);
-  document.querySelectorAll('#remoteCc [data-q]').forEach(el=>
+  paneQueryAll('#remoteCc [data-q]').forEach(el=>
     el.classList.toggle('active', !isAuto && el.dataset.q === remotePrefs.quality));
-  document.querySelectorAll('#remoteCc [data-fps]').forEach(el=>
+  paneQueryAll('#remoteCc [data-fps]').forEach(el=>
     el.classList.toggle('active', parseInt(el.dataset.fps,10) === remotePrefs.fps));
-  document.querySelectorAll('#remoteCc [data-res]').forEach(el=>
+  paneQueryAll('#remoteCc [data-res]').forEach(el=>
     el.classList.toggle('active', parseInt(el.dataset.res,10) === remotePrefs.maxWidth));
-  document.querySelectorAll('#remoteCc [data-mouse]').forEach(el=>
+  paneQueryAll('#remoteCc [data-mouse]').forEach(el=>
     el.classList.toggle('active', el.dataset.mouse === remotePrefs.mouseMode));
-  document.querySelectorAll('#remoteCc [data-fit]').forEach(el=>
+  paneQueryAll('#remoteCc [data-fit]').forEach(el=>
     el.classList.toggle('active', el.dataset.fit === remotePrefs.fitMode));
   remoteApplyFitMode();
   const v = $('remoteVideo');
@@ -1124,8 +1263,8 @@ async function remoteUploadFile(file){
 (function(){
   const wrap = $('remoteWrap');
   if(!wrap) return;
-  wrap.addEventListener('dragover', e=>{ e.preventDefault(); });
-  wrap.addEventListener('drop', e=>{
+  paneAddListener(wrap, 'dragover', e=>{ e.preventDefault(); });
+  paneAddListener(wrap, 'drop', e=>{
     e.preventDefault();
     if(remoteInputBlocked()){ toast('观看模式禁止上传文件'); return; }
     const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
@@ -1156,7 +1295,7 @@ function remoteToggleAudio(){
   remoteRenderDiagUi();
 }
 function remotePlayAdpcm(msg){
-  if(!remoteAudioCtx || !remoteGain) return;
+  if(!paneFocused || !remoteAudioCtx || !remoteGain) return;
   const bin = atob(msg.d || '');
   const n = msg.n || (bin.length * 2);
   let pred = msg.p || 0, idx = msg.i || 0;
@@ -1614,7 +1753,7 @@ function remoteApplyServerMode(cur, mode, version){
   if(hasVersion && version <= (cur.modeVersion ?? -1)) return false;
   const syncUi = ()=>{
     remoteSyncCcUi();
-    if(typeof window.remoteSyncMobileUi === 'function') window.remoteSyncMobileUi();
+    if(typeof paneSyncMobileUi === 'function') paneSyncMobileUi();
   };
   const failClosed = (forceWatchMode)=>{
     const wasConfirmed = cur.modeConfirmed !== false;
@@ -1663,8 +1802,10 @@ function remoteApplyServerMode(cur, mode, version){
     const w = $('remoteWrap');
     if(w && remoteIsFullscreen()) remoteLockKeys();
   }
-  if(prevMode !== mode || wasUnconfirmed)
+  if(prevMode !== mode || wasUnconfirmed){
     remoteStatus(remoteConnectedStatusText(cur));
+    paneEmit('mode-changed', {mode: mode, modeVersion: version, host: cur.host || paneHost || ''});
+  }
   return true;
 }
 // (Re)negotiate WHEP playback only. The control session (session_id,
@@ -1723,7 +1864,7 @@ async function remoteConnectWhep(reason){
     remoteMarkFrame();
     const wasFailing = (remote.failCount || 0) > 0;
     remote.failSince = 0; remote.failCount = 0; remote.lastWhepError = null;
-    if(wasFailing) toast('画面已恢复');
+    if(wasFailing){ toast('画面已恢复'); paneEmit('recovered', {via: 'whep', host: paneHost || ''}); }
     remote.noticeCode = null; remote.noticeAt = 0; remote.noticeFrames = 0;
     remoteStatus(remoteConnectedStatusText(remote));
   }catch(e){
@@ -1755,7 +1896,7 @@ async function remoteConnectWhep(reason){
 // Debounced reconnect with cooldown so a flapping stream cannot spin
 // a tight reconnect loop.
 function remoteReconnectSoon(reason, force){
-  if(!remote || remote.reconnecting || remote.p2pActive) return;
+  if(paneDestroyed || !remote || remote.reconnecting || remote.p2pActive) return;
   const wait = force ? 0 :
     Math.max(0, 3000 - (Date.now()-(remote.lastReconnect||0)));
   const cur = remote, gen = cur.gen;
@@ -2003,8 +2144,9 @@ function remoteEncoderTxt(enc){
   return enc;
 }
 async function remoteStart(mode = 'control', opts = {}){
+  if(paneDestroyed) return; // destroyed pane must not revive
   const targetMode = (mode === 'watch') ? 'watch' : 'control';
-  const host = $('remoteHost').value;
+  const host = (opts && opts.host) || ($('remoteHost') ? $('remoteHost').value : '') || paneHost || '';
   if(!host){ toast('先选一台电脑'); return; }
   if(!(opts && opts.force) && remote && remote.host === host){
     if(remoteGetMode() === targetMode){
@@ -2014,14 +2156,25 @@ async function remoteStart(mode = 'control', opts = {}){
     remoteSetMode(targetMode);
     return;
   }
+  // Same-host guard at connect time, not only at manager.add(): the
+  // host may have been empty at add() and chosen later, or changed to
+  // a host another pane already claims. Reject before touching this
+  // pane's existing session or host intent, and never create a session.
+  // Restarting this pane's own live session on the same host is exempt.
+  if(!(remote && remote.host === host) && paneDuplicateHost(host)){
+    toast('这台电脑已在另一个窗格打开，不能重复连接');
+    remoteStatus('连接被拒绝：这台电脑已在另一个窗格打开（同 host 不允许双开）');
+    throw paneDuplicateHostError(host);
+  }
+  paneHost = host;
   const attempt = ++remoteStartSeq;
-  const isStale = () => attempt !== remoteStartSeq;
+  const isStale = () => paneDestroyed || attempt !== remoteStartSeq;
   await remoteStop(true, {keepAttempt: true});
   if(isStale()) return;
   remoteStarting = true;
   remoteMode = targetMode;
   remoteSyncCcUi();
-  if(typeof window.remoteSyncMobileUi === 'function') window.remoteSyncMobileUi();
+  if(typeof paneSyncMobileUi === 'function') paneSyncMobileUi();
   remoteStatus(targetMode === 'watch'
     ? '正在以观看模式连接电脑…（如需更新组件会显示下载进度）'
     : '正在让电脑开始推流…（如需更新组件会显示下载进度）');
@@ -2032,7 +2185,7 @@ async function remoteStart(mode = 'control', opts = {}){
     if(startDone || isStale()){ clearInterval(progTimer); return; }
     try{
       const p = await api('/admin/api/remote/progress', {host});
-      if(startDone || isStale() || !p || !p.phase || p.phase==='idle') return;
+      if(startDone || isStale() || paneDestroyed || !p || !p.phase || p.phase==='idle') return;
       const ver = p.version ? ' v'+p.version : '';
       const fn = p.file || '推流组件';
       if(p.phase==='downloading'){
@@ -2068,7 +2221,7 @@ async function remoteStart(mode = 'control', opts = {}){
     }
     remoteMode = targetMode;
     remoteSyncCcUi();
-    if(typeof window.remoteSyncMobileUi === 'function') window.remoteSyncMobileUi();
+    if(typeof paneSyncMobileUi === 'function') paneSyncMobileUi();
     return;
   }
   finally{
@@ -2116,11 +2269,22 @@ async function remoteStart(mode = 'control', opts = {}){
                p2pConnectTimer:null, statusFailCount:0,
                statusTimer:null, stallTimer:null, reconnectTimer:null};
   remote = cur;
+  paneEmit('connected', {host: host, sessionId: s.session_id, mode: cur.mode});
   remoteApplyServerMode(cur, s && s.mode, s && s.mode_version);
   remoteSyncCcUi();
-  if(typeof window.remoteSyncMobileUi === 'function') window.remoteSyncMobileUi();
+  if(typeof paneSyncMobileUi === 'function') paneSyncMobileUi();
   await remoteConnectWhep('');
-  if(isStale() || remote !== cur) return;
+  if(isStale() || paneDestroyed || remote !== cur){
+    // Destroyed (or superseded) while WHEP was connecting: do not arm
+    // timers/input for a dead pane. If this session is somehow still
+    // the live one, stop it server-side instead of leaving it behind.
+    if(paneDestroyed && remote === cur){
+      remote = null;
+      if(cur.session_id)
+        api('/admin/api/remote/stop', {session_id: cur.session_id}).catch(()=>{});
+    }
+    return;
+  }
   remoteTryP2p();
   const v = $('remoteVideo');
   if(v) v.focus();
@@ -2201,6 +2365,8 @@ async function remoteStart(mode = 'control', opts = {}){
 // 防重复：同一会话同时只允许一个重连定时器/一次协商；代次校验让旧
 // 会话、旧 peer 的迟到回调全部失效，防旧会话复活。
 function remoteScheduleP2pReconnect(cur, reason){
+  if(paneDestroyed) return;
+  paneEmit('reconnecting', {reason: String(reason || '')});
   if(!cur || remote !== cur) return;
   if(cur.p2pReconnectTimer || cur.p2pConnecting || cur.iceRestarting) return;
   // 从未连上过直连（多半是网络不支持 UDP）：只重试几次，别无限 churn；
@@ -2224,7 +2390,7 @@ function remoteScheduleP2pReconnect(cur, reason){
 }
 // 设备重新上线等明确信号时，跳过退避立即恢复。
 function remoteKickReconnect(cur){
-  if(!cur || remote !== cur) return;
+  if(paneDestroyed || !cur || remote !== cur) return;
   clearTimeout(cur.p2pReconnectTimer); cur.p2pReconnectTimer = null;
   cur.p2pReconnectGen = (cur.p2pReconnectGen || 0) + 1;
   cur.p2pAttempt = 0;
@@ -2288,7 +2454,7 @@ async function remoteIceRestartP2p(cur, pc){
       remoteVideoMetrics(cur);
       remoteRestoreSessionState(cur);
       try{ cur.p2pDc.send(JSON.stringify({type:'force_idr'})); }catch(_){}
-      if(cur.p2pRecovering){ cur.p2pRecovering = false; toast('直连已恢复'); }
+      if(cur.p2pRecovering){ cur.p2pRecovering = false; toast('直连已恢复'); paneEmit('recovered', {via: 'p2p', host: cur.host || paneHost || ''}); }
       remoteHudUpdate();
       remoteStatus(remoteConnectedStatusText(cur));
       return true;
@@ -2300,7 +2466,7 @@ async function remoteIceRestartP2p(cur, pc){
     cur.iceRestarting = false;
   }
 }
-async function remoteTryP2p(){
+let remoteTryP2p = async function remoteTryP2p(){
   const cur = remote;
   if(!cur || !cur.real_w || !cur.real_h) return;
   if(cur.p2pConnecting) return; // 防重复协商
@@ -2349,7 +2515,7 @@ async function remoteTryP2p(){
         remoteVideoMetrics(cur);
         remoteRestoreSessionState(cur);
         try{ dc.send(JSON.stringify({type:'force_idr'})); }catch(_){}
-        if(cur.p2pRecovering){ cur.p2pRecovering = false; toast('直连已恢复'); }
+        if(cur.p2pRecovering){ cur.p2pRecovering = false; toast('直连已恢复'); paneEmit('recovered', {via: 'p2p', host: cur.host || paneHost || ''}); }
         clearInterval(cur.pingTimer);
         const sendPing = ()=>{
           if(!remote || remote.gen !== gen || !cur.p2pActive ||
@@ -2665,6 +2831,7 @@ function remoteReleaseActiveInputs(opts = {}){
   if(unlockKeys) remoteUnlockKeys();
 }
 async function remoteStop(notify=true, opts = {}){
+  if(remote) paneEmit('disconnected', {host: remote.host || paneHost || ''});
   if(!opts || !opts.keepAttempt) remoteStartSeq++;
   const wasStarting = remoteStarting;
   if(!opts || !opts.keepAttempt) remoteStarting = false;
@@ -2673,7 +2840,7 @@ async function remoteStop(notify=true, opts = {}){
     remoteUnlockKeys();
     remoteMode = 'control';
     remoteSyncCcUi();
-    if(typeof window.remoteSyncMobileUi === 'function') window.remoteSyncMobileUi();
+    if(typeof paneSyncMobileUi === 'function') paneSyncMobileUi();
     if(notify && wasStarting && (!opts || !opts.keepAttempt)) remoteStatus('已断开');
     return;
   }
@@ -2709,14 +2876,14 @@ async function remoteStop(notify=true, opts = {}){
   remote = null;
   remoteMode = 'control';
   remoteSyncCcUi();
-  if(typeof window.remoteSyncMobileUi === 'function') window.remoteSyncMobileUi();
+  if(typeof paneSyncMobileUi === 'function') paneSyncMobileUi();
   if(notify){
     try{ await api('/admin/api/remote/stop', {session_id:sid}); }catch(e){}
     remoteStatus('已断开');
   }
 }
-function remoteQueue(ev){
-  if(!remote || remoteInputBlocked()) return;
+let remoteQueue = function remoteQueue(ev){
+  if(paneDestroyed || !paneFocused || !remote || remoteInputBlocked()) return;
   // Coalesce moves only (keep latest); down/up/wheel/keys are never
   // merged or delayed -- flush them immediately so clicks land.
   if(ev.type==='move' && remote.queue.length &&
@@ -2824,7 +2991,7 @@ function remoteApplyView(){
       badge.id = 'remoteZoomBadge';
       badge.type = 'button';
       badge.title = '点击还原画面缩放';
-      badge.addEventListener('click', ev=>{ ev.stopPropagation(); remoteResetView(); });
+      paneAddListener(badge, 'click', ev=>{ ev.stopPropagation(); remoteResetView(); });
       w.appendChild(badge);
     }
     badge.textContent = Math.round(remoteView.scale * 100) + '% · 还原';
@@ -2865,26 +3032,51 @@ function remoteNorm(e){
   return remoteNormFromRect(e.clientX, e.clientY, v.getBoundingClientRect(), v.videoWidth, v.videoHeight, fit);
 }
 (function(){
-  const rh = document.getElementById('remoteHost');
+  const rh = paneById('remoteHost');
   if(rh){
-    rh.addEventListener('change', ()=>{
+    paneAddListener(rh, 'change', ()=>{
       remoteTcc = {screen: null, ax: null};
       remoteSyncCcUi();
     });
     if(typeof MutationObserver !== 'undefined'){
-      new MutationObserver(()=>remoteSyncCcUi()).observe(rh, {childList: true});
+      const mo = new MutationObserver(()=>remoteSyncCcUi());
+      mo.observe(rh, {childList: true});
+      paneObservers.push(mo);
     }
   }
-  const v = document.getElementById('remoteVideo');
+  const v = paneById('remoteVideo');
   if(!v) return;
-  v.addEventListener('loadedmetadata', ()=>{ remoteApplyFitMode(); remoteHudUpdate(); });
-  v.addEventListener('resize', ()=>{ remoteApplyFitMode(); remoteHudUpdate(); });
-  window.addEventListener('resize', ()=>{ if(remotePrefs.fitMode === 'none') remoteApplyFitMode(); });
+  paneAddListener(v, 'loadedmetadata', ()=>{ remoteApplyFitMode(); remoteHudUpdate(); });
+  paneAddListener(v, 'resize', ()=>{ remoteApplyFitMode(); remoteHudUpdate(); });
+  paneAddListener(window, 'resize', ()=>{ if(remotePrefs.fitMode === 'none') remoteApplyFitMode(); });
   let lastMove = 0;
   let lastTouchAt = 0;
+  // mouseup pairing the focus-claim mousedown, keyed by button: only
+  // that button's mouseup is swallowed, other buttons flow normally.
+  // Entries expire so a lost mouseup cannot swallow a later legit one.
+  const mouseFocusSwallow = new Map(); // button -> expiry timer
+  const MOUSE_FOCUS_SWALLOW_MS = 3000;
+  function mouseSwallowArm(button){
+    const old = mouseFocusSwallow.get(button);
+    if(old) clearTimeout(old);
+    mouseFocusSwallow.set(button, setTimeout(()=>{
+      mouseFocusSwallow.delete(button);
+    }, MOUSE_FOCUS_SWALLOW_MS));
+  }
+  function mouseSwallowTake(button){
+    if(!mouseFocusSwallow.has(button)) return false;
+    clearTimeout(mouseFocusSwallow.get(button));
+    mouseFocusSwallow.delete(button);
+    return true;
+  }
+  paneDestroyHooks.push(()=>{
+    for(const t of mouseFocusSwallow.values()) clearTimeout(t);
+    mouseFocusSwallow.clear();
+  });
+  let touchFocusSwallow = false; // rest of the focus-claim touch gesture
   const isSyntheticMouse = () => (performance.now() - lastTouchAt) < 500;
-  v.addEventListener('mousemove', e=>{
-    if(!remote || remoteInputBlocked() || isSyntheticMouse()) return;
+  paneAddListener(v, 'mousemove', e=>{
+    if(!paneFocused || !remote || remoteInputBlocked() || isSyntheticMouse()) return;
     const now = performance.now();
     if(now-lastMove < 16) return; lastMove = now;
     const pt = remoteNorm(e);
@@ -2893,8 +3085,13 @@ function remoteNorm(e){
     }
     remoteQueue({type:'move', ...pt});
   });
-  v.addEventListener('mousedown', e=>{
-    if(!remote || remoteInputBlocked() || isSyntheticMouse()) return;
+  paneAddListener(v, 'mousedown', e=>{
+    if(isSyntheticMouse()) return;
+    if(paneClaimFocusFromPointer()){
+      mouseSwallowArm(['left','middle','right'][e.button] || 'left');
+      e.preventDefault(); return;
+    }
+    if(!remote || remoteInputBlocked()) return;
     v.focus(); e.preventDefault();
     const button = ['left','middle','right'][e.button] || 'left';
     const pt = remoteNorm(e);
@@ -2902,13 +3099,14 @@ function remoteNorm(e){
     remote.heldButtons.set(button, pt);
     remoteQueue({type:'down', button, ...pt});
   });
-  window.addEventListener('mouseup', e=>{
-    if(!remote || remoteInputBlocked() || isSyntheticMouse()) return;
+  paneAddListener(window, 'mouseup', e=>{
     const button = ['left','middle','right'][e.button] || 'left';
+    if(mouseSwallowTake(button)) return;
+    if(!paneFocused || !remote || remoteInputBlocked() || isSyntheticMouse()) return;
     if(remote.heldButtons) remote.heldButtons.delete(button);
     remoteQueue({type:'up', button, ...remoteNorm(e)});
   });
-  v.addEventListener('contextmenu', e=>e.preventDefault());
+  paneAddListener(v, 'contextmenu', e=>e.preventDefault());
 
   // Touch gesture mapping for mobile browsers:
   // - Single tap -> left click
@@ -2952,8 +3150,13 @@ function remoteNorm(e){
   function touchMid(t1, t2){
     return {clientX: (t1.clientX + t2.clientX) / 2, clientY: (t1.clientY + t2.clientY) / 2};
   }
-  v.addEventListener('touchstart', e=>{
+  paneAddListener(v, 'touchstart', e=>{
     lastTouchAt = performance.now();
+    if(paneClaimFocusFromPointer()){
+      touchFocusSwallow = true;
+      clearLongPress(); touchState.mode = 'idle';
+      e.preventDefault(); return;
+    }
     if(!remote) return;
     const ts = e.touches;
     if(remoteInputBlocked()){
@@ -3010,8 +3213,9 @@ function remoteNorm(e){
       touchState.midY = mid.clientY;
     }
   }, {passive:false});
-  v.addEventListener('touchmove', e=>{
+  paneAddListener(v, 'touchmove', e=>{
     lastTouchAt = performance.now();
+    if(touchFocusSwallow || !paneFocused){ e.preventDefault(); return; }
     if(!remote) return;
     const ts = e.touches;
     if(remoteInputBlocked()){
@@ -3102,6 +3306,11 @@ function remoteNorm(e){
   }, {passive:false});
   function handleTouchEnd(e){
     lastTouchAt = performance.now();
+    if(touchFocusSwallow){
+      if(!e.touches || e.touches.length === 0) touchFocusSwallow = false;
+      clearLongPress(); touchState.mode = 'idle'; e.preventDefault(); return;
+    }
+    if(!paneFocused){ clearLongPress(); touchState.mode = 'idle'; return; }
     if(!remote){ clearLongPress(); touchState.mode = 'idle'; return; }
     const remaining = e.touches ? e.touches.length : 0;
     if(remoteInputBlocked()){
@@ -3134,26 +3343,28 @@ function remoteNorm(e){
     }
     touchState.mode = 'idle';
   }
-  v.addEventListener('touchend', handleTouchEnd, {passive:false});
-  v.addEventListener('touchcancel', handleTouchEnd, {passive:false});
-  v.addEventListener('wheel', e=>{
-    if(!remote || remoteInputBlocked()) return;
+  paneAddListener(v, 'touchend', handleTouchEnd, {passive:false});
+  paneAddListener(v, 'touchcancel', handleTouchEnd, {passive:false});
+  paneAddListener(v, 'wheel', e=>{
+    // Wheel over an unfocused pane is dropped (no focus steal, no remote
+    // input); click the pane first, then wheel goes to the focused pane.
+    if(!paneFocused || !remote || remoteInputBlocked()) return;
     e.preventDefault();
     const mult = e.deltaMode === 1 ? 32 : (e.deltaMode === 2 ? 320 : 1);
     remoteQueue({type:'wheel', delta_y: Math.round(-e.deltaY * mult),
       delta_x: Math.round(e.deltaX * mult), ...remoteNorm(e)});
   }, {passive:false});
-  const ime = document.getElementById('remoteIme');
+  const ime = paneById('remoteIme');
   if(ime){
-    ime.addEventListener('compositionstart', ()=>{ ime.composing = true; });
-    ime.addEventListener('compositionend', e=>{
+    paneAddListener(ime, 'compositionstart', ()=>{ ime.composing = true; });
+    paneAddListener(ime, 'compositionend', e=>{
       ime.composing = false;
-      if(remote && !remoteInputBlocked() && e.data) remoteQueue({type:'text', text:e.data});
+      if(paneFocused && remote && !remoteInputBlocked() && e.data) remoteQueue({type:'text', text:e.data});
       ime.value = '';
     });
-    ime.addEventListener('input', ()=>{
+    paneAddListener(ime, 'input', ()=>{
       // Non-composition text (only when user explicitly focuses ime).
-      if(remote && !remoteInputBlocked() && ime.value && !ime.composing){
+      if(paneFocused && remote && !remoteInputBlocked() && ime.value && !ime.composing){
         remoteQueue({type:'text', text:ime.value}); ime.value='';
       }
     });
@@ -3190,15 +3401,15 @@ function remoteNorm(e){
   const inField = el => el && (el.tagName==='INPUT' ||
     el.tagName==='TEXTAREA' || el.tagName==='SELECT' ||
     el.isContentEditable);
-  window.addEventListener('blur', ()=>remoteReleaseHeldKeys());
-  document.addEventListener('visibilitychange', ()=>{
+  paneAddListener(window, 'blur', ()=>remoteReleaseHeldKeys());
+  paneAddListener(document, 'visibilitychange', ()=>{
     if(document.hidden) remoteReleaseHeldKeys();
   });
   // Capture phase on window: intercept physical keys before browser/local IME
   // shortcuts (Ctrl+V, Ctrl+W, Space, etc.) and forward scancode-equivalent
   // key_down/key_up so the remote PC's own IME and shortcuts handle them.
-  window.addEventListener('keydown', e=>{
-    if(!remote || remoteInputBlocked()) return;
+  paneAddListener(window, 'keydown', e=>{
+    if(!paneFocused || !remote || remoteInputBlocked()) return;
     const ae = document.activeElement;
     if(inField(ae) && ae !== ime) return;
     const key = remoteKeyName(e);
@@ -3209,8 +3420,8 @@ function remoteNorm(e){
     remote.heldKeys.add(key);
     remoteQueue({type:'key_down', key});
   }, true);
-  window.addEventListener('keyup', e=>{
-    if(!remote || remoteInputBlocked()) return;
+  paneAddListener(window, 'keyup', e=>{
+    if(!paneFocused || !remote || remoteInputBlocked()) return;
     const ae = document.activeElement;
     if(inField(ae) && ae !== ime) return;
     const key = remoteKeyName(e);
@@ -3268,7 +3479,7 @@ function remoteEnsureKbUi(){
     fab.id = 'remoteKbFab';
     fab.type = 'button';
     fab.textContent = '⌨ 键盘';
-    fab.addEventListener('click', ev=>{ ev.stopPropagation(); remoteToggleKeyboard(); });
+    paneAddListener(fab, 'click', ev=>{ ev.stopPropagation(); remoteToggleKeyboard(); });
     w.appendChild(fab);
   }
   if(fab) fab.classList.toggle('hidden', !allowInput);
@@ -3284,22 +3495,22 @@ function remoteEnsureKbUi(){
       '<button type="button" id="remoteKbBsBtn">退格</button>' +
       '<button type="button" id="remoteKbEnterBtn">回车</button>' +
       '<button type="button" id="remoteKbCloseBtn">收起</button>';
-    bar.addEventListener('touchstart', ev=>ev.stopPropagation(), {passive:true});
-    bar.addEventListener('mousedown', ev=>ev.stopPropagation());
-    bar.addEventListener('click', ev=>ev.stopPropagation());
+    paneAddListener(bar, 'touchstart', ev=>ev.stopPropagation(), {passive:true});
+    paneAddListener(bar, 'mousedown', ev=>ev.stopPropagation());
+    paneAddListener(bar, 'click', ev=>ev.stopPropagation());
     w.appendChild(bar);
 
     const inp = $('remoteMobileKbInput');
     if(inp){
       inp.composing = false;
-      inp.addEventListener('compositionstart', ()=>{ inp.composing = true; });
-      inp.addEventListener('compositionend', e=>{
+      paneAddListener(inp, 'compositionstart', ()=>{ inp.composing = true; });
+      paneAddListener(inp, 'compositionend', e=>{
         inp.composing = false;
         const text = e.data || inp.value || '';
         if(remote && !remoteInputBlocked() && text) remoteQueue({type:'text', text});
         inp.value = '';
       });
-      inp.addEventListener('input', e=>{
+      paneAddListener(inp, 'input', e=>{
         if(!remote || remoteInputBlocked() || inp.composing || (e && e.isComposing)) return;
         const it = (e && e.inputType) || '';
         if(it === 'deleteContentBackward'){
@@ -3317,7 +3528,7 @@ function remoteEnsureKbUi(){
           inp.value = '';
         }
       });
-      inp.addEventListener('keydown', e=>{
+      paneAddListener(inp, 'keydown', e=>{
         if(!remote || remoteInputBlocked() || inp.composing || e.isComposing) return;
         if(e.key === 'Backspace' && !inp.value){
           e.preventDefault();
@@ -3336,13 +3547,13 @@ function remoteEnsureKbUi(){
       });
     }
     const bs = $('remoteKbBsBtn');
-    if(bs) bs.addEventListener('click', ()=>{
+    if(bs) paneAddListener(bs, 'click', ()=>{
       if(remoteInputBlocked()) return;
       remoteSendKeyTap('Backspace');
       const i = $('remoteMobileKbInput'); if(i) i.focus();
     });
     const en = $('remoteKbEnterBtn');
-    if(en) en.addEventListener('click', ()=>{
+    if(en) paneAddListener(en, 'click', ()=>{
       if(remoteInputBlocked()) return;
       const i = $('remoteMobileKbInput');
       if(remote && i && i.value){ remoteQueue({type:'text', text: i.value}); i.value = ''; }
@@ -3350,7 +3561,7 @@ function remoteEnsureKbUi(){
       if(i) i.focus();
     });
     const cl = $('remoteKbCloseBtn');
-    if(cl) cl.addEventListener('click', ()=>remoteCloseKeyboard());
+    if(cl) paneAddListener(cl, 'click', ()=>remoteCloseKeyboard());
   }
   return bar;
 }
@@ -3514,26 +3725,26 @@ function remoteEnsureFloatMouse(){
     const chip = fm.querySelector('.fm-chip');
     const head = fm.querySelector('.fm-head');
     const stopAll = ev=>{ ev.stopPropagation(); };
-    fm.addEventListener('touchstart', stopAll, {passive:false});
-    fm.addEventListener('touchmove', stopAll, {passive:false});
-    fm.addEventListener('touchend', stopAll, {passive:false});
-    fm.addEventListener('mousedown', stopAll);
-    fm.addEventListener('click', stopAll);
+    paneAddListener(fm, 'touchstart', stopAll, {passive:false});
+    paneAddListener(fm, 'touchmove', stopAll, {passive:false});
+    paneAddListener(fm, 'touchend', stopAll, {passive:false});
+    paneAddListener(fm, 'mousedown', stopAll);
+    paneAddListener(fm, 'click', stopAll);
 
     if(chip){
-      chip.addEventListener('touchstart', ev=>{
+      paneAddListener(chip, 'touchstart', ev=>{
         ev.preventDefault(); ev.stopPropagation();
         if(ev.touches && ev.touches[0]) startDrag(ev.touches[0].clientX, ev.touches[0].clientY);
       }, {passive:false});
-      chip.addEventListener('touchmove', ev=>{
+      paneAddListener(chip, 'touchmove', ev=>{
         ev.preventDefault(); ev.stopPropagation();
         if(ev.touches && ev.touches[0]) moveDrag(ev.touches[0].clientX, ev.touches[0].clientY);
       }, {passive:false});
-      chip.addEventListener('touchend', ev=>{
+      paneAddListener(chip, 'touchend', ev=>{
         ev.preventDefault(); ev.stopPropagation();
         endDrag(true);
       }, {passive:false});
-      chip.addEventListener('click', ev=>{
+      paneAddListener(chip, 'click', ev=>{
         ev.stopPropagation();
         if(!remoteFloatState.expanded){
           remoteFloatState.expanded = true;
@@ -3543,22 +3754,22 @@ function remoteEnsureFloatMouse(){
       });
     }
     if(head){
-      head.addEventListener('touchstart', ev=>{
+      paneAddListener(head, 'touchstart', ev=>{
         if(ev.target && ev.target.classList && ev.target.classList.contains('fm-close')) return;
         ev.preventDefault(); ev.stopPropagation();
         if(ev.touches && ev.touches[0]) startDrag(ev.touches[0].clientX, ev.touches[0].clientY);
       }, {passive:false});
-      head.addEventListener('touchmove', ev=>{
+      paneAddListener(head, 'touchmove', ev=>{
         ev.preventDefault(); ev.stopPropagation();
         if(ev.touches && ev.touches[0]) moveDrag(ev.touches[0].clientX, ev.touches[0].clientY);
       }, {passive:false});
-      head.addEventListener('touchend', ev=>{
+      paneAddListener(head, 'touchend', ev=>{
         ev.stopPropagation();
         endDrag(false);
       }, {passive:false});
     }
     const closeBtn = fm.querySelector('.fm-close');
-    if(closeBtn) closeBtn.addEventListener('click', ev=>{
+    if(closeBtn) paneAddListener(closeBtn, 'click', ev=>{
       ev.stopPropagation();
       remoteFloatState.expanded = false;
       fm.classList.remove('expanded');
@@ -3567,7 +3778,7 @@ function remoteEnsureFloatMouse(){
     const bindBtn = (sel, fn)=>{
       const el = fm.querySelector(sel);
       if(!el) return;
-      el.addEventListener('click', ev=>{ ev.stopPropagation(); fn(); });
+      paneAddListener(el, 'click', ev=>{ ev.stopPropagation(); fn(); });
     };
     bindBtn('.fm-left', ()=>remoteSendFloatAction('click', {button:'left'}));
     bindBtn('.fm-right', ()=>remoteSendFloatAction('click', {button:'right'}));
@@ -3804,7 +4015,7 @@ function remoteBindDraggableOverlay(el, getLayout, saveKey, onTap, onAfterMove){
     }
   };
 
-  el.addEventListener('mousedown', ev=>{
+  paneAddListener(el, 'mousedown', ev=>{
     stopBubble(ev);
     if(ev.button !== undefined && ev.button !== 0) return;
     if(ev.preventDefault) ev.preventDefault();
@@ -3816,29 +4027,29 @@ function remoteBindDraggableOverlay(el, getLayout, saveKey, onTap, onAfterMove){
       window.removeEventListener('mouseup', onWinUp);
       end(false);
     };
-    window.addEventListener('mousemove', onWinMove);
-    window.addEventListener('mouseup', onWinUp);
+    paneAddListener(window, 'mousemove', onWinMove);
+    paneAddListener(window, 'mouseup', onWinUp);
   });
-  el.addEventListener('touchstart', ev=>{
+  paneAddListener(el, 'touchstart', ev=>{
     stopBubble(ev);
     if(ev.preventDefault) ev.preventDefault();
     if(ev.touches && ev.touches[0]) start(ev.touches[0].clientX, ev.touches[0].clientY);
   }, {passive: false});
-  el.addEventListener('touchmove', ev=>{
+  paneAddListener(el, 'touchmove', ev=>{
     stopBubble(ev);
     if(ev.preventDefault) ev.preventDefault();
     if(ev.touches && ev.touches[0]) move(ev.touches[0].clientX, ev.touches[0].clientY);
   }, {passive: false});
-  el.addEventListener('touchend', ev=>{
+  paneAddListener(el, 'touchend', ev=>{
     stopBubble(ev);
     if(ev.preventDefault) ev.preventDefault();
     end(true);
   }, {passive: false});
-  el.addEventListener('touchcancel', ev=>{
+  paneAddListener(el, 'touchcancel', ev=>{
     stopBubble(ev);
     end(false);
   }, {passive: false});
-  el.addEventListener('click', ev=>{
+  paneAddListener(el, 'click', ev=>{
     stopBubble(ev);
     if(suppressClick){
       suppressClick = false;
@@ -4097,10 +4308,13 @@ function remoteEnsureDiagUi(){
       '<div class="diag-rows" id="ccDiagBody"></div>'+
     '</details>'+
     '<div class="cc-grid diag-actions">'+
-      '<button type="button" class="cc-btn" id="ccDiagCopyBtn" onclick="remoteCopyDiagSummary()">复制诊断摘要</button>'+
-      '<button type="button" class="cc-btn" id="ccDiagExportBtn" onclick="remoteExportDiagSummary()">导出 JSON</button>'+
+      '<button type="button" class="cc-btn" id="ccDiagCopyBtn">复制诊断摘要</button>'+
+      '<button type="button" class="cc-btn" id="ccDiagExportBtn">导出 JSON</button>'+
     '</div>';
   cc.appendChild(sec);
+  const copyBtn = $('ccDiagCopyBtn'), exportBtn = $('ccDiagExportBtn');
+  if(copyBtn) paneAddListener(copyBtn, 'click', ()=>remoteCopyDiagSummary());
+  if(exportBtn) paneAddListener(exportBtn, 'click', ()=>remoteExportDiagSummary());
   return sec;
 }
 function remoteRenderDiagUi(){
@@ -4212,10 +4426,10 @@ function remoteInitOverlays(){
 
 (function(){
   if(window.visualViewport && typeof window.visualViewport.addEventListener === 'function'){
-    window.visualViewport.addEventListener('resize', remoteAdjustForViewport);
-    window.visualViewport.addEventListener('scroll', remoteAdjustForViewport);
+    paneAddListener(window.visualViewport, 'resize', remoteAdjustForViewport);
+    paneAddListener(window.visualViewport, 'scroll', remoteAdjustForViewport);
   }
-  window.remoteSyncMobileUi = function remoteSyncMobileUi(){
+  paneSyncMobileUi = function remoteSyncMobileUi(){
     remoteEnsureKbUi();
     if(remoteIsMobileUi()){
       remoteEnsureFloatMouse();
@@ -4225,26 +4439,424 @@ function remoteInitOverlays(){
       remoteCloseKeyboard();
     }
   };
-  window.addEventListener('resize', ()=>{
-    window.remoteSyncMobileUi();
+  paneAddListener(window, 'resize', ()=>{
+    if(typeof paneSyncMobileUi === 'function') paneSyncMobileUi();
     remotePositionOverlays();
   });
-  window.addEventListener('orientationchange', ()=>{
-    window.remoteSyncMobileUi();
+  paneAddListener(window, 'orientationchange', ()=>{
+    if(typeof paneSyncMobileUi === 'function') paneSyncMobileUi();
     remotePositionOverlays();
   });
   if(typeof document !== 'undefined' && typeof document.addEventListener === 'function'){
-    document.addEventListener('fullscreenchange', ()=>{ remotePositionOverlays(); });
+    paneAddListener(document, 'fullscreenchange', ()=>{ remotePositionOverlays(); });
   }
   if(typeof window.matchMedia === 'function'){
     ['(pointer: coarse)', '(hover: none)'].forEach(q=>{
       const mq = window.matchMedia(q);
       if(mq && typeof mq.addEventListener === 'function'){
-        mq.addEventListener('change', ()=>window.remoteSyncMobileUi());
+        paneAddListener(mq, 'change', ()=>paneSyncMobileUi());
       }
     });
   }
-  window.remoteSyncMobileUi();
+  paneSyncMobileUi();
   remoteInitOverlays();
   remoteSetupUploadCancelButton();
+})();
+
+// ---- Pane public API (layout layer) ----
+function paneSetFocused(focused){
+  if(paneDestroyed) return;
+  const next = !!focused;
+  if(paneFocused === next) return;
+  paneFocused = next;
+  if(!paneFocused){
+    try{ remoteReleaseActiveInputs(); }catch(_){}
+    if(remoteGain) remoteGain.gain.value = 0;
+  }else if(remoteGain){
+    remoteGain.gain.value = (Number(($('ccAudioVol') || {}).value || 80)) / 100;
+  }
+  const v = $('remoteVideo');
+  if(v) v.muted = !paneFocused;
+  paneEmit('focus-changed', {focused: paneFocused});
+}
+const paneApi = {
+  id: paneId,
+  get root(){ return paneRoot; },
+  mount(root){
+    if(paneDestroyed) return paneApi;
+    if(root) paneRoot = root;
+    if(typeof paneSyncMobileUi === 'function') paneSyncMobileUi();
+    remoteInitOverlays();
+    remoteSetupUploadCancelButton();
+    return paneApi;
+  },
+  async destroy(){
+    if(paneDestroyed) return;
+    paneDestroyed = true;
+    paneFocused = false;
+    // Invalidate any in-flight remoteStart immediately: its late
+    // response must not assign `remote`, arm timers or send input,
+    // and the just-created server session gets stopped (see the
+    // isStale branch in remoteStart).
+    remoteStartSeq++;
+    remoteStarting = false;
+    paneDuplicateHostChecker = null;
+    for(const hook of paneDestroyHooks){ try{ hook(); }catch(_){} }
+    paneDestroyHooks.length = 0;
+    // Stop media tracks before remoteStop drops the stream references.
+    const streams = new Set();
+    try{
+      const v = $('remoteVideo');
+      if(v && v.srcObject) streams.add(v.srcObject);
+    }catch(_){}
+    if(remote){
+      if(remote.p2pStream) streams.add(remote.p2pStream);
+      if(remote.whepStream) streams.add(remote.whepStream);
+      clearTimeout(remote.reconnectTimer);
+      clearTimeout(remote.p2pReconnectTimer);
+    }
+    for(const stream of streams){
+      try{
+        const tracks = typeof stream.getTracks === 'function' ? stream.getTracks() : [];
+        for(const track of tracks){ try{ track.stop(); }catch(_){} }
+      }catch(_){}
+    }
+    try{ await remoteStop(true); }catch(_){}
+    for(const mo of paneObservers){ try{ mo.disconnect(); }catch(_){} }
+    paneObservers.length = 0;
+    paneRemoveListeners();
+    paneClearOnHandlers();
+    paneFocusRequester = null;
+    if(remoteAudioCtx && typeof remoteAudioCtx.close === 'function'){
+      try{ await remoteAudioCtx.close(); }catch(_){}
+    }
+    paneEmit('destroyed', {});
+  },
+  connect(host, mode){
+    if(paneDestroyed) return Promise.reject(new Error('remote pane destroyed: ' + paneId));
+    // Duplicate-host pre-check before mutating host intent, so a
+    // rejected connect leaves getHost()/the selector untouched.
+    const target = host || paneHost ||
+      (($('remoteHost') && $('remoteHost').value) || '');
+    if(target && !(remote && remote.host === target) &&
+       paneDuplicateHost(target)){
+      toast('这台电脑已在另一个窗格打开，不能重复连接');
+      remoteStatus('连接被拒绝：这台电脑已在另一个窗格打开（同 host 不允许双开）');
+      return Promise.reject(paneDuplicateHostError(target));
+    }
+    if(host){
+      paneHost = host;
+      const sel = $('remoteHost');
+      if(sel) sel.value = host;
+    }
+    return remoteStart(mode || 'control', {host: paneHost || undefined});
+  },
+  disconnect(){ return remoteStop(true); },
+  setFocused: paneSetFocused,
+  isFocused(){ return paneFocused; },
+  isDestroyed(){ return paneDestroyed; },
+  getHost(){
+    if(remote && remote.host) return remote.host;
+    if(paneHost) return paneHost;
+    const sel = $('remoteHost');
+    return (sel && sel.value) || '';
+  },
+  setFocusRequester(fn){ paneFocusRequester = (typeof fn === 'function') ? fn : null; },
+  setDuplicateHostChecker(fn){
+    paneDuplicateHostChecker = (typeof fn === 'function') ? fn : null;
+  },
+  setMode(mode){ return remoteSetMode(mode); },
+  getMode(){ return remoteGetMode(); },
+  isInputBlocked(){ return remoteInputBlocked(); },
+  getState(){
+    return {
+      id: paneId,
+      host: (remote && remote.host) || paneHost || '',
+      connected: !!remote,
+      sessionId: remote ? (remote.session_id || null) : null,
+      mode: remoteGetMode(),
+      modeConfirmed: remote ? remote.modeConfirmed !== false : false,
+      inputBlocked: remoteInputBlocked(),
+      focused: paneFocused,
+      reconnecting: !!(remote && (remote.reconnectTimer || remote.p2pRecovering)),
+    };
+  },
+  syncMobileUi(){ if(typeof paneSyncMobileUi === 'function') paneSyncMobileUi(); },
+  remoteIsWatchMode: remoteIsWatchMode,
+  remoteGetMode: remoteGetMode,
+  remoteModeUnconfirmed: remoteModeUnconfirmed,
+  remoteInputBlocked: remoteInputBlocked,
+  remoteConnectedStatusText: remoteConnectedStatusText,
+  remoteStatus: remoteStatus,
+  remoteFocusVideo: remoteFocusVideo,
+  remoteUpdateLockBadge: remoteUpdateLockBadge,
+  remoteLockKeys: remoteLockKeys,
+  remoteUnlockKeys: remoteUnlockKeys,
+  remoteIsFullscreen: remoteIsFullscreen,
+  remoteIsTouchDevice: remoteIsTouchDevice,
+  remoteIsMobileUi: remoteIsMobileUi,
+  remoteLockLandscape: remoteLockLandscape,
+  remoteUnlockLandscape: remoteUnlockLandscape,
+  remoteOnFullscreenChange: remoteOnFullscreenChange,
+  remoteFullscreen: remoteFullscreen,
+  remoteLoadMacModMap: remoteLoadMacModMap,
+  remoteSyncMacModUi: remoteSyncMacModUi,
+  remoteSendMacModMap: remoteSendMacModMap,
+  remoteUpdateMacModMap: remoteUpdateMacModMap,
+  remoteResetMacModMap: remoteResetMacModMap,
+  remoteComputePixelExactCss: remoteComputePixelExactCss,
+  remoteComputeDisplayScale: remoteComputeDisplayScale,
+  remoteApplyFitMode: remoteApplyFitMode,
+  remoteSyncModeUi: remoteSyncModeUi,
+  remoteRequestServerMode: remoteRequestServerMode,
+  remoteSetMode: remoteSetMode,
+  remoteSyncCcUi: remoteSyncCcUi,
+  remoteIsMacHost: remoteIsMacHost,
+  remoteRenderTccUi: remoteRenderTccUi,
+  remoteOpenMacTcc: remoteOpenMacTcc,
+  remoteRetryMacTcc: remoteRetryMacTcc,
+  remoteToggleCc: remoteToggleCc,
+  remoteApplyConfig: remoteApplyConfig,
+  remoteApplySavedPrefsOnConnect: remoteApplySavedPrefsOnConnect,
+  remoteSetAutoQos: remoteSetAutoQos,
+  remoteSetMaxWidth: remoteSetMaxWidth,
+  remoteSetQuality: remoteSetQuality,
+  remoteSetFps: remoteSetFps,
+  remoteSetMouseMode: remoteSetMouseMode,
+  remoteSetFit: remoteSetFit,
+  remoteForceIdr: remoteForceIdr,
+  remoteBulkChannel: remoteBulkChannel,
+  remotePackBulk: remotePackBulk,
+  remoteBulkReceive: remoteBulkReceive,
+  remoteBulkWritable: remoteBulkWritable,
+  remoteNextTransfer: remoteNextTransfer,
+  remoteBulkAction: remoteBulkAction,
+  remoteSetupSplit: remoteSetupSplit,
+  remoteSyncUploadCancelBtn: remoteSyncUploadCancelBtn,
+  remoteCancelUpload: remoteCancelUpload,
+  remoteSetupUploadCancelButton: remoteSetupUploadCancelButton,
+  remoteListFiles: remoteListFiles,
+  remoteRenderFileList: remoteRenderFileList,
+  remoteSaveDownloadedFile: remoteSaveDownloadedFile,
+  remoteUploadFile: remoteUploadFile,
+  remoteToggleAudio: remoteToggleAudio,
+  remotePlayAdpcm: remotePlayAdpcm,
+  remoteSyncPowerUi: remoteSyncPowerUi,
+  remoteTogglePowerSave: remoteTogglePowerSave,
+  remoteShowSyncedImg: remoteShowSyncedImg,
+  remoteCopySyncedImg: remoteCopySyncedImg,
+  remoteSendClipboardImage: remoteSendClipboardImage,
+  remoteRenderMonitors: remoteRenderMonitors,
+  remoteAction: remoteAction,
+  remoteSnapshot: remoteSnapshot,
+  remoteSendCombo: remoteSendCombo,
+  remoteReleaseAllMods: remoteReleaseAllMods,
+  remoteToggleHudFromCc: remoteToggleHudFromCc,
+  remoteSyncPrivacyUi: remoteSyncPrivacyUi,
+  remoteTogglePrivacy: remoteTogglePrivacy,
+  remoteSendClipboard: remoteSendClipboard,
+  remotePasteLocalClipboard: remotePasteLocalClipboard,
+  remoteHudVisible: remoteHudVisible,
+  remoteHudUpdate: remoteHudUpdate,
+  remoteTierTxt: remoteTierTxt,
+  remoteBackoffDelay: remoteBackoffDelay,
+  remotePlainReason: remotePlainReason,
+  remoteSnapshotSession: remoteSnapshotSession,
+  remoteRestoreSessionState: remoteRestoreSessionState,
+  remoteApplyServerMode: remoteApplyServerMode,
+  remoteConnectWhep: remoteConnectWhep,
+  remoteReconnectSoon: remoteReconnectSoon,
+  remoteMarkFrame: remoteMarkFrame,
+  remoteWatchVideoFrames: remoteWatchVideoFrames,
+  remoteClearSecureNotice: remoteClearSecureNotice,
+  remoteWatchStall: remoteWatchStall,
+  remoteVideoMetrics: remoteVideoMetrics,
+  remoteInboundVideo: remoteInboundVideo,
+  remoteCounterDelta: remoteCounterDelta,
+  remoteVideoSample: remoteVideoSample,
+  remoteFeedback: remoteFeedback,
+  remoteCheckLag: remoteCheckLag,
+  remoteEncoderTxt: remoteEncoderTxt,
+  remoteStart: remoteStart,
+  remoteScheduleP2pReconnect: remoteScheduleP2pReconnect,
+  remoteKickReconnect: remoteKickReconnect,
+  remoteIceRestartP2p: remoteIceRestartP2p,
+  get remoteTryP2p(){ return remoteTryP2p; }, set remoteTryP2p(v){ remoteTryP2p = v; },
+  remoteReleaseHeldKeys: remoteReleaseHeldKeys,
+  remoteReleaseActiveInputs: remoteReleaseActiveInputs,
+  remoteStop: remoteStop,
+  get remoteQueue(){ return remoteQueue; }, set remoteQueue(v){ remoteQueue = v; },
+  remoteMapEventsForP2p: remoteMapEventsForP2p,
+  remoteSendP2pInput: remoteSendP2pInput,
+  remoteFlush: remoteFlush,
+  remoteApplyView: remoteApplyView,
+  remoteResetView: remoteResetView,
+  remoteClampViewPan: remoteClampViewPan,
+  remoteNormFromRect: remoteNormFromRect,
+  remoteNorm: remoteNorm,
+  remoteSendKeyTap: remoteSendKeyTap,
+  remoteAdjustForViewport: remoteAdjustForViewport,
+  remoteEnsureKbUi: remoteEnsureKbUi,
+  remoteOpenKeyboard: remoteOpenKeyboard,
+  remoteCloseKeyboard: remoteCloseKeyboard,
+  remoteToggleKeyboard: remoteToggleKeyboard,
+  remoteFloatMouseToPx: remoteFloatMouseToPx,
+  remotePositionFloatMouse: remotePositionFloatMouse,
+  remoteSyncFloatMouseToNorm: remoteSyncFloatMouseToNorm,
+  remoteSendFloatAction: remoteSendFloatAction,
+  remoteEnsureFloatMouse: remoteEnsureFloatMouse,
+  remoteToggleFloatMouse: remoteToggleFloatMouse,
+  remoteClampNum: remoteClampNum,
+  remoteLoadOverlayLayout: remoteLoadOverlayLayout,
+  remoteSaveOverlayLayout: remoteSaveOverlayLayout,
+  remoteSnapToEdge: remoteSnapToEdge,
+  remoteEdgeLayoutToPx: remoteEdgeLayoutToPx,
+  remoteCcPanelPosition: remoteCcPanelPosition,
+  remoteGetWrapSize: remoteGetWrapSize,
+  remotePositionOverlay: remotePositionOverlay,
+  remotePositionCcPanel: remotePositionCcPanel,
+  remotePositionOverlays: remotePositionOverlays,
+  remoteBindDraggableOverlay: remoteBindDraggableOverlay,
+  remoteToggleHudCollapse: remoteToggleHudCollapse,
+  remoteResetOverlayPositions: remoteResetOverlayPositions,
+  remoteRecordDiagEvent: remoteRecordDiagEvent,
+  remoteEvalDiagHealth: remoteEvalDiagHealth,
+  remoteDiagChannelStates: remoteDiagChannelStates,
+  remoteBuildDiagSummary: remoteBuildDiagSummary,
+  remoteEscHtml: remoteEscHtml,
+  remoteEnsureDiagUi: remoteEnsureDiagUi,
+  remoteRenderDiagUi: remoteRenderDiagUi,
+  remoteCopyDiagSummary: remoteCopyDiagSummary,
+  remoteExportDiagSummary: remoteExportDiagSummary,
+  remoteInitOverlays: remoteInitOverlays,
+  get remoteAudioCtx(){ return remoteAudioCtx; }, set remoteAudioCtx(v){ remoteAudioCtx = v; },
+  get remoteGain(){ return remoteGain; }, set remoteGain(v){ remoteGain = v; },
+  get remoteAudioTime(){ return remoteAudioTime; }, set remoteAudioTime(v){ remoteAudioTime = v; },
+  get remote(){ return remote; }, set remote(v){ remote = v; },
+  get remoteMode(){ return remoteMode; }, set remoteMode(v){ remoteMode = v; },
+  get remoteStartSeq(){ return remoteStartSeq; }, set remoteStartSeq(v){ remoteStartSeq = v; },
+  get remoteModeSeq(){ return remoteModeSeq; }, set remoteModeSeq(v){ remoteModeSeq = v; },
+  get remoteStarting(){ return remoteStarting; }, set remoteStarting(v){ remoteStarting = v; },
+  get remoteResetTouchState(){ return remoteResetTouchState; }, set remoteResetTouchState(v){ remoteResetTouchState = v; },
+  get remotePrefs(){ return remotePrefs; }, set remotePrefs(v){ remotePrefs = v; },
+  get remoteKeysLocked(){ return remoteKeysLocked; }, set remoteKeysLocked(v){ remoteKeysLocked = v; },
+  get remoteKeysLockMode(){ return remoteKeysLockMode; }, set remoteKeysLockMode(v){ remoteKeysLockMode = v; },
+  get remoteLockEpoch(){ return remoteLockEpoch; }, set remoteLockEpoch(v){ remoteLockEpoch = v; },
+  get remotePseudoFs(){ return remotePseudoFs; }, set remotePseudoFs(v){ remotePseudoFs = v; },
+  get remoteMacModMap(){ return remoteMacModMap; }, set remoteMacModMap(v){ remoteMacModMap = v; },
+  get remoteTcc(){ return remoteTcc; }, set remoteTcc(v){ remoteTcc = v; },
+  get remoteUploadState(){ return remoteUploadState; }, set remoteUploadState(v){ remoteUploadState = v; },
+  get remoteUploadCancelBtn(){ return remoteUploadCancelBtn; }, set remoteUploadCancelBtn(v){ remoteUploadCancelBtn = v; },
+  get remoteAudioOn(){ return remoteAudioOn; }, set remoteAudioOn(v){ remoteAudioOn = v; },
+  get remotePowerSave(){ return remotePowerSave; }, set remotePowerSave(v){ remotePowerSave = v; },
+  get remoteSyncedImgUrl(){ return remoteSyncedImgUrl; }, set remoteSyncedImgUrl(v){ remoteSyncedImgUrl = v; },
+  get remoteView(){ return remoteView; }, set remoteView(v){ remoteView = v; },
+  get remoteKbOpen(){ return remoteKbOpen; }, set remoteKbOpen(v){ remoteKbOpen = v; },
+  get remoteFloatMouseHidden(){ return remoteFloatMouseHidden; }, set remoteFloatMouseHidden(v){ remoteFloatMouseHidden = v; },
+  get remoteFloatState(){ return remoteFloatState; }, set remoteFloatState(v){ remoteFloatState = v; },
+  get remoteHudLayout(){ return remoteHudLayout; }, set remoteHudLayout(v){ remoteHudLayout = v; },
+  get remoteCcLayout(){ return remoteCcLayout; }, set remoteCcLayout(v){ remoteCcLayout = v; },
+  REMOTE_WATCH_SAFE_ACTIONS: REMOTE_WATCH_SAFE_ACTIONS,
+  REMOTE_LOCK_KEYS: REMOTE_LOCK_KEYS,
+  QUALITY_PRESETS: QUALITY_PRESETS,
+  MAC_MOD_DEFAULT: MAC_MOD_DEFAULT,
+  MAC_MOD_LABELS: MAC_MOD_LABELS,
+  REMOTE_BULK_CHUNK: REMOTE_BULK_CHUNK,
+  REMOTE_BULK_HIGH: REMOTE_BULK_HIGH,
+  REMOTE_IMAGE_LIMIT: REMOTE_IMAGE_LIMIT,
+  IMA_STEPS: IMA_STEPS,
+  IMA_IDXT: IMA_IDXT,
+  OVERLAY_EDGE_MARGIN: OVERLAY_EDGE_MARGIN,
+  OVERLAY_DRAG_THRESHOLD: OVERLAY_DRAG_THRESHOLD,
+  OVERLAY_HUD_KEY: OVERLAY_HUD_KEY,
+  OVERLAY_CC_KEY: OVERLAY_CC_KEY,
+  OVERLAY_DEFAULT_HUD: OVERLAY_DEFAULT_HUD,
+  OVERLAY_DEFAULT_CC: OVERLAY_DEFAULT_CC,
+  DIAG_MAX_EVENTS: DIAG_MAX_EVENTS,
+};
+return paneApi;
+}
+
+// Layout-layer helper: keeps exactly one pane focused (keyboard/audio route).
+function createRemotePaneManager(managerOptions){
+  managerOptions = managerOptions || {};
+  const panes = new Map();
+  return {
+    // Same host in two panes is rejected by default (two sessions would
+    // fight over one streamer); pass {allowDuplicateHost:true} to the
+    // manager or to add() to opt in explicitly.
+    add(pane, addOptions){
+      const allowDup = (addOptions && addOptions.allowDuplicateHost) ||
+        managerOptions.allowDuplicateHost;
+      const existing = panes.get(pane.id);
+      if(existing && existing !== pane)
+        throw new Error('duplicate pane id: ' + pane.id);
+      const findDuplicate = host => {
+        if(!host || allowDup) return null;
+        for(const other of panes.values()){
+          if(other !== pane &&
+             !(typeof other.isDestroyed === 'function' && other.isDestroyed()) &&
+             typeof other.getHost === 'function' &&
+             other.getHost() === host) return other;
+        }
+        return null;
+      };
+      const host = (typeof pane.getHost === 'function' && pane.getHost()) || '';
+      if(findDuplicate(host))
+        throw new Error('duplicate host pane: ' + host +
+          ' (pass allowDuplicateHost to allow)');
+      panes.set(pane.id, pane);
+      // Re-check at connect/remoteStart time too: host may be empty
+      // now and chosen later, or changed onto another pane's host.
+      if(typeof pane.setDuplicateHostChecker === 'function')
+        pane.setDuplicateHostChecker(findDuplicate);
+      if(typeof pane.setFocusRequester === 'function')
+        pane.setFocusRequester(()=>this.focus(pane.id));
+      if(panes.size === 1) pane.setFocused(true);
+      else if(pane.isFocused()) this.focus(pane.id);
+      return pane;
+    },
+    focus(id){
+      for(const pane of panes.values()) pane.setFocused(pane.id === id);
+    },
+    focused(){
+      for(const pane of panes.values()) if(pane.isFocused()) return pane;
+      return null;
+    },
+    get(id){ return panes.get(id) || null; },
+    list(){ return Array.from(panes.values()); },
+    async remove(id){
+      const pane = panes.get(id);
+      if(!pane) return;
+      const wasFocused = pane.isFocused();
+      panes.delete(id);
+      if(typeof pane.setFocusRequester === 'function') pane.setFocusRequester(null);
+      if(typeof pane.setDuplicateHostChecker === 'function')
+        pane.setDuplicateHostChecker(null);
+      await pane.destroy();
+      if(wasFocused && panes.size) this.focus(panes.keys().next().value);
+    },
+  };
+}
+
+// Default pane + legacy globals: single-pane page behaves exactly as before.
+const defaultRemotePane = createRemotePane({id: 'default', focused: true});
+(function(){
+  const legacy = ["remoteIsWatchMode", "remoteGetMode", "remoteModeUnconfirmed", "remoteInputBlocked", "remoteConnectedStatusText", "remoteStatus", "remoteFocusVideo", "remoteUpdateLockBadge", "remoteLockKeys", "remoteUnlockKeys", "remoteIsFullscreen", "remoteIsTouchDevice", "remoteIsMobileUi", "remoteLockLandscape", "remoteUnlockLandscape", "remoteOnFullscreenChange", "remoteFullscreen", "remoteLoadMacModMap", "remoteSyncMacModUi", "remoteSendMacModMap", "remoteUpdateMacModMap", "remoteResetMacModMap", "remoteComputePixelExactCss", "remoteComputeDisplayScale", "remoteApplyFitMode", "remoteSyncModeUi", "remoteRequestServerMode", "remoteSetMode", "remoteSyncCcUi", "remoteIsMacHost", "remoteRenderTccUi", "remoteOpenMacTcc", "remoteRetryMacTcc", "remoteToggleCc", "remoteApplyConfig", "remoteApplySavedPrefsOnConnect", "remoteSetAutoQos", "remoteSetMaxWidth", "remoteSetQuality", "remoteSetFps", "remoteSetMouseMode", "remoteSetFit", "remoteForceIdr", "remoteBulkChannel", "remotePackBulk", "remoteBulkReceive", "remoteBulkWritable", "remoteNextTransfer", "remoteBulkAction", "remoteSetupSplit", "remoteSyncUploadCancelBtn", "remoteCancelUpload", "remoteSetupUploadCancelButton", "remoteListFiles", "remoteRenderFileList", "remoteSaveDownloadedFile", "remoteUploadFile", "remoteToggleAudio", "remotePlayAdpcm", "remoteSyncPowerUi", "remoteTogglePowerSave", "remoteShowSyncedImg", "remoteCopySyncedImg", "remoteSendClipboardImage", "remoteRenderMonitors", "remoteAction", "remoteSnapshot", "remoteSendCombo", "remoteReleaseAllMods", "remoteToggleHudFromCc", "remoteSyncPrivacyUi", "remoteTogglePrivacy", "remoteSendClipboard", "remotePasteLocalClipboard", "remoteHudVisible", "remoteHudUpdate", "remoteTierTxt", "remoteBackoffDelay", "remotePlainReason", "remoteSnapshotSession", "remoteRestoreSessionState", "remoteApplyServerMode", "remoteConnectWhep", "remoteReconnectSoon", "remoteMarkFrame", "remoteWatchVideoFrames", "remoteClearSecureNotice", "remoteWatchStall", "remoteVideoMetrics", "remoteInboundVideo", "remoteCounterDelta", "remoteVideoSample", "remoteFeedback", "remoteCheckLag", "remoteEncoderTxt", "remoteStart", "remoteScheduleP2pReconnect", "remoteKickReconnect", "remoteIceRestartP2p", "remoteTryP2p", "remoteReleaseHeldKeys", "remoteReleaseActiveInputs", "remoteStop", "remoteQueue", "remoteMapEventsForP2p", "remoteSendP2pInput", "remoteFlush", "remoteApplyView", "remoteResetView", "remoteClampViewPan", "remoteNormFromRect", "remoteNorm", "remoteSendKeyTap", "remoteAdjustForViewport", "remoteEnsureKbUi", "remoteOpenKeyboard", "remoteCloseKeyboard", "remoteToggleKeyboard", "remoteFloatMouseToPx", "remotePositionFloatMouse", "remoteSyncFloatMouseToNorm", "remoteSendFloatAction", "remoteEnsureFloatMouse", "remoteToggleFloatMouse", "remoteClampNum", "remoteLoadOverlayLayout", "remoteSaveOverlayLayout", "remoteSnapToEdge", "remoteEdgeLayoutToPx", "remoteCcPanelPosition", "remoteGetWrapSize", "remotePositionOverlay", "remotePositionCcPanel", "remotePositionOverlays", "remoteBindDraggableOverlay", "remoteToggleHudCollapse", "remoteResetOverlayPositions", "remoteRecordDiagEvent", "remoteEvalDiagHealth", "remoteDiagChannelStates", "remoteBuildDiagSummary", "remoteEscHtml", "remoteEnsureDiagUi", "remoteRenderDiagUi", "remoteCopyDiagSummary", "remoteExportDiagSummary", "remoteInitOverlays", "remote", "remoteMode", "remoteStartSeq", "remoteModeSeq", "remoteStarting", "remoteResetTouchState", "remotePrefs", "remoteKeysLocked", "remoteKeysLockMode", "remoteLockEpoch", "remotePseudoFs", "remoteMacModMap", "remoteTcc", "remoteUploadState", "remoteUploadCancelBtn", "remoteAudioOn", "remotePowerSave", "remoteSyncedImgUrl", "remoteView", "remoteKbOpen", "remoteFloatMouseHidden", "remoteFloatState", "remoteHudLayout", "remoteCcLayout", "REMOTE_WATCH_SAFE_ACTIONS", "REMOTE_LOCK_KEYS", "QUALITY_PRESETS", "MAC_MOD_DEFAULT", "MAC_MOD_LABELS", "REMOTE_BULK_CHUNK", "REMOTE_BULK_HIGH", "REMOTE_IMAGE_LIMIT", "IMA_STEPS", "IMA_IDXT", "OVERLAY_EDGE_MARGIN", "OVERLAY_DRAG_THRESHOLD", "OVERLAY_HUD_KEY", "OVERLAY_CC_KEY", "OVERLAY_DEFAULT_HUD", "OVERLAY_DEFAULT_CC", "DIAG_MAX_EVENTS", "remoteAudioCtx", "remoteGain", "remoteAudioTime"];
+  for(const name of legacy){
+    try{
+      Object.defineProperty(globalThis, name, {
+        configurable: true,
+        enumerable: true,
+        get(){ return defaultRemotePane[name]; },
+        set(v){ defaultRemotePane[name] = v; },
+      });
+    }catch(_){ globalThis[name] = defaultRemotePane[name]; }
+  }
+  globalThis.createRemotePane = createRemotePane;
+  globalThis.createRemotePaneManager = createRemotePaneManager;
+  globalThis.defaultRemotePane = defaultRemotePane;
+  if(typeof window !== 'undefined'){
+    window.remoteSyncMobileUi = function(){ defaultRemotePane.syncMobileUi(); };
+  }
 })();
