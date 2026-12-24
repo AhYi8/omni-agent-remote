@@ -73,6 +73,7 @@ Antigravity、Gemini、Dot。煤老板是老板兼产品：定方向、定优先
 ## 构建与发布流程（禁止自动触发 GitHub Workflow）
 
 - GitHub Actions（`.github/workflows/build-streamer.yml`、`docker.yml`）已改为仅手动 `workflow_dispatch`，日常发版**不要依赖或触发 CI**。
+- **煤老板定（2026-12-24）：Windows streamer 在 lenovo 本机编译，禁止用 GitHub Actions 编 Windows 版；macOS streamer 用 GitHub Actions（带缓存）编译。**
 
 ### 1. Rust 原生推流端（`streamer.exe`）— 本机 `lenovo` 编译
 - 本地依赖位置：
@@ -93,6 +94,10 @@ Antigravity、Gemini、Dot。煤老板是老板兼产品：定方向、定优先
   4. `gh release create streamer-vX.Y.Z dist/streamer.exe dist/streamer.exe.sha256 ...` 上传 Release。
   5. 把 `(tag, url, sha256, 改动摘要)` 交阿一（或煤老板指定的临时接替者），由其更新 `Dockerfile` 中的
      `STREAMER_EXE_URL`、`STREAMER_EXE_SHA256`、`STREAMER_VERSION` 并部署（见上方分工）。
+
+### 1b. macOS 推流端（`streamer-mac`）— GitHub Actions 编译（带缓存）
+- 手动触发 `.github/workflows/build-streamer-mac.yml`（workflow_dispatch），双架构 arm64+x86_64，固定自签证书标识 `com.ahyi8.omni.streamer-mac`，Release `streamer-mac-vX.Y.Z`。
+- 构建完把 `(tag, 双架构 url, sha256)` 交阿一更新 Dockerfile `STREAMER_MAC_*` 并部署。
 
 ### 2. Docker 镜像与生产部署 — 野草云本地构建并推 DockerHub
 - 生产目录：野草云 `/opt/mcp-gateway-docker/`（非 git 仓库，使用 `scp` 同步改动文件）。
