@@ -47,9 +47,9 @@ PYEOF
 # Optional native streamer.exe (built by build-streamer.yml from
 # streamer/; scrap/hwcodec reused from RustDesk). Supply a pinned
 # release asset at image build; without it clients use ffmpeg.
-ARG STREAMER_EXE_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-v0.1.42/streamer-0.1.42.exe"
-ARG STREAMER_EXE_SHA256="300663f3547816e09f55c0518b28614c85c72e6c4e6b28e66c19f784a1ee4f00"
-ARG STREAMER_VERSION="0.1.42"
+ARG STREAMER_EXE_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-v0.1.43/streamer-0.1.43.exe"
+ARG STREAMER_EXE_SHA256="4238d32acd793f3b98b6f8b4cbdd4679443681ba34612b00e3552215d93ff3bc"
+ARG STREAMER_VERSION="0.1.43"
 ENV STREAMER_EXE_URL=$STREAMER_EXE_URL STREAMER_EXE_SHA256=$STREAMER_EXE_SHA256 STREAMER_VERSION=$STREAMER_VERSION
 RUN python3 - <<'PYEOF'
 import hashlib, os, pathlib, urllib.request
@@ -64,11 +64,11 @@ if url:
 PYEOF
 # Optional native macOS streamer binaries (built via manual build-streamer-mac.yml).
 # Leave URLs empty when not yet published so image builds stay unblocked.
-ARG STREAMER_MAC_VERSION="0.1.42"
-ARG STREAMER_MAC_ARM64_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-mac-v0.1.42/streamer-mac-arm64"
-ARG STREAMER_MAC_ARM64_SHA256="ae6b30e9fa1d243a6b45e6b10ba5f68f4d61b08d4fa42c37e015429c223a406f"
-ARG STREAMER_MAC_X86_64_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-mac-v0.1.42/streamer-mac-x86_64"
-ARG STREAMER_MAC_X86_64_SHA256="bc9ae7b2f63deca17ca43060be2d748ae60bf6ecd58ee2e8d88848c6d57ff5d3"
+ARG STREAMER_MAC_VERSION="0.1.43"
+ARG STREAMER_MAC_ARM64_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-mac-v0.1.43/streamer-mac-arm64"
+ARG STREAMER_MAC_ARM64_SHA256="5d9a2509818d56c259f18496b8f9bb624d268b2c1c1f931fa6db55be3d7886d8"
+ARG STREAMER_MAC_X86_64_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-mac-v0.1.43/streamer-mac-x86_64"
+ARG STREAMER_MAC_X86_64_SHA256="886ff558f457a986ee882363c4efb7c01002fbb5d62e23339d1d286e079a3da7"
 ENV STREAMER_MAC_VERSION=$STREAMER_MAC_VERSION \
     STREAMER_MAC_ARM64_URL=$STREAMER_MAC_ARM64_URL \
     STREAMER_MAC_ARM64_SHA256=$STREAMER_MAC_ARM64_SHA256 \
