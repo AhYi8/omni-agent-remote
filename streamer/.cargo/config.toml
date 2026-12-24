@@ -1,0 +1,4 @@
+# hwcodec 固定使用静态 CRT（/MT），webm-sys 会跟随 crt-static 特性选择同一运行库，
+# 避免 Windows MSVC 链接阶段出现 LNK2038/LNK1169。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
