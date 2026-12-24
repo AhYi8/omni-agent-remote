@@ -250,14 +250,19 @@ min-height:0;width:100%;height:100%;border:0;border-radius:0;box-shadow:none}
 .oar-pane #remoteHud{z-index:5}
 /* 全屏中控：整个多屏容器全屏，格子铺满无边距；工具条悬浮顶部，
    默认滑出隐藏（.is-visible 时出现，JS 按鼠标位置/计时切换）。
+   工具条出现时容器同步加 .toolbar-visible，顶部内边距 36px（与
+   工具条同高）带过渡把格子整体下推，不挡最上面一排分屏的控制区；
+   隐藏时内边距收回 0，格子重新铺满。
    单格自己的全屏仍是 wrap 全屏，与这里互不影响。 */
-#oarPaneShell:fullscreen{width:100%;height:100%;background:#000;gap:0}
+#oarPaneShell:fullscreen{width:100%;height:100%;background:#000;gap:0;
+padding-top:0;transition:padding-top .18s ease}
+#oarPaneShell:fullscreen.toolbar-visible{padding-top:36px}
 #oarPaneShell:fullscreen .oar-pane-toolbar{position:fixed;top:0;left:0;right:0;z-index:60;
 padding:6px 10px;background:rgba(10,13,20,.92);
 border-bottom:1px solid rgba(255,255,255,.1);
 transform:translateY(-110%);transition:transform .18s ease}
 #oarPaneShell:fullscreen .oar-pane-toolbar.is-visible{transform:none}
-#oarPaneShell:fullscreen .oar-pane-grid{flex:1 1 auto;min-height:0;height:100%;gap:2px;
+#oarPaneShell:fullscreen .oar-pane-grid{flex:1 1 auto;min-height:0;gap:2px;
 grid-template-rows:repeat(var(--oar-rows,1),minmax(0,1fr))}
 #oarPaneShell:fullscreen .oar-pane{border:0;border-radius:0}
 #oarPaneShell:fullscreen .oar-pane-stage{flex:1 1 auto;min-height:0;aspect-ratio:auto}

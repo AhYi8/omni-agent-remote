@@ -1561,6 +1561,13 @@ $('pwChange').onclick = async ()=>{
   // 从单格全屏退出会回到中控全屏并自动解锁（remote.js 按
   // fullscreenElement 是否为本格 wrap 判断）。
   let multiFsHideTimer = 0;
+  // 工具条显隐与容器顶部内边距同步：显示时容器加 .toolbar-visible，
+  // CSS 给全屏容器 padding-top:36px 把格子整体下推，工具条不再挡住
+  // 最上面一排分屏的控制区；隐藏时收回，格子重新铺满。
+  function setToolbarVisible(visible){
+    if(toolbar) toolbar.classList.toggle('is-visible', visible);
+    if(shell) shell.classList.toggle('toolbar-visible', visible);
+  }
   function multiFsElement(){
     return document.fullscreenElement ||
       document.webkitFullscreenElement || null;
@@ -1570,11 +1577,11 @@ $('pwChange').onclick = async ()=>{
     clearTimeout(multiFsHideTimer);
     if(!isMultiFullscreen() || !toolbar) return;
     multiFsHideTimer = setTimeout(() =>
-      toolbar.classList.remove('is-visible'), ms || 2500);
+      setToolbarVisible(false), ms || 2500);
   }
   function showToolbar(){
     if(!toolbar) return;
-    toolbar.classList.add('is-visible');
+    setToolbarVisible(true);
     scheduleToolbarHide(2500);
   }
   async function toggleMultiFullscreen(){
@@ -1606,7 +1613,7 @@ $('pwChange').onclick = async ()=>{
       focusIndex(Math.min(lastFocusIndex, layout - 1));
     }else{
       clearTimeout(multiFsHideTimer);
-      if(toolbar) toolbar.classList.remove('is-visible');
+      setToolbarVisible(false);
     }
     repositionOverlays();
   }
@@ -1626,7 +1633,7 @@ $('pwChange').onclick = async ()=>{
   if(toolbar){
     toolbar.addEventListener('pointerenter', () => {
       clearTimeout(multiFsHideTimer);
-      toolbar.classList.add('is-visible');
+      setToolbarVisible(true);
     });
     toolbar.addEventListener('pointerleave', () => scheduleToolbarHide(800));
   }

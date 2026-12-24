@@ -98,8 +98,12 @@ assert(admin.includes("addEventListener('fullscreenchange', onMultiFullscreenCha
        'fullscreen change handled');
 assert(admin.includes('ev.clientY <= 48'),
        'mouse to top edge reveals toolbar');
-assert(admin.includes("toolbar.classList.remove('is-visible')"),
+assert(admin.includes('setToolbarVisible(false)'),
        'toolbar auto-hides');
+assert(admin.includes("shell.classList.toggle('toolbar-visible', visible)"),
+       'toolbar visibility syncs shell class for top padding');
+assert(admin.includes("toolbar.classList.toggle('is-visible', visible)"),
+       'toolbar visibility toggled in one place');
 assert(admin.includes('按 Esc 退出'), 'Esc exit told to user plainly');
 const multiFsBlock = admin.slice(
   admin.indexOf('// 全屏中控：整个多屏容器'),
@@ -116,6 +120,13 @@ assert(css.includes('transform:translateY(-110%)'),
        'toolbar hidden by default in fullscreen');
 assert(css.includes('#oarPaneShell:fullscreen .oar-pane-toolbar.is-visible{transform:none}'),
        'toolbar slides in when visible');
+// Visible toolbar pushes panes down instead of covering the top row's
+// controls: shell gains 36px top padding (toolbar height) with a
+// transition; hidden toolbar -> padding back to 0, panes fill screen.
+assert(css.includes('#oarPaneShell:fullscreen.toolbar-visible{padding-top:36px}'),
+       'visible toolbar adds 36px top padding pushing panes down');
+assert(css.includes('padding-top:0;transition:padding-top .18s ease'),
+       'top padding animates and retracts when toolbar hides');
 assert(css.includes('grid-template-rows:repeat(var(--oar-rows,1),minmax(0,1fr))'),
        'grid rows fill fullscreen height');
 assert(css.includes('#oarPaneShell:fullscreen .oar-pane-stage{flex:1 1 auto'),
