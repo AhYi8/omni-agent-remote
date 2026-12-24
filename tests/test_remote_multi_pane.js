@@ -723,6 +723,153 @@ async function main() {
       'no WHEP retry armed for destroyed pane');
   }
 
+
+  // 18. Gateway pane_id contract: stable legal mapping, start payload
+  //     carries it (never replace), same cell reconnect reuses it,
+  //     409 device_conflict focuses the original pane without
+  //     replacing or touching this pane's host intent, and
+  //     session_limit gets a plain-language prompt.
+  {
+    const legal = /^[A-Za-z0-9_-]{1,64}$/;
+    const h11 = makeHarness();
+    assert.equal(h11.ctx.defaultRemotePane.getPaneId(), 'default',
+      'default pane has stable pane_id');
+    const mk = (h, id, extra) => h.ctx.createRemotePane(Object.assign(
+      {id, root: makeRoot('').root, focused: false}, extra || {}));
+    assert.equal(mk(h11, 'cell-1').getPaneId(), 'cell-1',
+      'clean layout id passes through');
+    const messy1 = mk(h11, 'cell/1:甲').getPaneId();
+    const messy2 = mk(makeHarness(), 'cell/1:甲').getPaneId();
+    assert.ok(legal.test(messy1), 'mapped pane_id is legal: ' + messy1);
+    assert.equal(messy1, messy2, 'mapping stable across instances');
+    assert.notEqual(mk(h11, 'a/b').getPaneId(), mk(h11, 'a:b').getPaneId(),
+      'ids sanitizing alike stay distinct via hash suffix');
+    const longId = 'cell-' + 'x'.repeat(100) + '/甲';
+    const longMapped = mk(h11, longId).getPaneId();
+    assert.ok(legal.test(longMapped) && longMapped.length <= 64,
+      'overlong id mapped within 64 chars');
+    assert.equal(longMapped, mk(makeHarness(), longId).getPaneId(),
+      'overlong mapping stable');
+    assert.ok(legal.test(mk(h11, '甲乙丙').getPaneId()),
+      'all-illegal id still maps to a legal pane_id');
+    assert.equal(mk(h11, 'whatever', {pane_id: 'fixed/格'}).getPaneId(),
+      mk(makeHarness(), 'other', {pane_id: 'fixed/格'}).getPaneId(),
+      'explicit pane_id option is mapped stably too');
+
+    // Start payload + same-cell reconnect reuses the same pane_id.
+    const h12 = makeHarness();
+    const starts12 = [];
+    const pane12 = h12.ctx.createRemotePane({id: '格/7',
+      root: makeRoot('').root, focused: true,
+      api: async (url, body) => {
+        if (url === '/admin/api/remote/start') {
+          starts12.push(body);
+          return new Promise(() => {}); // stays in flight
+        }
+        return {ok: true};
+      }});
+    pane12.connect('lenovo');
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    assert.equal(starts12.length, 1, 'start issued');
+    assert.equal(starts12[0].pane_id, pane12.getPaneId(),
+      'start payload carries stable pane_id');
+    assert.ok(legal.test(starts12[0].pane_id), 'payload pane_id legal');
+    assert.ok(!('replace' in starts12[0]), 'start never sends replace');
+    await pane12.disconnect();
+    pane12.connect('lenovo');
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    assert.equal(starts12.length, 2, 'reconnect issues a new start');
+    assert.equal(starts12[1].pane_id, starts12[0].pane_id,
+      'same cell reconnect reuses the same pane_id');
+
+    // device_conflict: focus original pane, no replace, intent intact.
+    // (Original pane's host intent is empty here so the local same-host
+    // guard does not pre-empt the server 409 being simulated.)
+    const h13 = makeHarness();
+    const toasts13 = [];
+    const starts13 = [];
+    const conflictErr = new Error('device_conflict');
+    conflictErr.code = 'device_conflict';
+    conflictErr.existing_session_id = 'sid-existing';
+    conflictErr.existing_pane_id = '格/1';
+    const pOrig = h13.ctx.createRemotePane({id: '格/1',
+      root: makeRoot('').root, focused: true});
+    const rNew = makeRoot('');
+    const pNew = h13.ctx.createRemotePane({id: '格/2', root: rNew.root,
+      focused: false, toast: m => toasts13.push(m),
+      api: async (url, body) => {
+        if (url === '/admin/api/remote/start') {
+          starts13.push(body);
+          throw conflictErr;
+        }
+        return {ok: true};
+      }});
+    const m13 = h13.ctx.createRemotePaneManager();
+    m13.add(pOrig); m13.add(pNew);
+    m13.focus('格/2');
+    assert.equal(m13.focused().id, '格/2', 'new pane focused before connect');
+    // Server reports the mapped pane_id of the original cell.
+    conflictErr.existing_pane_id = pOrig.getPaneId();
+    const result13 = await pNew.connect('lenovo');
+    assert.equal(result13.ok, false, 'conflict connect reports failure');
+    assert.equal(result13.code, 'device_conflict');
+    assert.equal(result13.focusedExisting, true, 'original pane located');
+    assert.equal(m13.focused().id, '格/1',
+      'focus moved to the original pane');
+    assert.equal(starts13.length, 1, 'exactly one start attempt');
+    assert.ok(!('replace' in starts13[0]),
+      'device_conflict does not auto-replace');
+    assert.equal(pNew.remote, null, 'conflicting pane created no session');
+    assert.equal(pNew.getHost(), '', 'host intent untouched by conflict');
+    assert.equal(rNew.els.remoteHost.value, '',
+      'host selector untouched by conflict');
+    assert.ok(toasts13.some(m => m.includes('已在另一个窗格打开')),
+      'plain-language conflict toast shown');
+
+    // device_conflict via legacy api() shape: only the code text (and
+    // a JSON fragment) survives in Error.message.
+    const h13b = makeHarness();
+    const p13b = h13b.ctx.createRemotePane({id: 'solo', focused: true,
+      root: makeRoot('').root,
+      api: async url => {
+        if (url === '/admin/api/remote/start')
+          throw new Error('{"code":"device_conflict",' +
+            '"existing_session_id":"sid-x","existing_pane_id":"ghost-1"}');
+        return {ok: true};
+      }});
+    const result13b = await p13b.connect('lenovo');
+    assert.equal(result13b.code, 'device_conflict',
+      'conflict parsed from message JSON');
+    assert.equal(result13b.existing_pane_id, 'ghost-1');
+    assert.equal(result13b.focusedExisting, false,
+      'orphan existing pane cannot be focused locally');
+    assert.equal(p13b.getHost(), '', 'orphan conflict leaves intent intact');
+    assert.equal(p13b.remote, null, 'orphan conflict creates no session');
+
+    // session_limit: plain-language prompt, intent intact.
+    const h14 = makeHarness();
+    const toasts14 = [];
+    const r14 = makeRoot('');
+    const limitErr = new Error('session_limit');
+    limitErr.code = 'session_limit';
+    limitErr.session_limit = 16;
+    const p14 = h14.ctx.createRemotePane({id: '格/17', root: r14.root,
+      focused: true, toast: m => toasts14.push(m),
+      api: async url => {
+        if (url === '/admin/api/remote/start') throw limitErr;
+        return {ok: true};
+      }});
+    const result14 = await p14.connect('lenovo');
+    assert.equal(result14.ok, false);
+    assert.equal(result14.code, 'session_limit');
+    assert.ok(toasts14.some(m => m.includes('16') && m.includes('上限')),
+      'session_limit plain-language toast: ' + toasts14.join(' | '));
+    assert.ok(r14.els.remoteInfo.textContent.includes('16'),
+      'session_limit status mentions the limit');
+    assert.equal(p14.getHost(), '', 'session_limit leaves intent intact');
+    assert.equal(p14.remote, null, 'session_limit creates no session');
+  }
+
   console.log('test_remote_multi_pane: all checks passed');
 }
 

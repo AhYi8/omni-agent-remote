@@ -7,7 +7,7 @@
 // its API is re-exported as the legacy globals, so single-pane behaviour and
 // admin.html inline handlers are unchanged.
 // Pane options: {id, root, host, focused, storagePrefix, onEvent, toast, api,
-//                duplicateHostChecker}
+//                duplicateHostChecker, pane_id, onDeviceConflict}
 //   root: this pane's DOM container; every id lookup is scoped inside it, so
 //         the layout layer clones the existing remote DOM per cell and ids
 //         may repeat across cells. Create the pane after its DOM exists.
@@ -20,6 +20,18 @@
 //         The checker receives the host exactly as entered (display/intent
 //         keep the original value); compare with pane.normalizeHost()
 //         (trim + lower-case) so ' HostA ' and 'hosta' count as one host.
+//   pane_id: stable gateway pane identity sent on every remote/start
+//         (gateway contract: <=64 chars, [A-Za-z0-9_-] only; same pane_id
+//         reopening replaces its own old session, another pane's device
+//         yields 409 device_conflict). Defaults to a stable mapping of
+//         options.id (see remoteStablePaneId); the default pane is
+//         'default'. Reconnect/reopen of the same cell must reuse it, or
+//         an orphaned session from a crashed tab blocks the new start.
+//   onDeviceConflict(existingPaneId, detail) -> bool: standalone hook for
+//         a 409 device_conflict; return true if the original pane was
+//         located/focused. The manager installs its own focuser (by
+//         pane_id) which takes precedence while managed. The frontend
+//         never auto-replaces another pane's session.
 //   onEvent(type, detail): 'status' | 'connected' | 'disconnected' |
 //         'reconnecting' | 'recovered' | 'mode-changed' | 'focus-changed',
 //         detail always carries the pane id.
@@ -31,9 +43,31 @@
 function remoteHostKey(host){
   return String(host == null ? '' : host).trim().toLowerCase();
 }
+// Stable gateway pane_id for a layout cell id: gateway accepts only
+// [A-Za-z0-9_-]{1,64}. A clean id passes through unchanged; anything else
+// (illegal chars, empty, overlong) is sanitized and given a short
+// deterministic hash suffix of the ORIGINAL id, so the same cell always
+// maps to the same pane_id (reopen/reconnect replaces its own session)
+// while ids that sanitize alike ('a/b' vs 'a:b') stay distinct.
+function remoteStablePaneId(rawId){
+  const raw = String(rawId == null ? '' : rawId);
+  if(/^[A-Za-z0-9_-]{1,64}$/.test(raw)) return raw;
+  let hash = 0x811c9dc5; // FNV-1a 32-bit
+  for(let i = 0; i < raw.length; i++){
+    hash ^= raw.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  const suffix = '-' + hash.toString(16).padStart(8, '0');
+  let base = raw.replace(/[^A-Za-z0-9_-]+/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '');
+  if(!base) base = 'pane';
+  return base.slice(0, 64 - suffix.length) + suffix;
+}
 function createRemotePane(options){
 options = options || {};
 const paneId = options.id || 'pane';
+const paneGatewayId = remoteStablePaneId(
+  options.pane_id || options.paneId || paneId);
 let paneRoot = options.root || null;
 let paneHost = options.host || '';
 let paneFocused = options.focused !== false;
@@ -49,6 +83,56 @@ let paneDuplicateHostChecker = null; // set by manager: (host) => other pane|nul
 let paneInjectedDuplicateHostChecker =
   (typeof options.duplicateHostChecker === 'function')
     ? options.duplicateHostChecker : null;
+let paneConflictFocuser = null; // set by manager: (existingPaneId) => bool
+let paneInjectedConflictHandler =
+  (typeof options.onDeviceConflict === 'function')
+    ? options.onDeviceConflict : null;
+// Locate/focus the pane that already owns the device (409
+// device_conflict). Returns true only if it was actually focused.
+function paneFocusConflictPane(existingPaneId, detail){
+  const fn = (typeof paneConflictFocuser === 'function')
+    ? paneConflictFocuser : paneInjectedConflictHandler;
+  if(typeof fn !== 'function') return false;
+  try{ return !!fn(existingPaneId, detail || {}); }catch(_){ return false; }
+}
+// Parse a gateway 409 from whatever shape the api layer threw: an error
+// object carrying code/existing_* fields (injected api), a JSON body in
+// the message, or the legacy admin api() which throws Error(data.error)
+// and may only leave the code text in the message. Returns
+// {code, existing_session_id, existing_pane_id, session_limit} or null.
+function paneStartConflictInfo(e){
+  const msg = String((e && e.message) || e || '');
+  const objs = [];
+  for(const cand of [e, e && e.body, e && e.response, e && e.data]){
+    if(cand && typeof cand === 'object') objs.push(cand);
+  }
+  const jsonAt = msg.indexOf('{');
+  if(jsonAt >= 0){
+    try{ objs.push(JSON.parse(msg.slice(jsonAt))); }catch(_){}
+  }
+  let code = '';
+  for(const o of objs){
+    if(o.code === 'device_conflict' || o.code === 'session_limit'){
+      code = o.code; break;
+    }
+  }
+  if(!code && msg.includes('device_conflict')) code = 'device_conflict';
+  if(!code && msg.includes('session_limit')) code = 'session_limit';
+  if(!code) return null;
+  const pick = key => {
+    for(const o of objs){
+      if(o[key] !== undefined && o[key] !== null && o[key] !== '')
+        return o[key];
+    }
+    const m = msg.match(new RegExp(
+      '"' + key + '"\\s*:\\s*"?([A-Za-z0-9_-]+)"?'));
+    return m ? m[1] : '';
+  };
+  return {code: code,
+    existing_session_id: pick('existing_session_id'),
+    existing_pane_id: pick('existing_pane_id'),
+    session_limit: pick('session_limit')};
+}
 const paneDestroyHooks = [];
 function paneDuplicateHost(host){
   if(!remoteHostKey(host)) return null;
@@ -2257,6 +2341,7 @@ async function remoteStart(mode = 'control', opts = {}){
     remoteStatus('连接被拒绝：这台电脑已在另一个窗格打开（同 host 不允许双开）');
     throw paneDuplicateHostError(host);
   }
+  const prevPaneHost = paneHost;
   paneHost = host;
   const attempt = ++remoteStartSeq;
   const isStale = () => paneDestroyed || attempt !== remoteStartSeq;
@@ -2295,10 +2380,56 @@ async function remoteStart(mode = 'control', opts = {}){
     }catch(e){}
   }, 600);
   let s;
-  try{ s = await api('/admin/api/remote/start', {host, mode: targetMode, pane_id: paneId}); }
+  // Every start carries this cell's stable pane_id (never replace):
+  // reopening the same cell replaces its own orphaned session, while a
+  // device owned by another pane comes back as 409 device_conflict.
+  try{ s = await api('/admin/api/remote/start',
+    {host, mode: targetMode, pane_id: paneGatewayId}); }
   catch(e){
     if(isStale()) return;
     const msg = String(e && e.message || e);
+    const conflict = paneStartConflictInfo(e);
+    if(conflict){
+      // 409: this pane created no session; restore host intent and
+      // never auto-replace the other pane's session.
+      paneHost = prevPaneHost;
+      remoteMode = targetMode;
+      remoteSyncCcUi();
+      if(typeof paneSyncMobileUi === 'function') paneSyncMobileUi();
+      if(conflict.code === 'session_limit'){
+        const limit = conflict.session_limit || 16;
+        toast('已达 ' + limit + ' 格上限，先关掉一格再开');
+        remoteStatus('连接被拒绝：同时打开的窗格已达 ' + limit +
+          ' 格上限，先关掉一格再开新连接');
+        paneEmit('session-limit', {host: host, limit: Number(limit) || 16});
+        return {ok: false, code: 'session_limit',
+          session_limit: conflict.session_limit};
+      }
+      const focused = paneFocusConflictPane(conflict.existing_pane_id, {
+        host: host,
+        existing_session_id: conflict.existing_session_id,
+        existing_pane_id: conflict.existing_pane_id,
+      });
+      if(focused){
+        toast('这台电脑已在另一个窗格打开，已为你切到原窗格');
+        remoteStatus('连接被拒绝：这台电脑已在另一个窗格打开，已切到原窗格（本格未连接）');
+      }else{
+        toast('这台电脑已在另一个窗格打开，不能重复连接');
+        remoteStatus('连接被拒绝：这台电脑已被另一个窗格占用' +
+          (conflict.existing_pane_id
+            ? '（原窗格 ' + conflict.existing_pane_id + '，可能在另一个标签页或已关闭页面）'
+            : '（可能在另一个标签页或已关闭页面）') +
+          '，请先在原处断开再连接，本格未连接');
+      }
+      paneEmit('device-conflict', {host: host,
+        existingPaneId: conflict.existing_pane_id || '',
+        existingSessionId: conflict.existing_session_id || '',
+        focusedExisting: focused});
+      return {ok: false, code: 'device_conflict',
+        existing_pane_id: conflict.existing_pane_id,
+        existing_session_id: conflict.existing_session_id,
+        focusedExisting: focused};
+    }
     if(msg.includes('tcc_screen_recording')){
       remoteTcc.screen = false;
       remoteRenderTccUi();
@@ -4598,6 +4729,8 @@ const paneApi = {
     remoteStarting = false;
     paneDuplicateHostChecker = null;
     paneInjectedDuplicateHostChecker = null;
+    paneConflictFocuser = null;
+    paneInjectedConflictHandler = null;
     for(const hook of paneDestroyHooks){ try{ hook(); }catch(_){} }
     paneDestroyHooks.length = 0;
     // Stop media tracks before remoteStop drops the stream references.
@@ -4641,12 +4774,26 @@ const paneApi = {
       remoteStatus('连接被拒绝：这台电脑已在另一个窗格打开（同 host 不允许双开）');
       return Promise.reject(paneDuplicateHostError(target));
     }
+    const prevHost = paneHost;
+    const sel = $('remoteHost');
+    const prevSel = sel ? sel.value : '';
     if(host){
       paneHost = host;
-      const sel = $('remoteHost');
       if(sel) sel.value = host;
     }
-    return remoteStart(mode || 'control', {host: paneHost || undefined});
+    return Promise.resolve(
+      remoteStart(mode || 'control', {host: paneHost || undefined})
+    ).then(result => {
+      // Gateway 409 (device_conflict/session_limit): no session was
+      // created for this pane, so host intent/selector stay as before.
+      if(result && result.ok === false &&
+         (result.code === 'device_conflict' ||
+          result.code === 'session_limit')){
+        paneHost = prevHost;
+        if(sel) sel.value = prevSel;
+      }
+      return result;
+    });
   },
   disconnect(){ return remoteStop(true); },
   setFocused: paneSetFocused,
@@ -4665,12 +4812,19 @@ const paneApi = {
   // Host identity key (trim + lower-case) for duplicateHostChecker authors;
   // display/intent keep the original entered value.
   normalizeHost: remoteHostKey,
+  // Stable gateway pane_id sent on remote/start (see remoteStablePaneId).
+  getPaneId(){ return paneGatewayId; },
+  get pane_id(){ return paneGatewayId; },
+  setDeviceConflictHandler(fn){
+    paneConflictFocuser = (typeof fn === 'function') ? fn : null;
+  },
   setMode(mode){ return remoteSetMode(mode); },
   getMode(){ return remoteGetMode(); },
   isInputBlocked(){ return remoteInputBlocked(); },
   getState(){
     return {
       id: paneId,
+      pane_id: paneGatewayId,
       host: (remote && remote.host) || paneHost || '',
       connected: !!remote,
       sessionId: remote ? (remote.session_id || null) : null,
@@ -4913,6 +5067,24 @@ function createRemotePaneManager(managerOptions){
         pane.setDuplicateHostChecker(findDuplicate);
       if(typeof pane.setFocusRequester === 'function')
         pane.setFocusRequester(()=>this.focus(pane.id));
+      // 409 device_conflict: locate the owning pane by its gateway
+      // pane_id (fall back to layout id) and focus it; never replace.
+      if(typeof pane.setDeviceConflictHandler === 'function')
+        pane.setDeviceConflictHandler(existingPaneId => {
+          if(!existingPaneId) return false;
+          for(const other of panes.values()){
+            if(other === pane) continue;
+            if(typeof other.isDestroyed === 'function' &&
+               other.isDestroyed()) continue;
+            const otherPaneId = (typeof other.getPaneId === 'function')
+              ? other.getPaneId() : other.pane_id;
+            if(otherPaneId === existingPaneId || other.id === existingPaneId){
+              this.focus(other.id);
+              return true;
+            }
+          }
+          return false;
+        });
       if(panes.size === 1) pane.setFocused(true);
       else if(pane.isFocused()) this.focus(pane.id);
       return pane;
@@ -4934,6 +5106,8 @@ function createRemotePaneManager(managerOptions){
       if(typeof pane.setFocusRequester === 'function') pane.setFocusRequester(null);
       if(typeof pane.setDuplicateHostChecker === 'function')
         pane.setDuplicateHostChecker(null);
+      if(typeof pane.setDeviceConflictHandler === 'function')
+        pane.setDeviceConflictHandler(null);
       await pane.destroy();
       if(wasFocused && panes.size) this.focus(panes.keys().next().value);
     },
