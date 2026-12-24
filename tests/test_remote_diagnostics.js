@@ -363,8 +363,16 @@ test('exported diagnostic summary strips all tokens, SDP, host identifiers, fram
 
 test('HUD labels static screen instead of alarming 0fps', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'remote.js'), 'utf8');
-  assert.match(src, /stillScreen = m\?\.route === 'p2p' && remote\.idle/);
+  assert.match(src, /stillScreen = m\?\.route === 'p2p' &&\s+remoteStillScreen\(remote, effFps, Date\.now\(\)\)/);
   assert.match(src, /stillScreen \? '静止'/);
+  const fn = src.match(/function remoteStillScreen\(remote, effFps, now\)\{[\s\S]*?\n\}/);
+  assert.ok(fn, 'remoteStillScreen not found');
+  const still = new Function(fn[0] + '; return remoteStillScreen;')();
+  assert.equal(still({idle: true}, 0, 100000), true);
+  assert.equal(still({idle: false, lastIdleAt: 90000}, 0, 100000), true);
+  assert.equal(still({idle: false, lastIdleAt: 80000}, 0, 100000), false);
+  assert.equal(still({idle: true}, 13, 100000), false);
+  assert.equal(still({}, 0, 100000), false);
 });
 
 test('HUD falls back to decode fps when render fps is stuck at 0', () => {

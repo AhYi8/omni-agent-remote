@@ -1792,6 +1792,16 @@ function remoteEffectiveFps(sample){
   if(Number.isFinite(render)) return render;
   return Number.isFinite(decode) ? decode : null;
 }
+// Idle flips off the moment input lands, but decode/render fps need a
+// sample window to climb back from ~0; without a grace window the HUD
+// flashes 0fps on a static screen right after power_save_idle ends
+// (lenovo 2026-12-24 diag: idle event at :20, decode 0 at :36).
+function remoteStillScreen(remote, effFps, now){
+  if(effFps > 0.5) return false;
+  if(remote?.idle) return true;
+  const last = remote?.lastIdleAt;
+  return Number.isFinite(last) && now - last < 15000;
+}
 function remoteHudVisible(){
   const hud = $('remoteHud');
   if(hud) hud.style.display = remoteHudOn ? '' : 'none';
@@ -1830,8 +1840,8 @@ function remoteHudUpdate(){
   // unchanged frames); label that 静止 instead of alarming 0fps.
   // 0fps without idle means frames stopped while motion was expected.
   const effFps = remoteEffectiveFps(sample);
-  const stillScreen = m?.route === 'p2p' && remote.idle &&
-    !(effFps > 0.5);
+  const stillScreen = m?.route === 'p2p' &&
+    remoteStillScreen(remote, effFps, Date.now());
   const shortFps = stillScreen ? '静止' :
     (Number.isFinite(effFps) ? format(effFps, 0)+'fps' :
     (Number.isFinite(target.fps) ? format(target.fps, 0)+'fps' : '--'));
@@ -2978,6 +2988,7 @@ let remoteTryP2p = async function remoteTryP2p(){
           cur.encode_ms = msg.encode_ms;
           const prevIdle = !!cur.idle;
           cur.idle = !!msg.idle;
+          if(cur.idle) cur.lastIdleAt = Date.now();
           if(cur.idle && !prevIdle){
             remoteRecordDiagEvent(cur, 'power_save_idle', '画面静止节能，已自动降到 2 fps');
           }
