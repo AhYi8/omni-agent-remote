@@ -245,6 +245,8 @@ function makeHarness(opts = {}) {
   }
 
   let sessionSeq = 0;
+  let modeVersionSeq = 0;
+  let serverMode = 'control';
   let startShouldFail = false;
   let apiHook = null;
   let kbLockHook = null;
@@ -341,10 +343,18 @@ function makeHarness(opts = {}) {
           view_user: 'u',
           view_key: 'k',
           channel: 'direct',
+          mode: (serverMode = (body && body.mode === 'watch') ? 'watch' : 'control'),
+          mode_version: ++modeVersionSeq,
+        };
+      }
+      if (url === '/admin/api/remote/mode') {
+        return {
+          mode: (serverMode = (body && body.mode === 'watch') ? 'watch' : 'control'),
+          mode_version: ++modeVersionSeq,
         };
       }
       if (url === '/admin/api/remote/webrtc_offer') {
-        return { sdp: 'v=0\r\n' };
+        return { sdp: 'v=0\r\n', mode: serverMode, mode_version: ++modeVersionSeq };
       }
       return { ok: true };
     },
@@ -689,6 +699,7 @@ async function main() {
 
     // Switch back to control mode -> restores keyboard lock (still fullscreen) & input sending
     h.sandbox.remoteSetMode('control');
+    await new Promise(r => setImmediate(r)); // server mode confirmation
     await new Promise(r => setImmediate(r));
     assert.equal(h.getRemote().session_id, sidBefore);
     assert.equal(h.getMode(), 'control');
@@ -777,6 +788,7 @@ async function main() {
 
     // Click #ccModeControlBtn onclick handler from admin.html
     vm.runInContext(getOnclick('ccModeControlBtn'), h.ctx);
+    await new Promise(r => setImmediate(r)); // server mode confirmation
     assert.equal(h.getMode(), 'control');
     assert.equal(h.els.ccModeControlBtn.classList.contains('active'), true);
 
@@ -858,6 +870,7 @@ async function main() {
 
     // Control mode with P2P not ready -> remoteRetryMacTcc preserves control mode
     h.sandbox.remoteSetMode('control');
+    await new Promise(r => setImmediate(r)); // server mode confirmation
     const sidCtrl = h.getRemote().session_id;
     h.getRemote().p2pDc = null;
     h.sandbox.remoteRetryMacTcc();
@@ -895,6 +908,7 @@ async function main() {
 
     // Switch back to control mode -> both listing and downloading work again
     h.sandbox.remoteSetMode('control');
+    await new Promise(r => setImmediate(r)); // server mode confirmation
     h.clearLogs();
     h.sandbox.remoteListFiles('downloads');
     h.els.ccFileList.children[0].click();
@@ -958,6 +972,7 @@ async function main() {
       h.advance(50);
       assert.equal(h.inputApiCalls().length, 2);
       h.sandbox.remoteSetMode('control');
+      await new Promise(r => setImmediate(r)); // server mode confirmation
       h.dispatchWin('keydown', { code: 'KeyC', key: 'c' });
       h.advance(20);
       assert.equal(h.inputApiCalls().length, 3);
@@ -1125,6 +1140,7 @@ async function main() {
 
       // Switch back to control -> new upload completes normally with file_up_end
       h.sandbox.remoteSetMode('control');
+      await new Promise(r => setImmediate(r)); // server mode confirmation
       h.clearLogs();
       const smallFile = {
         name: 'ok.txt',
@@ -1286,6 +1302,7 @@ async function main() {
       // Switch back to control while still fullscreen -> cleanly re-locks
       useDeferred = false;
       h.sandbox.remoteSetMode('control');
+      await new Promise(r => setImmediate(r)); // server mode confirmation
       await flushMicrotasks();
       assert.equal(h.isKeysLocked(), true);
       assert.equal(h.els.ccLockBadge.textContent, '已锁键');
@@ -1396,6 +1413,7 @@ async function main() {
 
     // Switching to control mode refreshes TCC guide & restores open-settings button
     h.sandbox.remoteSetMode('control');
+    await new Promise(r => setImmediate(r)); // server mode confirmation
     assert.equal(h.els.remoteTccOpenBtn.disabled, false);
     assert.equal(h.els.remoteTccOpenBtn.classList.contains('hidden'), false);
     assert.equal(h.els.tccOpenScreenBtn.disabled, false);
@@ -1432,6 +1450,7 @@ async function main() {
 
     // Switch to control while in pseudo-fs -> must lock keyboard
     h.sandbox.remoteSetMode('control');
+    await new Promise(r => setImmediate(r)); // server mode confirmation
     await flushMicrotasks();
     assert.equal(h.kbCalls.some(c => c.type === 'lock'), true, 'watch -> control in pseudo-fs must restore key lock');
     assert.equal(h.isKeysLocked(), true);
@@ -1476,6 +1495,7 @@ async function main() {
 
     // Switch to control in CC -> toolbar entry buttons stay in sync; clicking control entry is idempotent
     h.sandbox.remoteSetMode('control');
+    await new Promise(r => setImmediate(r)); // server mode confirmation
     assert.equal(h.els.remoteStartBtn.classList.contains('active'), true);
     assert.equal(h.els.remoteWatchBtn.classList.contains('active'), false);
     h.clearLogs();
