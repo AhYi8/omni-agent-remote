@@ -61,7 +61,7 @@ def unit_tests():
     remote_js = (ROOT / "remote.js").read_text(encoding="utf-8")
     for frag in ("remoteConnectWhep", "remoteReconnectSoon",
                  "remoteWatchStall", "requestVideoFrameCallback",
-                 "remote.failSince", "jitterBufferTarget = 0",
+                 "cur.failSince", "jitterBufferTarget = 0",
                  "playoutDelayHint = 0", "remoteCheckLag",
                  "remoteFeedback", "jitterBufferDelay",
                  "/admin/api/remote/feedback",

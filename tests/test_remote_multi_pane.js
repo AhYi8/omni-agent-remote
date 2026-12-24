@@ -535,6 +535,194 @@ async function main() {
     assert.equal(queued.at(-1).button, 'left');
   }
 
+
+  // 16. Host identity is trim + case-insensitive for same-host checks
+  //     (manager add, connect-time, standalone injected checker), while
+  //     display/intent keep the original entered value. A standalone
+  //     pane without a manager and without an injected checker has no
+  //     same-host guard at all.
+  {
+    const h8 = makeHarness();
+    const m8 = h8.ctx.createRemotePaneManager();
+    const r1 = makeRoot(' HostA '), r2 = makeRoot('hosta');
+    m8.add(h8.ctx.createRemotePane({id: 'H1', root: r1.root,
+      host: ' HostA ', focused: true}));
+    assert.throws(
+      () => m8.add(h8.ctx.createRemotePane({id: 'H2', root: r2.root,
+        host: 'hosta', focused: false})),
+      /duplicate host pane: hosta/,
+      "' HostA ' vs 'hosta' duplicate at manager add");
+    // Connect-time: empty at add, then claim with messy casing/spacing.
+    const h8b = makeHarness();
+    const ra = makeRoot(''), rb = makeRoot('');
+    const sa = [], sb = [];
+    const pendingApi = starts => async (url, body) => {
+      if (url === '/admin/api/remote/start') {
+        starts.push(body);
+        return new Promise(() => {});
+      }
+      return {ok: true};
+    };
+    const pa = h8b.ctx.createRemotePane({id: 'H3', root: ra.root,
+      focused: true, api: pendingApi(sa)});
+    const pb = h8b.ctx.createRemotePane({id: 'H4', root: rb.root,
+      focused: false, api: pendingApi(sb)});
+    const m8b = h8b.ctx.createRemotePaneManager();
+    m8b.add(pa); m8b.add(pb);
+    pa.connect(' HostA ');
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    assert.equal(sa.length, 1, 'first pane connect proceeds');
+    assert.equal(pa.getHost(), ' HostA ',
+      'host intent keeps original entered value');
+    await assert.rejects(pb.connect('hosta'), /duplicate host pane: hosta/,
+      "'hosta' rejected against claimed ' HostA ' at connect time");
+    assert.equal(sb.length, 0, 'rejected normalized duplicate: no session');
+    assert.equal(pb.getHost(), '', 'rejected connect leaves intent empty');
+    // Standalone pane + injected checker: checker sees the original
+    // value and compares via pane.normalizeHost().
+    const h8c = makeHarness();
+    const rc = makeRoot('');
+    const sc = [];
+    const seen = [];
+    let pc8;
+    pc8 = h8c.ctx.createRemotePane({id: 'H5', root: rc.root,
+      focused: true, api: pendingApi(sc),
+      duplicateHostChecker: host => {
+        seen.push(host);
+        return pc8.normalizeHost(host) === 'hosta' ? {id: 'other'} : null;
+      }});
+    await assert.rejects(pc8.connect(' HostA '),
+      /duplicate host pane:  HostA /,
+      'standalone injected checker rejects normalized duplicate');
+    assert.deepEqual(seen, [' HostA '],
+      'checker receives original entered host');
+    assert.equal(sc.length, 0, 'injected-checker rejection: no session');
+    assert.equal(pc8.getHost(), '', 'intent untouched after rejection');
+    pc8.connect('hostb');
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    assert.equal(sc.length, 1,
+      'injected checker returning null lets connect proceed');
+    // Standalone without manager/checker: no same-host guard (documented).
+    const h8d = makeHarness();
+    const rd = makeRoot(''), re = makeRoot('');
+    const sd = [], se = [];
+    const pd = h8d.ctx.createRemotePane({id: 'H6', root: rd.root,
+      focused: true, api: pendingApi(sd)});
+    const pe = h8d.ctx.createRemotePane({id: 'H7', root: re.root,
+      focused: false, api: pendingApi(se)});
+    pd.connect('hosta'); pe.connect(' HostA ');
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    assert.equal(sd.length + se.length, 2,
+      'standalone panes without checker are not duplicate-guarded');
+  }
+
+  // 17. WHEP stale checks at every await: session switch while
+  //     createOffer is in flight -> offer never posted; destroy while
+  //     fetch is in flight -> answer never applied, pc closed, tracks
+  //     stopped, no retry armed for the dead session.
+  {
+    const makeFakePcClass = (pcs, behavior) => class {
+      constructor() {
+        this.iceGatheringState = 'complete';
+        this.localDescription = null;
+        this.closed = false;
+        this.setRemoteCalls = 0;
+        pcs.push(this);
+      }
+      addTransceiver() {}
+      createOffer() { return behavior.createOffer(this); }
+      async setLocalDescription(offer) { this.localDescription = offer; }
+      async setRemoteDescription() { this.setRemoteCalls++; }
+      close() { this.closed = true; }
+    };
+    const whepSession = host => Object.assign(fakeSession(host, 'control'), {
+      p2pActive: false, pc: null, reconnecting: false, failCount: 0,
+      whep_url: 'https://whep/' + host, view_user: 'u', view_key: 'k',
+      reconnectTimer: null,
+    });
+    // 17a. Switch session during createOffer: fetch must not fire.
+    const h9 = makeHarness();
+    const pcs9 = [];
+    let resolveOffer = null;
+    h9.sandbox.RTCPeerConnection = makeFakePcClass(pcs9, {
+      createOffer: () => new Promise(res => { resolveOffer = res; }),
+    });
+    h9.sandbox.btoa = s => Buffer.from(s, 'binary').toString('base64');
+    const fetchCalls9 = [];
+    h9.sandbox.fetch = async (url, opts) => {
+      fetchCalls9.push([url, opts]);
+      return {ok: true, text: async () => 'answer-sdp'};
+    };
+    const r9 = makeRoot('hosta');
+    const pane9 = h9.ctx.createRemotePane({id: 'W1', root: r9.root,
+      focused: true});
+    pane9.remote = whepSession('hosta');
+    const connecting9 = pane9.remoteConnectWhep('');
+    assert.equal(pcs9.length, 1, 'WHEP pc created');
+    // Session switch while createOffer is still pending.
+    const newSession = whepSession('hostb');
+    newSession.gen = 2;
+    pane9.remote = newSession;
+    resolveOffer({type: 'offer', sdp: 'old-offer'});
+    await connecting9;
+    assert.equal(fetchCalls9.length, 0,
+      'stale WHEP offer never posted after session switch');
+    assert.equal(pcs9[0].closed, true, 'stale WHEP pc closed');
+    assert.equal(pcs9[0].setRemoteCalls, 0, 'no answer applied to stale pc');
+    assert.equal(pane9.remote, newSession, 'new session untouched');
+    assert.equal(newSession.pc, null, 'new session pc slot untouched');
+    // 17b. Destroy during fetch: answer not applied, pc closed.
+    const h10 = makeHarness();
+    const pcs10 = [];
+    h10.sandbox.RTCPeerConnection = makeFakePcClass(pcs10, {
+      createOffer: async () => ({type: 'offer', sdp: 'offer-sdp'}),
+    });
+    h10.sandbox.btoa = s => Buffer.from(s, 'binary').toString('base64');
+    h10.sandbox.MediaStream = class {
+      constructor(tracks) { this.tracks = tracks || []; }
+      getTracks() { return this.tracks; }
+    };
+    let resolveFetch = null;
+    const fetchCalls10 = [];
+    h10.sandbox.fetch = (url, opts) => {
+      fetchCalls10.push([url, opts]);
+      return new Promise(res => { resolveFetch = res; });
+    };
+    const r10 = makeRoot('hosta');
+    const pane10 = h10.ctx.createRemotePane({id: 'W2', root: r10.root,
+      focused: true});
+    const sess10 = whepSession('hosta');
+    pane10.remote = sess10;
+    const connecting10 = pane10.remoteConnectWhep('');
+    // Let createOffer/setLocalDescription/ICE steps run to the fetch.
+    for (let i = 0; i < 10 && !resolveFetch; i++)
+      await Promise.resolve();
+    assert.ok(resolveFetch, 'WHEP fetch in flight');
+    assert.equal(fetchCalls10.length, 1, 'offer posted once');
+    assert.equal(fetchCalls10[0][0], 'https://whep/hosta',
+      'offer posted to the captured session whep_url');
+    assert.equal(fetchCalls10[0][1].body, 'offer-sdp');
+    // A track arrives, then the pane is destroyed mid-fetch.
+    let trackStops = 0;
+    const track = {stop() { trackStops++; }};
+    const stream = {getTracks: () => [track]};
+    r10.els.remoteVideo.play = async () => {};
+    pcs10[0].ontrack({receiver: {}, streams: [stream], track});
+    assert.equal(sess10.whepStream, stream, 'track attached before destroy');
+    await pane10.destroy();
+    assert.equal(pane10.isDestroyed(), true);
+    resolveFetch({ok: true, text: async () => 'answer-sdp'});
+    await connecting10;
+    assert.equal(pcs10[0].setRemoteCalls, 0,
+      'late WHEP answer not applied after destroy');
+    assert.equal(pcs10[0].closed, true, 'WHEP pc closed after destroy race');
+    assert.ok(trackStops >= 1, 'WHEP tracks stopped after destroy race');
+    assert.equal(pane10.remote, null, 'destroyed pane stays disconnected');
+    h10.flushTimers();
+    assert.equal(fetchCalls10.length, 1,
+      'no WHEP retry armed for destroyed pane');
+  }
+
   console.log('test_remote_multi_pane: all checks passed');
 }
 
