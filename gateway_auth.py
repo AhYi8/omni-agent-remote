@@ -74,6 +74,8 @@ class Config:
             "remote_sessions_file", f"{state_dir}/remote_sessions.json")
         self.oauth_file = raw.get(
             "oauth_file", f"{state_dir}/oauth.json")
+        self.admin_sessions_file = raw.get(
+            "admin_sessions_file", f"{state_dir}/admin_sessions.json")
         base = Path(__file__).parent
         self.client_ps1 = raw.get("client_ps1", str(base / "agent.ps1"))
         self.install_ps1 = raw.get("install_ps1", str(base / "install.ps1"))
@@ -218,13 +220,54 @@ def hash_password(salt, password):
 
 
 class Admin:
-    """Password login + in-memory sessions for the web console."""
+    """Password login + persisted sessions for the web console.
+
+    Sessions live in state/admin_sessions.json (atomic write, 0600) so a
+    gateway restart/deploy no longer logs everyone out. Lifetime is a
+    sliding 12h: activity renews it (throttled to one write per hour).
+    """
+
+    SESSION_TTL = 12 * 3600
+    RENEW_WHEN_REMAINING = 11 * 3600
 
     def __init__(self, cfg):
         self.cfg = cfg
         self.sessions = {}  # sid -> {csrf, expires}
         self.failures = defaultdict(deque)
         self.lock = threading.Lock()
+        self._load()
+
+    def _file(self):
+        return getattr(self.cfg, "admin_sessions_file", "")
+
+    def _load(self):
+        path = self._file()
+        if not path:
+            return
+        try:
+            data = json.loads(Path(path).read_text())
+        except Exception:
+            return
+        now = time.time()
+        if isinstance(data, dict):
+            for sid, rec in data.items():
+                if (isinstance(rec, dict) and rec.get("csrf")
+                        and float(rec.get("expires") or 0) > now):
+                    self.sessions[str(sid)] = {
+                        "csrf": str(rec["csrf"]),
+                        "expires": float(rec["expires"])}
+
+    def _save_locked(self):
+        path = self._file()
+        if not path:
+            return
+        try:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(path, {
+                sid: {"csrf": r["csrf"], "expires": r["expires"]}
+                for sid, r in self.sessions.items()})  # tmp+replace, 0600
+        except Exception as e:
+            log(f"admin sessions save failed: {e}")
 
     def enabled(self):
         return bool(self.cfg.admin_file and Path(self.cfg.admin_file).exists())
@@ -240,6 +283,7 @@ class Admin:
     def set_password(self, password):
         with self.lock:
             self.sessions.clear()
+            self._save_locked()
         salt = secrets.token_hex(16)
         Path(self.cfg.admin_file).write_text(json.dumps(
             {"salt": salt, "sha256": hash_password(salt, password)}))
@@ -260,7 +304,9 @@ class Admin:
         sid = secrets.token_urlsafe(32)
         csrf = secrets.token_urlsafe(24)
         with self.lock:
-            self.sessions[sid] = {"csrf": csrf, "expires": now + 12 * 3600}
+            self.sessions[sid] = {"csrf": csrf,
+                                  "expires": now + self.SESSION_TTL}
+            self._save_locked()
         return sid, csrf
 
     def session(self, cookie_header):
@@ -269,13 +315,26 @@ class Admin:
             part = part.strip()
             if part.startswith("lgw_admin="):
                 sid = part[len("lgw_admin="):]
+        now = time.time()
         with self.lock:
             rec = self.sessions.get(sid)
-            if rec and rec["expires"] > time.time():
+            if rec and rec["expires"] > now:
+                # Sliding renewal: active use extends the 12h window.
+                # Throttled (only when <11h remain) so polling does not
+                # rewrite the file on every request; _renewed tells the
+                # HTTP layer to refresh the cookie Max-Age too.
+                if rec["expires"] - now < self.RENEW_WHEN_REMAINING:
+                    rec["expires"] = now + self.SESSION_TTL
+                    rec["_renewed"] = True
+                    self._save_locked()
+                else:
+                    rec.pop("_renewed", None)
                 return sid, rec
-            self.sessions.pop(sid, None)
+            if self.sessions.pop(sid, None) is not None:
+                self._save_locked()
         return None, None
 
     def logout(self, sid):
         with self.lock:
-            self.sessions.pop(sid, None)
+            if self.sessions.pop(sid, None) is not None:
+                self._save_locked()

@@ -228,15 +228,16 @@ function paneRemoveListeners(){
   paneListeners.length = 0;
 }
 // Scoped $: with a root, never fall back to another pane's elements.
-// The default pane (pane-0, no explicit root) scopes to its grid cell
-// first so cloned panes' duplicate ids never leak in, and only falls
-// back to the page for the shared top bar (host select / info / TCC)
-// that lives outside the cell in single-pane layout.
+// The default pane (pane-0, no explicit root) is the single-screen
+// 「远程桌面」view: it scopes to that section so the multi-pane grid's
+// cloned duplicate ids never leak in. Multi-pane cells always pass an
+// explicit root. Falls back to the page only when the section is
+// absent (tests / legacy layout).
 function paneScopeRoot(){
   if(paneRoot) return paneRoot;
   if(paneId === 'pane-0' && typeof document !== 'undefined' &&
-     typeof document.querySelector === 'function'){
-    return document.querySelector('[data-pane-id="pane-0"]');
+     typeof document.getElementById === 'function'){
+    return document.getElementById('tab-remote');
   }
   return null;
 }
@@ -1673,9 +1674,10 @@ function remoteReleaseAllMods(){
   toast('已释放全部修饰键');
   remoteFocusVideo();
 }
+let remoteHudOn = true; // 状态框显隐只由控制中心开关，无复选框
 function remoteToggleHudFromCc(){
-  const t = $('remoteHudToggle');
-  if(t){ t.checked = !t.checked; remoteHudVisible(); }
+  remoteHudOn = !remoteHudOn;
+  remoteHudVisible();
   remoteFocusVideo();
 }
 function remoteSyncPrivacyUi(){
@@ -1731,8 +1733,8 @@ async function remotePasteLocalClipboard(){
 }
 setTimeout(remoteSyncCcUi, 0);
 function remoteHudVisible(){
-  $('remoteHud').style.display =
-    $('remoteHudToggle').checked ? '' : 'none';
+  const hud = $('remoteHud');
+  if(hud) hud.style.display = remoteHudOn ? '' : 'none';
 }
 function remoteHudUpdate(){
   const hud = $('remoteHud'); if(!hud || !remote) return;

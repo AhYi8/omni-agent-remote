@@ -98,6 +98,8 @@ class AdminRoutes:
         if sess is None:
             self._send_json(401, {"error": "未登录"})
             return
+        if sess.pop("_renewed", None):
+            self._admin_cookie_refresh = sid
         if method == "POST" and not hmac.compare_digest(
                 self.headers.get("X-Admin-CSRF", ""), sess["csrf"]):
             self._send_json(403, {"error": "CSRF 校验失败"})

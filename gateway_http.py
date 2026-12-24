@@ -43,7 +43,15 @@ def make_handler(cfg, audit, guard, admin, registry=None):
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
-            for k, v in (extra_headers or {}).items():
+            headers = dict(extra_headers or {})
+            # Sliding admin session: refresh cookie when renewed,
+            # unless the handler set its own Set-Cookie (login/logout).
+            sid = getattr(self, "_admin_cookie_refresh", "")
+            if sid and "Set-Cookie" not in headers:
+                headers["Set-Cookie"] = (
+                    f"lgw_admin={sid}; Path=/admin; HttpOnly; "
+                    f"Secure; SameSite=Strict; Max-Age=43200")
+            for k, v in headers.items():
                 self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)

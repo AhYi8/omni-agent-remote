@@ -104,6 +104,7 @@ background-clip:content-box}
     <button data-tab="tokens">Token 管理</button>
     <button data-tab="audit">审计日志</button>
     <button data-tab="remote">远程桌面</button>
+    <button data-tab="multipane">多屏中控</button>
     <button data-tab="terminal">终端</button>
     <button data-tab="tools">工具测试</button>
     <button data-tab="access">接入说明</button>
@@ -197,7 +198,6 @@ background-clip:content-box}
         <button class="ghost" onclick="remoteFullscreen()">全屏</button>
         <button class="ghost hidden" id="remoteKbBtn" type="button" onclick="remoteToggleKeyboard()">键盘</button>
         <button class="ghost hidden" id="remoteFloatMouseToggle" type="button" onclick="remoteToggleFloatMouse()">悬浮鼠标</button>
-        <label class="hud-switch"><input type="checkbox" id="remoteHudToggle" checked onchange="remoteHudVisible()">状态框</label>
       </div>
       <span class="muted" id="remoteInfo">选一台在线的 Windows / macOS 电脑，点「连接并操控」操作电脑，或点「远程观看」只看画面</span>
       <div id="remoteTccBar" class="tcc-bar hidden">
@@ -215,35 +215,11 @@ background-clip:content-box}
         </div>
       </div>
       <div style="height:12px"></div>
-      <div id="oarPaneShell" class="oar-panes" data-oar-panes="shell">
-        <div class="oar-pane-toolbar">
-          <div class="oar-pane-toolbar-copy">
-            <strong>分屏布局</strong>
-            <span class="oar-pane-toolbar-hint">切换只调整显示格子，已有连接不会断开</span>
-          </div>
-          <div class="oar-layout-switch" role="group" aria-label="分屏布局">
-            <button type="button" class="oar-layout-btn active" data-oar-layout="1" aria-pressed="true">1 屏</button>
-            <button type="button" class="oar-layout-btn" data-oar-layout="2" aria-pressed="false">2 屏</button>
-            <button type="button" class="oar-layout-btn" data-oar-layout="4" aria-pressed="false">4 屏</button>
-            <button type="button" class="oar-layout-btn" data-oar-layout="9" aria-pressed="false">9 屏</button>
-            <button type="button" class="oar-layout-btn" data-oar-layout="16" aria-pressed="false">16 屏</button>
-          </div>
-        </div>
-        <div id="oarPaneGrid" class="oar-pane-grid" data-layout="1" aria-label="分屏画面">
-          <article class="oar-pane is-active is-focused is-primary" data-pane-id="pane-0" data-pane-index="0" data-pane-primary="true" tabindex="-1" aria-label="屏幕 1">
-            <header class="oar-pane-head">
-              <span class="oar-pane-title"><span class="oar-pane-chip">1</span><span>屏幕 1</span></span>
-              <select class="oar-pane-device" data-pane-device="0" aria-label="屏幕 1 设备选择">
-                <option value="">选择设备…</option>
-              </select>
-              <span class="oar-pane-state">主画面</span>
-            </header>
-            <div class="oar-pane-stage">
-          <div id="remoteWrap" class="oar-pane-video oar-pane-video-primary" data-pane-video="0">
+          <div id="remoteWrap">
         <video id="remoteVideo" autoplay playsinline muted tabindex="0"></video>
-        <div id="remoteHud" class="hidden oar-pane-hud-mount" data-pane-hud="0"></div>
-        <button id="remoteCcBtn" class="oar-pane-cc-toggle" type="button" title="控制中心（可拖动位置）" aria-label="控制中心" data-pane-cc-toggle="0">⚙</button>
-        <div id="remoteCc" class="hidden oar-pane-cc-mount" data-pane-cc="0">
+        <div id="remoteHud" class="hidden"></div>
+        <button id="remoteCcBtn" type="button" title="控制中心（可拖动位置）" aria-label="控制中心">⚙</button>
+        <div id="remoteCc" class="hidden">
           <div class="cc-sec">
             <div class="cc-title"><span>连接模式（即时切换）</span><span class="cc-badge" id="ccModeBadge" aria-live="polite">操控模式</span></div>
             <div class="cc-grid" role="group" aria-label="连接模式">
@@ -406,220 +382,6 @@ background-clip:content-box}
         </div>
         <input id="remoteIme" autocomplete="off" style="position:absolute;opacity:0;width:2px;height:2px;left:0;bottom:0;border:0;padding:0">
       </div>
-            </div>
-          </article>
-          <article class="oar-pane is-placeholder" data-pane-id="pane-1" data-pane-index="1" tabindex="-1" aria-label="屏幕 2" hidden>
-            <header class="oar-pane-head">
-              <span class="oar-pane-title"><span class="oar-pane-chip">2</span><span>屏幕 2</span></span>
-              <select class="oar-pane-device" data-pane-device="1" aria-label="屏幕 2 设备选择">
-                <option value="">选择设备…</option>
-              </select>
-              <span class="oar-pane-state">空位</span>
-            </header>
-            <div class="oar-pane-stage">
-              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="1"><span>等待接入画面</span></div>
-              <div class="oar-pane-hud-mount" data-pane-hud="1" data-mount-label="状态框挂点" aria-hidden="true"></div>
-              <div class="oar-pane-cc-mount" data-pane-cc="1" data-mount-label="控制中心挂点" aria-hidden="true"></div>
-            </div>
-          </article>
-          <article class="oar-pane is-placeholder" data-pane-id="pane-2" data-pane-index="2" tabindex="-1" aria-label="屏幕 3" hidden>
-            <header class="oar-pane-head">
-              <span class="oar-pane-title"><span class="oar-pane-chip">3</span><span>屏幕 3</span></span>
-              <select class="oar-pane-device" data-pane-device="2" aria-label="屏幕 3 设备选择">
-                <option value="">选择设备…</option>
-              </select>
-              <span class="oar-pane-state">空位</span>
-            </header>
-            <div class="oar-pane-stage">
-              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="2"><span>等待接入画面</span></div>
-              <div class="oar-pane-hud-mount" data-pane-hud="2" data-mount-label="状态框挂点" aria-hidden="true"></div>
-              <div class="oar-pane-cc-mount" data-pane-cc="2" data-mount-label="控制中心挂点" aria-hidden="true"></div>
-            </div>
-          </article>
-          <article class="oar-pane is-placeholder" data-pane-id="pane-3" data-pane-index="3" tabindex="-1" aria-label="屏幕 4" hidden>
-            <header class="oar-pane-head">
-              <span class="oar-pane-title"><span class="oar-pane-chip">4</span><span>屏幕 4</span></span>
-              <select class="oar-pane-device" data-pane-device="3" aria-label="屏幕 4 设备选择">
-                <option value="">选择设备…</option>
-              </select>
-              <span class="oar-pane-state">空位</span>
-            </header>
-            <div class="oar-pane-stage">
-              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="3"><span>等待接入画面</span></div>
-              <div class="oar-pane-hud-mount" data-pane-hud="3" data-mount-label="状态框挂点" aria-hidden="true"></div>
-              <div class="oar-pane-cc-mount" data-pane-cc="3" data-mount-label="控制中心挂点" aria-hidden="true"></div>
-            </div>
-          </article>
-          <article class="oar-pane is-placeholder" data-pane-id="pane-4" data-pane-index="4" tabindex="-1" aria-label="屏幕 5" hidden>
-            <header class="oar-pane-head">
-              <span class="oar-pane-title"><span class="oar-pane-chip">5</span><span>屏幕 5</span></span>
-              <select class="oar-pane-device" data-pane-device="4" aria-label="屏幕 5 设备选择">
-                <option value="">选择设备…</option>
-              </select>
-              <span class="oar-pane-state">空位</span>
-            </header>
-            <div class="oar-pane-stage">
-              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="4"><span>等待接入画面</span></div>
-              <div class="oar-pane-hud-mount" data-pane-hud="4" data-mount-label="状态框挂点" aria-hidden="true"></div>
-              <div class="oar-pane-cc-mount" data-pane-cc="4" data-mount-label="控制中心挂点" aria-hidden="true"></div>
-            </div>
-          </article>
-          <article class="oar-pane is-placeholder" data-pane-id="pane-5" data-pane-index="5" tabindex="-1" aria-label="屏幕 6" hidden>
-            <header class="oar-pane-head">
-              <span class="oar-pane-title"><span class="oar-pane-chip">6</span><span>屏幕 6</span></span>
-              <select class="oar-pane-device" data-pane-device="5" aria-label="屏幕 6 设备选择">
-                <option value="">选择设备…</option>
-              </select>
-              <span class="oar-pane-state">空位</span>
-            </header>
-            <div class="oar-pane-stage">
-              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="5"><span>等待接入画面</span></div>
-              <div class="oar-pane-hud-mount" data-pane-hud="5" data-mount-label="状态框挂点" aria-hidden="true"></div>
-              <div class="oar-pane-cc-mount" data-pane-cc="5" data-mount-label="控制中心挂点" aria-hidden="true"></div>
-            </div>
-          </article>
-          <article class="oar-pane is-placeholder" data-pane-id="pane-6" data-pane-index="6" tabindex="-1" aria-label="屏幕 7" hidden>
-            <header class="oar-pane-head">
-              <span class="oar-pane-title"><span class="oar-pane-chip">7</span><span>屏幕 7</span></span>
-              <select class="oar-pane-device" data-pane-device="6" aria-label="屏幕 7 设备选择">
-                <option value="">选择设备…</option>
-              </select>
-              <span class="oar-pane-state">空位</span>
-            </header>
-            <div class="oar-pane-stage">
-              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="6"><span>等待接入画面</span></div>
-              <div class="oar-pane-hud-mount" data-pane-hud="6" data-mount-label="状态框挂点" aria-hidden="true"></div>
-              <div class="oar-pane-cc-mount" data-pane-cc="6" data-mount-label="控制中心挂点" aria-hidden="true"></div>
-            </div>
-          </article>
-          <article class="oar-pane is-placeholder" data-pane-id="pane-7" data-pane-index="7" tabindex="-1" aria-label="屏幕 8" hidden>
-            <header class="oar-pane-head">
-              <span class="oar-pane-title"><span class="oar-pane-chip">8</span><span>屏幕 8</span></span>
-              <select class="oar-pane-device" data-pane-device="7" aria-label="屏幕 8 设备选择">
-                <option value="">选择设备…</option>
-              </select>
-              <span class="oar-pane-state">空位</span>
-            </header>
-            <div class="oar-pane-stage">
-              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="7"><span>等待接入画面</span></div>
-              <div class="oar-pane-hud-mount" data-pane-hud="7" data-mount-label="状态框挂点" aria-hidden="true"></div>
-              <div class="oar-pane-cc-mount" data-pane-cc="7" data-mount-label="控制中心挂点" aria-hidden="true"></div>
-            </div>
-          </article>
-          <article class="oar-pane is-placeholder" data-pane-id="pane-8" data-pane-index="8" tabindex="-1" aria-label="屏幕 9" hidden>
-            <header class="oar-pane-head">
-              <span class="oar-pane-title"><span class="oar-pane-chip">9</span><span>屏幕 9</span></span>
-              <select class="oar-pane-device" data-pane-device="8" aria-label="屏幕 9 设备选择">
-                <option value="">选择设备…</option>
-              </select>
-              <span class="oar-pane-state">空位</span>
-            </header>
-            <div class="oar-pane-stage">
-              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="8"><span>等待接入画面</span></div>
-              <div class="oar-pane-hud-mount" data-pane-hud="8" data-mount-label="状态框挂点" aria-hidden="true"></div>
-              <div class="oar-pane-cc-mount" data-pane-cc="8" data-mount-label="控制中心挂点" aria-hidden="true"></div>
-            </div>
-          </article>
-          <article class="oar-pane is-placeholder" data-pane-id="pane-9" data-pane-index="9" tabindex="-1" aria-label="屏幕 10" hidden>
-            <header class="oar-pane-head">
-              <span class="oar-pane-title"><span class="oar-pane-chip">10</span><span>屏幕 10</span></span>
-              <select class="oar-pane-device" data-pane-device="9" aria-label="屏幕 10 设备选择">
-                <option value="">选择设备…</option>
-              </select>
-              <span class="oar-pane-state">空位</span>
-            </header>
-            <div class="oar-pane-stage">
-              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="9"><span>等待接入画面</span></div>
-              <div class="oar-pane-hud-mount" data-pane-hud="9" data-mount-label="状态框挂点" aria-hidden="true"></div>
-              <div class="oar-pane-cc-mount" data-pane-cc="9" data-mount-label="控制中心挂点" aria-hidden="true"></div>
-            </div>
-          </article>
-          <article class="oar-pane is-placeholder" data-pane-id="pane-10" data-pane-index="10" tabindex="-1" aria-label="屏幕 11" hidden>
-            <header class="oar-pane-head">
-              <span class="oar-pane-title"><span class="oar-pane-chip">11</span><span>屏幕 11</span></span>
-              <select class="oar-pane-device" data-pane-device="10" aria-label="屏幕 11 设备选择">
-                <option value="">选择设备…</option>
-              </select>
-              <span class="oar-pane-state">空位</span>
-            </header>
-            <div class="oar-pane-stage">
-              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="10"><span>等待接入画面</span></div>
-              <div class="oar-pane-hud-mount" data-pane-hud="10" data-mount-label="状态框挂点" aria-hidden="true"></div>
-              <div class="oar-pane-cc-mount" data-pane-cc="10" data-mount-label="控制中心挂点" aria-hidden="true"></div>
-            </div>
-          </article>
-          <article class="oar-pane is-placeholder" data-pane-id="pane-11" data-pane-index="11" tabindex="-1" aria-label="屏幕 12" hidden>
-            <header class="oar-pane-head">
-              <span class="oar-pane-title"><span class="oar-pane-chip">12</span><span>屏幕 12</span></span>
-              <select class="oar-pane-device" data-pane-device="11" aria-label="屏幕 12 设备选择">
-                <option value="">选择设备…</option>
-              </select>
-              <span class="oar-pane-state">空位</span>
-            </header>
-            <div class="oar-pane-stage">
-              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="11"><span>等待接入画面</span></div>
-              <div class="oar-pane-hud-mount" data-pane-hud="11" data-mount-label="状态框挂点" aria-hidden="true"></div>
-              <div class="oar-pane-cc-mount" data-pane-cc="11" data-mount-label="控制中心挂点" aria-hidden="true"></div>
-            </div>
-          </article>
-          <article class="oar-pane is-placeholder" data-pane-id="pane-12" data-pane-index="12" tabindex="-1" aria-label="屏幕 13" hidden>
-            <header class="oar-pane-head">
-              <span class="oar-pane-title"><span class="oar-pane-chip">13</span><span>屏幕 13</span></span>
-              <select class="oar-pane-device" data-pane-device="12" aria-label="屏幕 13 设备选择">
-                <option value="">选择设备…</option>
-              </select>
-              <span class="oar-pane-state">空位</span>
-            </header>
-            <div class="oar-pane-stage">
-              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="12"><span>等待接入画面</span></div>
-              <div class="oar-pane-hud-mount" data-pane-hud="12" data-mount-label="状态框挂点" aria-hidden="true"></div>
-              <div class="oar-pane-cc-mount" data-pane-cc="12" data-mount-label="控制中心挂点" aria-hidden="true"></div>
-            </div>
-          </article>
-          <article class="oar-pane is-placeholder" data-pane-id="pane-13" data-pane-index="13" tabindex="-1" aria-label="屏幕 14" hidden>
-            <header class="oar-pane-head">
-              <span class="oar-pane-title"><span class="oar-pane-chip">14</span><span>屏幕 14</span></span>
-              <select class="oar-pane-device" data-pane-device="13" aria-label="屏幕 14 设备选择">
-                <option value="">选择设备…</option>
-              </select>
-              <span class="oar-pane-state">空位</span>
-            </header>
-            <div class="oar-pane-stage">
-              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="13"><span>等待接入画面</span></div>
-              <div class="oar-pane-hud-mount" data-pane-hud="13" data-mount-label="状态框挂点" aria-hidden="true"></div>
-              <div class="oar-pane-cc-mount" data-pane-cc="13" data-mount-label="控制中心挂点" aria-hidden="true"></div>
-            </div>
-          </article>
-          <article class="oar-pane is-placeholder" data-pane-id="pane-14" data-pane-index="14" tabindex="-1" aria-label="屏幕 15" hidden>
-            <header class="oar-pane-head">
-              <span class="oar-pane-title"><span class="oar-pane-chip">15</span><span>屏幕 15</span></span>
-              <select class="oar-pane-device" data-pane-device="14" aria-label="屏幕 15 设备选择">
-                <option value="">选择设备…</option>
-              </select>
-              <span class="oar-pane-state">空位</span>
-            </header>
-            <div class="oar-pane-stage">
-              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="14"><span>等待接入画面</span></div>
-              <div class="oar-pane-hud-mount" data-pane-hud="14" data-mount-label="状态框挂点" aria-hidden="true"></div>
-              <div class="oar-pane-cc-mount" data-pane-cc="14" data-mount-label="控制中心挂点" aria-hidden="true"></div>
-            </div>
-          </article>
-          <article class="oar-pane is-placeholder" data-pane-id="pane-15" data-pane-index="15" tabindex="-1" aria-label="屏幕 16" hidden>
-            <header class="oar-pane-head">
-              <span class="oar-pane-title"><span class="oar-pane-chip">16</span><span>屏幕 16</span></span>
-              <select class="oar-pane-device" data-pane-device="15" aria-label="屏幕 16 设备选择">
-                <option value="">选择设备…</option>
-              </select>
-              <span class="oar-pane-state">空位</span>
-            </header>
-            <div class="oar-pane-stage">
-              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="15"><span>等待接入画面</span></div>
-              <div class="oar-pane-hud-mount" data-pane-hud="15" data-mount-label="状态框挂点" aria-hidden="true"></div>
-              <div class="oar-pane-cc-mount" data-pane-cc="15" data-mount-label="控制中心挂点" aria-hidden="true"></div>
-            </div>
-          </article>
-        </div>
-      </div>
       <div id="remoteVkeys" style="display:none;flex-wrap:wrap;gap:6px;margin-top:8px">
         <button type="button" class="cc-btn" onclick="remoteSendCombo(['Escape'])">Esc</button>
         <button type="button" class="cc-btn" onclick="remoteSendCombo(['Tab'])">Tab</button>
@@ -635,6 +397,220 @@ background-clip:content-box}
         <button type="button" class="cc-btn" onclick="remoteSendCombo(['Alt','Tab'])">Alt+Tab</button>
       </div>
       <p class="muted">支持：P2P 直连、多显示器热切、声音传输（WASAPI / ScreenCaptureKit）、剪贴板文本/图片双向同步、拖拽文件传输、智能节能降帧、隐私屏、鼠标/拖拽/滚轮/键盘与组合键。 <a href="#" id="remoteVkeysToggle" onclick="if(remoteIsWatchMode())return false;const el=$('remoteVkeys');if(el)el.style.display=el.style.display==='flex'?'none':'flex';return false;" style="color:#7fb2ff">显隐虚拟按键栏</a></p>
+    </div>
+  </section>
+
+  <section id="tab-multipane" class="hidden">
+    <div class="card"><h2>多屏中控</h2>
+      <div id="oarPaneShell" class="oar-panes" data-oar-panes="shell">
+        <div class="oar-pane-toolbar">
+          <div class="oar-pane-toolbar-copy">
+            <strong>多屏中控</strong>
+            <span class="oar-pane-toolbar-hint">每格独立连接一台设备；切走本页连接不断开，切回继续</span>
+          </div>
+          <div class="oar-layout-switch" role="group" aria-label="分屏布局">
+            <button type="button" class="oar-layout-btn" data-oar-layout="1" aria-pressed="false">1 屏</button>
+            <button type="button" class="oar-layout-btn" data-oar-layout="2" aria-pressed="false">2 屏</button>
+            <button type="button" class="oar-layout-btn active" data-oar-layout="4" aria-pressed="true">4 屏</button>
+            <button type="button" class="oar-layout-btn" data-oar-layout="9" aria-pressed="false">9 屏</button>
+            <button type="button" class="oar-layout-btn" data-oar-layout="16" aria-pressed="false">16 屏</button>
+          </div>
+        </div>
+        <div id="oarPaneGrid" class="oar-pane-grid" data-layout="4" aria-label="分屏画面">
+          <article class="oar-pane is-placeholder" data-pane-id="pane-0" data-pane-index="0" tabindex="-1" aria-label="屏幕 1">
+            <header class="oar-pane-head">
+              <span class="oar-pane-title"><span class="oar-pane-chip">1</span><span>屏幕 1</span></span>
+              <select class="oar-pane-device" data-pane-device="0" aria-label="屏幕 1 设备选择">
+                <option value="">选择设备…</option>
+              </select>
+              <span class="oar-pane-state">空位</span>
+            </header>
+            <div class="oar-pane-stage">
+              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="0"><span>等待接入画面</span></div>
+            </div>
+          </article>
+          <article class="oar-pane is-placeholder" data-pane-id="pane-1" data-pane-index="1" tabindex="-1" aria-label="屏幕 2" hidden>
+            <header class="oar-pane-head">
+              <span class="oar-pane-title"><span class="oar-pane-chip">2</span><span>屏幕 2</span></span>
+              <select class="oar-pane-device" data-pane-device="1" aria-label="屏幕 2 设备选择">
+                <option value="">选择设备…</option>
+              </select>
+              <span class="oar-pane-state">空位</span>
+            </header>
+            <div class="oar-pane-stage">
+              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="1"><span>等待接入画面</span></div>
+            </div>
+          </article>
+          <article class="oar-pane is-placeholder" data-pane-id="pane-2" data-pane-index="2" tabindex="-1" aria-label="屏幕 3" hidden>
+            <header class="oar-pane-head">
+              <span class="oar-pane-title"><span class="oar-pane-chip">3</span><span>屏幕 3</span></span>
+              <select class="oar-pane-device" data-pane-device="2" aria-label="屏幕 3 设备选择">
+                <option value="">选择设备…</option>
+              </select>
+              <span class="oar-pane-state">空位</span>
+            </header>
+            <div class="oar-pane-stage">
+              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="2"><span>等待接入画面</span></div>
+            </div>
+          </article>
+          <article class="oar-pane is-placeholder" data-pane-id="pane-3" data-pane-index="3" tabindex="-1" aria-label="屏幕 4" hidden>
+            <header class="oar-pane-head">
+              <span class="oar-pane-title"><span class="oar-pane-chip">4</span><span>屏幕 4</span></span>
+              <select class="oar-pane-device" data-pane-device="3" aria-label="屏幕 4 设备选择">
+                <option value="">选择设备…</option>
+              </select>
+              <span class="oar-pane-state">空位</span>
+            </header>
+            <div class="oar-pane-stage">
+              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="3"><span>等待接入画面</span></div>
+            </div>
+          </article>
+          <article class="oar-pane is-placeholder" data-pane-id="pane-4" data-pane-index="4" tabindex="-1" aria-label="屏幕 5" hidden>
+            <header class="oar-pane-head">
+              <span class="oar-pane-title"><span class="oar-pane-chip">5</span><span>屏幕 5</span></span>
+              <select class="oar-pane-device" data-pane-device="4" aria-label="屏幕 5 设备选择">
+                <option value="">选择设备…</option>
+              </select>
+              <span class="oar-pane-state">空位</span>
+            </header>
+            <div class="oar-pane-stage">
+              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="4"><span>等待接入画面</span></div>
+            </div>
+          </article>
+          <article class="oar-pane is-placeholder" data-pane-id="pane-5" data-pane-index="5" tabindex="-1" aria-label="屏幕 6" hidden>
+            <header class="oar-pane-head">
+              <span class="oar-pane-title"><span class="oar-pane-chip">6</span><span>屏幕 6</span></span>
+              <select class="oar-pane-device" data-pane-device="5" aria-label="屏幕 6 设备选择">
+                <option value="">选择设备…</option>
+              </select>
+              <span class="oar-pane-state">空位</span>
+            </header>
+            <div class="oar-pane-stage">
+              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="5"><span>等待接入画面</span></div>
+            </div>
+          </article>
+          <article class="oar-pane is-placeholder" data-pane-id="pane-6" data-pane-index="6" tabindex="-1" aria-label="屏幕 7" hidden>
+            <header class="oar-pane-head">
+              <span class="oar-pane-title"><span class="oar-pane-chip">7</span><span>屏幕 7</span></span>
+              <select class="oar-pane-device" data-pane-device="6" aria-label="屏幕 7 设备选择">
+                <option value="">选择设备…</option>
+              </select>
+              <span class="oar-pane-state">空位</span>
+            </header>
+            <div class="oar-pane-stage">
+              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="6"><span>等待接入画面</span></div>
+            </div>
+          </article>
+          <article class="oar-pane is-placeholder" data-pane-id="pane-7" data-pane-index="7" tabindex="-1" aria-label="屏幕 8" hidden>
+            <header class="oar-pane-head">
+              <span class="oar-pane-title"><span class="oar-pane-chip">8</span><span>屏幕 8</span></span>
+              <select class="oar-pane-device" data-pane-device="7" aria-label="屏幕 8 设备选择">
+                <option value="">选择设备…</option>
+              </select>
+              <span class="oar-pane-state">空位</span>
+            </header>
+            <div class="oar-pane-stage">
+              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="7"><span>等待接入画面</span></div>
+            </div>
+          </article>
+          <article class="oar-pane is-placeholder" data-pane-id="pane-8" data-pane-index="8" tabindex="-1" aria-label="屏幕 9" hidden>
+            <header class="oar-pane-head">
+              <span class="oar-pane-title"><span class="oar-pane-chip">9</span><span>屏幕 9</span></span>
+              <select class="oar-pane-device" data-pane-device="8" aria-label="屏幕 9 设备选择">
+                <option value="">选择设备…</option>
+              </select>
+              <span class="oar-pane-state">空位</span>
+            </header>
+            <div class="oar-pane-stage">
+              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="8"><span>等待接入画面</span></div>
+            </div>
+          </article>
+          <article class="oar-pane is-placeholder" data-pane-id="pane-9" data-pane-index="9" tabindex="-1" aria-label="屏幕 10" hidden>
+            <header class="oar-pane-head">
+              <span class="oar-pane-title"><span class="oar-pane-chip">10</span><span>屏幕 10</span></span>
+              <select class="oar-pane-device" data-pane-device="9" aria-label="屏幕 10 设备选择">
+                <option value="">选择设备…</option>
+              </select>
+              <span class="oar-pane-state">空位</span>
+            </header>
+            <div class="oar-pane-stage">
+              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="9"><span>等待接入画面</span></div>
+            </div>
+          </article>
+          <article class="oar-pane is-placeholder" data-pane-id="pane-10" data-pane-index="10" tabindex="-1" aria-label="屏幕 11" hidden>
+            <header class="oar-pane-head">
+              <span class="oar-pane-title"><span class="oar-pane-chip">11</span><span>屏幕 11</span></span>
+              <select class="oar-pane-device" data-pane-device="10" aria-label="屏幕 11 设备选择">
+                <option value="">选择设备…</option>
+              </select>
+              <span class="oar-pane-state">空位</span>
+            </header>
+            <div class="oar-pane-stage">
+              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="10"><span>等待接入画面</span></div>
+            </div>
+          </article>
+          <article class="oar-pane is-placeholder" data-pane-id="pane-11" data-pane-index="11" tabindex="-1" aria-label="屏幕 12" hidden>
+            <header class="oar-pane-head">
+              <span class="oar-pane-title"><span class="oar-pane-chip">12</span><span>屏幕 12</span></span>
+              <select class="oar-pane-device" data-pane-device="11" aria-label="屏幕 12 设备选择">
+                <option value="">选择设备…</option>
+              </select>
+              <span class="oar-pane-state">空位</span>
+            </header>
+            <div class="oar-pane-stage">
+              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="11"><span>等待接入画面</span></div>
+            </div>
+          </article>
+          <article class="oar-pane is-placeholder" data-pane-id="pane-12" data-pane-index="12" tabindex="-1" aria-label="屏幕 13" hidden>
+            <header class="oar-pane-head">
+              <span class="oar-pane-title"><span class="oar-pane-chip">13</span><span>屏幕 13</span></span>
+              <select class="oar-pane-device" data-pane-device="12" aria-label="屏幕 13 设备选择">
+                <option value="">选择设备…</option>
+              </select>
+              <span class="oar-pane-state">空位</span>
+            </header>
+            <div class="oar-pane-stage">
+              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="12"><span>等待接入画面</span></div>
+            </div>
+          </article>
+          <article class="oar-pane is-placeholder" data-pane-id="pane-13" data-pane-index="13" tabindex="-1" aria-label="屏幕 14" hidden>
+            <header class="oar-pane-head">
+              <span class="oar-pane-title"><span class="oar-pane-chip">14</span><span>屏幕 14</span></span>
+              <select class="oar-pane-device" data-pane-device="13" aria-label="屏幕 14 设备选择">
+                <option value="">选择设备…</option>
+              </select>
+              <span class="oar-pane-state">空位</span>
+            </header>
+            <div class="oar-pane-stage">
+              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="13"><span>等待接入画面</span></div>
+            </div>
+          </article>
+          <article class="oar-pane is-placeholder" data-pane-id="pane-14" data-pane-index="14" tabindex="-1" aria-label="屏幕 15" hidden>
+            <header class="oar-pane-head">
+              <span class="oar-pane-title"><span class="oar-pane-chip">15</span><span>屏幕 15</span></span>
+              <select class="oar-pane-device" data-pane-device="14" aria-label="屏幕 15 设备选择">
+                <option value="">选择设备…</option>
+              </select>
+              <span class="oar-pane-state">空位</span>
+            </header>
+            <div class="oar-pane-stage">
+              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="14"><span>等待接入画面</span></div>
+            </div>
+          </article>
+          <article class="oar-pane is-placeholder" data-pane-id="pane-15" data-pane-index="15" tabindex="-1" aria-label="屏幕 16" hidden>
+            <header class="oar-pane-head">
+              <span class="oar-pane-title"><span class="oar-pane-chip">16</span><span>屏幕 16</span></span>
+              <select class="oar-pane-device" data-pane-device="15" aria-label="屏幕 16 设备选择">
+                <option value="">选择设备…</option>
+              </select>
+              <span class="oar-pane-state">空位</span>
+            </header>
+            <div class="oar-pane-stage">
+              <div class="oar-pane-video oar-pane-video-placeholder" data-pane-video="15"><span>等待接入画面</span></div>
+            </div>
+          </article>
+        </div>
+      </div>
     </div>
   </section>
 
@@ -1183,8 +1159,9 @@ $('refreshBtn').onclick = ()=>{ loadStatus(); loadAudit(); toast('已刷新'); }
 document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));
   b.classList.add('on');
-  ['dash','hosts','tokens','audit','remote','terminal','tools','access','settings'].forEach(t=>
+  ['dash','hosts','tokens','audit','remote','multipane','terminal','tools','access','settings'].forEach(t=>
     $('tab-'+t).classList.toggle('hidden', t!==b.dataset.tab));
+  if(window.oarOnTabSwitch) oarOnTabSwitch(b.dataset.tab);
   if(b.dataset.tab==='audit') loadAudit();
   if(b.dataset.tab==='terminal' && window.termRefreshDevices) termRefreshDevices();
 });
@@ -1301,8 +1278,11 @@ $('pwChange').onclick = async ()=>{
 <script src="/static/terminal.js?v=0.8.15"></script>
 <script src="/static/remote.js?v=0.8.15"></script>
 <script>
-// 多屏整合：每格克隆完整远控 DOM + 独立 createRemotePane 实例。
-// 第 1 格就是默认实例（单屏行为不变，顶部栏仍是它的控制栏）；
+// 多屏中控整合：与单屏「远程桌面」完全独立的视图与实例。
+// 每格克隆远控画面 DOM + 独立 createRemotePane 实例（mpane-N），
+// 格头极简（设备下拉 + 连接/观看/断开），无状态行/Mac 权限栏/
+// 状态框复选框（Mac 权限在控制中心里，状态框显隐也在控制中心）。
+// 切走本页只隐藏不销毁连接，切回恢复焦点与悬浮组件位置；
 // 增格新建空位实例，减格销毁多余格会话，布局切换不重连已有格。
 (function(){
   const grid = document.getElementById('oarPaneGrid');
@@ -1315,10 +1295,10 @@ $('pwChange').onclick = async ()=>{
   const entries = new Map(); // index -> {article, pane}
   // Pristine templates captured before any connection mutates them.
   const wrapTemplate = document.getElementById('remoteWrap');
-  const tccBarTemplate = document.getElementById('remoteTccBar');
-  const tccGuideTemplate = document.getElementById('remoteTccGuide');
   const placeholderHtml = articles.map(a => a.innerHTML);
-  let layout = 1;
+  let layout = 4;
+  let multiActive = false; // 多屏页是否当前可见（决定键盘/音频焦点归属）
+  let lastFocusIndex = 0;
   let layoutSeq = 0;
 
   function hostOptions(){
@@ -1336,12 +1316,6 @@ $('pwChange').onclick = async ()=>{
       sel.innerHTML = opts;
       if(Array.from(sel.options).some(o => o.value === cur)) sel.value = cur;
     }
-    const first = entries.get(0);
-    const top = document.getElementById('remoteHost');
-    if(first && top){
-      const sel = first.article.querySelector('.oar-pane-device');
-      if(sel && sel.value !== top.value) sel.value = top.value;
-    }
   }
   window.oarSyncPaneHosts = syncHosts;
 
@@ -1358,6 +1332,7 @@ $('pwChange').onclick = async ()=>{
   function focusIndex(index){
     const entry = entries.get(index);
     if(!entry || entry.article.hidden) return;
+    lastFocusIndex = index;
     manager.focus(entry.pane.id);
     refreshFocusClasses();
   }
@@ -1430,30 +1405,29 @@ $('pwChange').onclick = async ()=>{
     bar.innerHTML =
       '<button type="button" class="oar-pane-btn" data-act="control">连接</button>' +
       '<button type="button" class="oar-pane-btn ghost" data-act="watch">观看</button>' +
-      '<button type="button" class="oar-pane-btn ghost" data-act="stop">断开</button>' +
-      '<button type="button" class="oar-pane-btn ghost" data-act="fullscreen">全屏</button>' +
-      '<button type="button" class="oar-pane-btn ghost hidden" id="remoteKbBtn">键盘</button>' +
-      '<button type="button" class="oar-pane-btn ghost hidden" id="remoteFloatMouseToggle">悬浮鼠标</button>' +
-      '<label class="hud-switch oar-pane-hud-switch">' +
-      '<input type="checkbox" id="remoteHudToggle" checked>状态框</label>';
+      '<button type="button" class="oar-pane-btn ghost" data-act="stop">断开</button>';
     head.insertBefore(bar, head.querySelector('.oar-pane-state'));
-    const sub = document.createElement('div');
-    sub.className = 'oar-pane-subbar';
-    sub.innerHTML = '<span class="muted oar-pane-info" id="remoteInfo">' +
-      '选一台在线电脑，点「连接」操控，或点「观看」只看画面</span>';
-    if(tccBarTemplate) sub.appendChild(tccBarTemplate.cloneNode(true));
-    if(tccGuideTemplate) sub.appendChild(tccGuideTemplate.cloneNode(true));
-    article.insertBefore(sub, article.querySelector('.oar-pane-stage'));
     const stage = article.querySelector('.oar-pane-stage');
     stage.innerHTML = '';
     const wrap = wrapTemplate.cloneNode(true);
-    wrap.classList.remove('oar-pane-video-primary', 'is-pseudo-fs', 'kb-open');
+    wrap.classList.add('oar-pane-video');
+    wrap.classList.remove('is-pseudo-fs', 'kb-open');
     wrap.style.paddingBottom = '';
-    // The template may carry pane-0's live state; a new cell starts clean.
+    // The template may carry the single-screen pane's live state and
+    // overlay pixel positions (sized for the big single wrap); a new
+    // cell starts clean and overlays re-anchor inside this cell.
+    // Without clearing left/top the ⚙/HUD land outside the small
+    // cell (overflow hidden) and look "gone".
     const hud = wrap.querySelector('#remoteHud');
-    if(hud){ hud.innerHTML = ''; hud.classList.add('hidden'); }
+    if(hud){ hud.innerHTML = ''; hud.classList.add('hidden');
+      hud.style.left = hud.style.top = hud.style.right = hud.style.bottom = ''; }
+    const ccBtn = wrap.querySelector('#remoteCcBtn');
+    if(ccBtn){ ccBtn.classList.remove('hidden');
+      ccBtn.style.left = ccBtn.style.top = '';
+      ccBtn.style.right = '8px'; ccBtn.style.bottom = 'auto'; }
     const cc = wrap.querySelector('#remoteCc');
-    if(cc) cc.classList.add('hidden');
+    if(cc){ cc.classList.add('hidden');
+      cc.style.left = cc.style.top = cc.style.right = cc.style.bottom = ''; }
     const clip = wrap.querySelector('#ccClipText');
     if(clip) clip.value = '';
     const fileList = wrap.querySelector('#ccFileList');
@@ -1473,61 +1447,42 @@ $('pwChange').onclick = async ()=>{
         if(act === 'control') pane.connect(undefined, 'control').catch(()=>{});
         else if(act === 'watch') pane.connect(undefined, 'watch').catch(()=>{});
         else if(act === 'stop') pane.disconnect();
-        else if(act === 'fullscreen') pane.remoteFullscreen();
       });
     });
-    const kb = article.querySelector('#remoteKbBtn');
-    if(kb) kb.addEventListener('click', () => pane.remoteToggleKeyboard());
-    const fm = article.querySelector('#remoteFloatMouseToggle');
-    if(fm) fm.addEventListener('click', () => pane.remoteToggleFloatMouse());
-    const hud = article.querySelector('#remoteHudToggle');
-    if(hud) hud.addEventListener('change', () => pane.remoteHudVisible());
   }
 
   function ensurePane(index){
     if(entries.has(index)) return entries.get(index);
     const article = articles[index];
-    let pane;
-    if(index === 0){
-      pane = defaultRemotePane; // legacy globals + top bar stay as-is
-      const sel = article.querySelector('.oar-pane-device');
-      sel.addEventListener('change', () => {
-        const top = document.getElementById('remoteHost');
-        if(top){ top.value = sel.value; top.dispatchEvent(new Event('change')); }
-      });
-      const top = document.getElementById('remoteHost');
-      if(top) top.addEventListener('change', syncHosts);
-    }else{
-      buildClone(article, index);
-      pane = createRemotePane({
-        id: 'pane-' + index,
-        root: article,
-        focused: false,
-        storagePrefix: 'oar-pane-' + index + '-',
-        onEvent: (type, detail) => {
-          if(type === 'connected') setState(article, '已连接');
-          else if(type === 'disconnected') setState(article, '空位');
-          else if(type === 'reconnecting') setState(article, '重连中');
-          else if(type === 'recovered') setState(article, '已连接');
-          else if(type === 'mode-changed')
-            setState(article, detail.mode === 'watch' ? '观看中' : '操控中');
-          else if(type === 'focus-changed') refreshFocusClasses();
-        },
-      });
-      rebindClone(article, pane);
-      wireHeader(article, pane);
-    }
+    buildClone(article, index);
+    const pane = createRemotePane({
+      id: 'mpane-' + index,
+      root: article,
+      focused: false,
+      storagePrefix: 'oar-mpane-' + index + '-',
+      onEvent: (type, detail) => {
+        if(type === 'connected') setState(article, '已连接');
+        else if(type === 'disconnected') setState(article, '空位');
+        else if(type === 'reconnecting') setState(article, '重连中');
+        else if(type === 'recovered') setState(article, '已连接');
+        else if(type === 'mode-changed')
+          setState(article, detail.mode === 'watch' ? '观看中' : '操控中');
+        else if(type === 'focus-changed') refreshFocusClasses();
+      },
+    });
+    rebindClone(article, pane);
+    wireHeader(article, pane);
     const entry = {article, pane};
     entries.set(index, entry);
     manager.add(pane);
-    if(index > 0) pane.mount(article);
+    pane.mount(article);
     syncHosts();
     return entry;
   }
 
   async function dropPane(index){
     const entry = entries.get(index);
-    if(!entry || index === 0) return;
+    if(!entry) return;
     entries.delete(index);
     await manager.remove(entry.pane.id); // destroys session + listeners
     entry.article.innerHTML = placeholderHtml[index];
@@ -1558,10 +1513,45 @@ $('pwChange').onclick = async ()=>{
       if(seq !== layoutSeq) return; // a newer layout click took over
     }
     const focused = manager.focused();
-    if(!focused || Number(focused.id.replace('pane-', '')) >= next) focusIndex(0);
+    if(!focused || Number(focused.id.replace('mpane-', '')) >= next) focusIndex(0);
     refreshFocusClasses();
     syncHosts();
+    repositionOverlays();
   }
+
+  function repositionOverlays(){
+    // ⚙/HUD anchor to their cell; recompute once cells have real
+    // size (layout change / returning to this tab), otherwise a
+    // position computed while hidden sticks outside the cell.
+    requestAnimationFrame(() => {
+      for(const {article, pane} of entries.values()){
+        if(!article.hidden && pane.remotePositionOverlays)
+          pane.remotePositionOverlays();
+      }
+    });
+  }
+
+  // Tab switch: connections in both views stay alive; only the
+  // keyboard/audio focus moves to the visible view.
+  window.oarOnTabSwitch = function(tab){
+    multiActive = tab === 'multipane';
+    if(multiActive){
+      if(typeof defaultRemotePane !== 'undefined')
+        defaultRemotePane.setFocused(false);
+      focusIndex(Math.min(lastFocusIndex, layout - 1));
+      refreshFocusClasses();
+      repositionOverlays();
+    }else{
+      for(const {pane} of entries.values()) pane.setFocused(false);
+      if(tab === 'remote' && typeof defaultRemotePane !== 'undefined'){
+        defaultRemotePane.setFocused(true);
+        requestAnimationFrame(() => {
+          if(defaultRemotePane.remotePositionOverlays)
+            defaultRemotePane.remotePositionOverlays();
+        });
+      }
+    }
+  };
 
   buttons.forEach(btn =>
     btn.addEventListener('click', () => { applyLayout(btn.dataset.oarLayout); }));
@@ -1574,8 +1564,11 @@ $('pwChange').onclick = async ()=>{
     if(article && !article.hidden) focusIndex(Number(article.dataset.paneIndex));
   });
 
-  ensurePane(0);
-  applyLayout(grid.dataset.layout || 1);
+  applyLayout(grid.dataset.layout || 4);
+  // Start unfocused: single-screen view owns keyboard/audio until
+  // the user actually opens 多屏中控 (oarOnTabSwitch restores focus).
+  for(const {pane} of entries.values()) pane.setFocused(false);
+  refreshFocusClasses();
   window.oarPaneManager = manager;
   window.oarApplyPaneLayout = applyLayout;
 })();
