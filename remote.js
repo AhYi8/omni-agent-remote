@@ -6,16 +6,31 @@
 // disconnect recovery are all per-pane. A default pane is created at load and
 // its API is re-exported as the legacy globals, so single-pane behaviour and
 // admin.html inline handlers are unchanged.
-// Pane options: {id, root, host, focused, storagePrefix, onEvent, toast, api}
+// Pane options: {id, root, host, focused, storagePrefix, onEvent, toast, api,
+//                duplicateHostChecker}
 //   root: this pane's DOM container; every id lookup is scoped inside it, so
 //         the layout layer clones the existing remote DOM per cell and ids
 //         may repeat across cells. Create the pane after its DOM exists.
+//   duplicateHostChecker(host) -> other pane|null: same-host guard for a
+//         standalone pane that is not managed by createRemotePaneManager.
+//         Without a manager and without this option a standalone pane has
+//         NO same-host checker (it cannot see other panes), so duplicate
+//         hosts are not rejected. The manager installs its own checker via
+//         setDuplicateHostChecker(), which takes precedence while managed.
+//         The checker receives the host exactly as entered (display/intent
+//         keep the original value); compare with pane.normalizeHost()
+//         (trim + lower-case) so ' HostA ' and 'hosta' count as one host.
 //   onEvent(type, detail): 'status' | 'connected' | 'disconnected' |
 //         'reconnecting' | 'recovered' | 'mode-changed' | 'focus-changed',
 //         detail always carries the pane id.
 // Keyboard input goes only to the focused pane; audio plays only from the
 // focused pane. Expects shared console globals from admin.html: $
 // (getElementById), toast, api (overridable per pane via options).
+// Host identity key for same-host comparisons only: trim + lower-case.
+// Display and stored host intent always keep the original entered value.
+function remoteHostKey(host){
+  return String(host == null ? '' : host).trim().toLowerCase();
+}
 function createRemotePane(options){
 options = options || {};
 const paneId = options.id || 'pane';
@@ -29,10 +44,22 @@ const paneListeners = [];
 const paneObservers = [];
 let paneFocusRequester = null; // set by manager: () => manager.focus(paneId)
 let paneDuplicateHostChecker = null; // set by manager: (host) => other pane|null
+// Standalone injection (options.duplicateHostChecker): used only while no
+// manager checker is installed; see the options note at the top.
+let paneInjectedDuplicateHostChecker =
+  (typeof options.duplicateHostChecker === 'function')
+    ? options.duplicateHostChecker : null;
 const paneDestroyHooks = [];
 function paneDuplicateHost(host){
-  if(!host || typeof paneDuplicateHostChecker !== 'function') return null;
-  try{ return paneDuplicateHostChecker(host) || null; }catch(_){ return null; }
+  if(!remoteHostKey(host)) return null;
+  const checker = (typeof paneDuplicateHostChecker === 'function')
+    ? paneDuplicateHostChecker : paneInjectedDuplicateHostChecker;
+  if(typeof checker !== 'function') return null;
+  try{ return checker(host) || null; }catch(_){ return null; }
+}
+function paneIsOwnHost(host){
+  const key = remoteHostKey(host);
+  return !!key && !!remote && remoteHostKey(remote.host) === key;
 }
 function paneDuplicateHostError(host){
   return new Error('duplicate host pane: ' + host +
@@ -1829,83 +1856,132 @@ function remoteApplyServerMode(cur, mode, version){
 // restarts ffmpeg at a new resolution/fps and the old decoder freezes
 // on the last frame instead of picking up the new stream.
 async function remoteConnectWhep(reason){
-  if(!remote || remote.reconnecting) return;
+  if(paneDestroyed || !remote || remote.reconnecting) return;
   const cur = remote;
-  const gen = remote.gen;
-  remote.reconnecting = true;
-  remote.lastReconnect = Date.now();
+  const gen = cur.gen;
+  const sid = cur.session_id;
+  // Capture this session's WHEP endpoint/credentials up front: reading
+  // remote.whep_url after an await could pick up a NEW session's URL and
+  // post this pc's offer to it if the pane switched sessions meanwhile.
+  const whepUrl = cur.whep_url;
+  const viewUser = cur.view_user, viewKey = cur.view_key;
+  cur.reconnecting = true;
+  cur.lastReconnect = Date.now();
   if(reason) remoteStatus(reason + (remoteInputBlocked() ? '，正在重新连接画面…' : '，正在重新连接画面…（操控不受影响）'));
-  const old = remote.pc;
+  const old = cur.pc;
   const pc = new RTCPeerConnection();
-  remote.pc = pc;
-  remoteVideoMetrics(remote);
+  cur.pc = pc;
+  remoteVideoMetrics(cur);
+  // Stale = pane destroyed, session object replaced, generation/session
+  // moved on, or this pc superseded. Checked before AND after every
+  // await below (createOffer/setLocalDescription/ICE gather/fetch/
+  // r.text()/setRemoteDescription), in particular right before fetch so
+  // a late offer is never posted, and right before applying the answer.
+  const whepStale = () => paneDestroyed || remote !== cur ||
+    cur.gen !== gen || cur.session_id !== sid || cur.pc !== pc;
+  const abortWhep = () => {
+    // Late/expired attempt: close the pc and stop any tracks it already
+    // delivered. The server session itself is stopped by the existing
+    // destroy/remoteStop/remoteStart-stale paths, not duplicated here.
+    try{ pc.close(); }catch(e){}
+    if(cur.whepPeer === pc){
+      const stream = cur.whepStream;
+      cur.whepStream = null; cur.whepPeer = null;
+      try{
+        const v = $('remoteVideo');
+        if(v && stream && v.srcObject === stream) v.srcObject = null;
+      }catch(e){}
+      try{
+        const tracks = (stream && typeof stream.getTracks === 'function')
+          ? stream.getTracks() : [];
+        for(const track of tracks){ try{ track.stop(); }catch(e){} }
+      }catch(e){}
+    }
+    if(cur.pc === pc) cur.pc = null;
+  };
+  const abortIfStale = () => {
+    if(!whepStale()) return false;
+    abortWhep();
+    return true;
+  };
   pc.addTransceiver('video', {direction:'recvonly'});
   pc.ontrack = ev=>{ try{ ev.receiver.jitterBufferTarget = 0; }catch(e){}
     try{ ev.receiver.playoutDelayHint = 0; }catch(e){}
-    if(!remote || remote.gen !== gen || remote.pc !== pc) return;
-    remote.whepStream = ev.streams[0] || new MediaStream([ev.track]);
-    remote.whepPeer = pc;
-    if(remote.p2pActive) return;
+    if(whepStale()) return;
+    cur.whepStream = ev.streams[0] || new MediaStream([ev.track]);
+    cur.whepPeer = pc;
+    if(cur.p2pActive) return;
     const v = $('remoteVideo');
-    v.srcObject = remote.whepStream;
-    remoteVideoMetrics(remote);
+    v.srcObject = cur.whepStream;
+    remoteVideoMetrics(cur);
     v.play().catch(()=>{});
     remoteMarkFrame();
   };
   pc.onconnectionstatechange = ()=>{
-    if(!remote || remote.pc !== pc || remote.p2pActive) return;
+    if(whepStale() || cur.p2pActive) return;
     if(pc.connectionState==='failed' ||
        pc.connectionState==='disconnected')
       remoteReconnectSoon('画面连接断了');
   };
   try{
+    if(abortIfStale()) return;
     const offer = await pc.createOffer();
+    if(abortIfStale()) return;
     await pc.setLocalDescription(offer);
+    if(abortIfStale()) return;
     await new Promise(res=>{
       if(pc.iceGatheringState==='complete') return res();
       pc.onicegatheringstatechange = ()=>{
         if(pc.iceGatheringState==='complete') res(); };
       setTimeout(res, 800);
     });
-    const r = await fetch(remote.whep_url, {method:'POST',
+    if(abortIfStale()) return;
+    const r = await fetch(whepUrl, {method:'POST',
       headers:{'Content-Type':'application/sdp',
-        'Authorization':'Basic '+btoa(remote.view_user+':'+remote.view_key)},
+        'Authorization':'Basic '+btoa(viewUser+':'+viewKey)},
       body: pc.localDescription.sdp});
+    if(abortIfStale()) return;
     if(!r.ok) throw new Error('播放连接失败 HTTP '+r.status+
       '（反代 /remote/ 或 UDP/TCP 8189 可能没通）');
-    await pc.setRemoteDescription({type:'answer', sdp: await r.text()});
-    if(remote !== cur || remote.gen !== gen){ pc.close(); return; }
+    const answerSdp = await r.text();
+    if(abortIfStale()) return;
+    await pc.setRemoteDescription({type:'answer', sdp: answerSdp});
+    if(abortIfStale()) return;
     if(old && old !== pc){ try{ old.close(); }catch(e){} }
     remoteMarkFrame();
-    const wasFailing = (remote.failCount || 0) > 0;
-    remote.failSince = 0; remote.failCount = 0; remote.lastWhepError = null;
+    const wasFailing = (cur.failCount || 0) > 0;
+    cur.failSince = 0; cur.failCount = 0; cur.lastWhepError = null;
     if(wasFailing){ toast('画面已恢复'); paneEmit('recovered', {via: 'whep', host: paneHost || ''}); }
-    remote.noticeCode = null; remote.noticeAt = 0; remote.noticeFrames = 0;
-    remoteStatus(remoteConnectedStatusText(remote));
+    cur.noticeCode = null; cur.noticeAt = 0; cur.noticeFrames = 0;
+    remoteStatus(remoteConnectedStatusText(cur));
   }catch(e){
-    if(remote === cur && remote.gen === gen){
+    if(whepStale()){
+      abortWhep();
+    }else{
       // Transient 404 while ffmpeg restarts between tiers is normal:
       // retry silently at first, then explain in plain words with the
       // retry count and next delay. Backoff grows to a 15s cap.
-      if(!remote.failSince) remote.failSince = Date.now();
-      remote.failCount = (remote.failCount||0)+1;
-      remote.lastWhepError = e;
-      const backoff = remoteBackoffDelay(remote.failCount-1, 250, 15000);
-      if(Date.now()-remote.failSince > 5000 || remote.failCount >= 3){
+      if(!cur.failSince) cur.failSince = Date.now();
+      cur.failCount = (cur.failCount||0)+1;
+      cur.lastWhepError = e;
+      const backoff = remoteBackoffDelay(cur.failCount-1, 250, 15000);
+      if(Date.now()-cur.failSince > 5000 || cur.failCount >= 3){
         const why = /HTTP 404/.test(String(e && e.message || e))
           ? '电脑推流正在重启或还没准备好'
           : remotePlainReason(e);
-        remoteStatus('画面暂时连不上：'+why+'（第 '+remote.failCount+
+        remoteStatus('画面暂时连不上：'+why+'（第 '+cur.failCount+
           ' 次重试，约 '+Math.max(1, Math.round(backoff/1000))+' 秒后再试'+
           (remoteInputBlocked() ? '）' : '，操控不受影响）'));
       }
-      clearTimeout(remote.reconnectTimer);
-      remote.reconnectTimer = setTimeout(()=>{
-        if(remote === cur && remote.gen===gen) remoteConnectWhep('');
+      clearTimeout(cur.reconnectTimer);
+      cur.reconnectTimer = setTimeout(()=>{
+        if(!paneDestroyed && remote === cur && cur.gen===gen &&
+           cur.session_id===sid) remoteConnectWhep('');
       }, backoff);
     }
   }finally{
-    if(remote === cur && remote.gen === gen) remote.reconnecting = false;
+    if(remote === cur && cur.gen === gen && cur.session_id === sid)
+      cur.reconnecting = false;
   }
 }
 // Debounced reconnect with cooldown so a flapping stream cannot spin
@@ -2162,8 +2238,8 @@ async function remoteStart(mode = 'control', opts = {}){
   if(paneDestroyed) return; // destroyed pane must not revive
   const targetMode = (mode === 'watch') ? 'watch' : 'control';
   const host = (opts && opts.host) || ($('remoteHost') ? $('remoteHost').value : '') || paneHost || '';
-  if(!host){ toast('先选一台电脑'); return; }
-  if(!(opts && opts.force) && remote && remote.host === host){
+  if(!remoteHostKey(host)){ toast('先选一台电脑'); return; }
+  if(!(opts && opts.force) && paneIsOwnHost(host)){
     if(remoteGetMode() === targetMode){
       toast(targetMode === 'watch' ? '当前已在观看模式' : '当前已在操控模式');
       return;
@@ -2176,7 +2252,7 @@ async function remoteStart(mode = 'control', opts = {}){
   // a host another pane already claims. Reject before touching this
   // pane's existing session or host intent, and never create a session.
   // Restarting this pane's own live session on the same host is exempt.
-  if(!(remote && remote.host === host) && paneDuplicateHost(host)){
+  if(!paneIsOwnHost(host) && paneDuplicateHost(host)){
     toast('这台电脑已在另一个窗格打开，不能重复连接');
     remoteStatus('连接被拒绝：这台电脑已在另一个窗格打开（同 host 不允许双开）');
     throw paneDuplicateHostError(host);
@@ -4521,6 +4597,7 @@ const paneApi = {
     remoteStartSeq++;
     remoteStarting = false;
     paneDuplicateHostChecker = null;
+    paneInjectedDuplicateHostChecker = null;
     for(const hook of paneDestroyHooks){ try{ hook(); }catch(_){} }
     paneDestroyHooks.length = 0;
     // Stop media tracks before remoteStop drops the stream references.
@@ -4558,7 +4635,7 @@ const paneApi = {
     // rejected connect leaves getHost()/the selector untouched.
     const target = host || paneHost ||
       (($('remoteHost') && $('remoteHost').value) || '');
-    if(target && !(remote && remote.host === target) &&
+    if(target && !paneIsOwnHost(target) &&
        paneDuplicateHost(target)){
       toast('这台电脑已在另一个窗格打开，不能重复连接');
       remoteStatus('连接被拒绝：这台电脑已在另一个窗格打开（同 host 不允许双开）');
@@ -4585,6 +4662,9 @@ const paneApi = {
   setDuplicateHostChecker(fn){
     paneDuplicateHostChecker = (typeof fn === 'function') ? fn : null;
   },
+  // Host identity key (trim + lower-case) for duplicateHostChecker authors;
+  // display/intent keep the original entered value.
+  normalizeHost: remoteHostKey,
   setMode(mode){ return remoteSetMode(mode); },
   getMode(){ return remoteGetMode(); },
   isInputBlocked(){ return remoteInputBlocked(); },
@@ -4812,12 +4892,13 @@ function createRemotePaneManager(managerOptions){
       if(existing && existing !== pane)
         throw new Error('duplicate pane id: ' + pane.id);
       const findDuplicate = host => {
-        if(!host || allowDup) return null;
+        const key = remoteHostKey(host);
+        if(!key || allowDup) return null;
         for(const other of panes.values()){
           if(other !== pane &&
              !(typeof other.isDestroyed === 'function' && other.isDestroyed()) &&
              typeof other.getHost === 'function' &&
-             other.getHost() === host) return other;
+             remoteHostKey(other.getHost()) === key) return other;
         }
         return null;
       };
