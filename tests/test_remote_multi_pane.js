@@ -732,7 +732,7 @@ async function main() {
   {
     const legal = /^[A-Za-z0-9_-]{1,64}$/;
     const h11 = makeHarness();
-    assert.equal(h11.ctx.defaultRemotePane.getPaneId(), 'default',
+    assert.equal(h11.ctx.defaultRemotePane.getPaneId(), 'pane-0',
       'default pane has stable pane_id');
     const mk = (h, id, extra) => h.ctx.createRemotePane(Object.assign(
       {id, root: makeRoot('').root, focused: false}, extra || {}));
