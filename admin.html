@@ -401,13 +401,8 @@ background-clip:content-box}
   </section>
 
   <section id="tab-multipane" class="hidden">
-    <div class="card"><h2>多屏中控</h2>
       <div id="oarPaneShell" class="oar-panes" data-oar-panes="shell">
         <div class="oar-pane-toolbar">
-          <div class="oar-pane-toolbar-copy">
-            <strong>多屏中控</strong>
-            <span class="oar-pane-toolbar-hint">每格独立连接一台设备；切走本页连接不断开，切回继续</span>
-          </div>
           <div class="oar-layout-switch" role="group" aria-label="分屏布局">
             <button type="button" class="oar-layout-btn" data-oar-layout="1" aria-pressed="false">1 屏</button>
             <button type="button" class="oar-layout-btn" data-oar-layout="2" aria-pressed="false">2 屏</button>
@@ -415,6 +410,7 @@ background-clip:content-box}
             <button type="button" class="oar-layout-btn" data-oar-layout="9" aria-pressed="false">9 屏</button>
             <button type="button" class="oar-layout-btn" data-oar-layout="16" aria-pressed="false">16 屏</button>
           </div>
+          <button type="button" id="oarMultiFsBtn" class="oar-multi-fs-btn" aria-pressed="false" title="把所有分屏一起铺满屏幕，按 Esc 退出">⛶ 全屏中控</button>
         </div>
         <div id="oarPaneGrid" class="oar-pane-grid" data-layout="4" aria-label="分屏画面">
           <article class="oar-pane is-placeholder" data-pane-id="pane-0" data-pane-index="0" tabindex="-1" aria-label="屏幕 1">
@@ -611,7 +607,6 @@ background-clip:content-box}
           </article>
         </div>
       </div>
-    </div>
   </section>
 
   <section id="tab-terminal" class="hidden">
@@ -1290,6 +1285,9 @@ $('pwChange').onclick = async ()=>{
      typeof createRemotePaneManager !== 'function') return;
   const articles = Array.from(grid.querySelectorAll('.oar-pane[data-pane-id]'));
   const buttons = Array.from(document.querySelectorAll('.oar-layout-btn[data-oar-layout]'));
+  const shell = document.getElementById('oarPaneShell');
+  const toolbar = shell ? shell.querySelector('.oar-pane-toolbar') : null;
+  const multiFsBtn = document.getElementById('oarMultiFsBtn');
   const layouts = new Set([1, 2, 4, 9, 16]);
   const manager = createRemotePaneManager();
   const entries = new Map(); // index -> {article, pane}
@@ -1555,6 +1553,85 @@ $('pwChange').onclick = async ()=>{
 
   buttons.forEach(btn =>
     btn.addEventListener('click', () => { applyLayout(btn.dataset.oarLayout); }));
+
+  // 全屏中控：整个多屏容器一起全屏（不是单格远控全屏），格子铺满
+  // 屏幕，工具条悬浮顶部自动隐藏、鼠标移到顶部出现，Esc 退出。
+  // 这里不锁键盘（navigator.keyboard.lock 只属于单格全屏），所以
+  // Esc 是浏览器原生退出；单格自己的全屏/锁键逻辑不受影响，
+  // 从单格全屏退出会回到中控全屏并自动解锁（remote.js 按
+  // fullscreenElement 是否为本格 wrap 判断）。
+  let multiFsHideTimer = 0;
+  function multiFsElement(){
+    return document.fullscreenElement ||
+      document.webkitFullscreenElement || null;
+  }
+  function isMultiFullscreen(){ return !!shell && multiFsElement() === shell; }
+  function scheduleToolbarHide(ms){
+    clearTimeout(multiFsHideTimer);
+    if(!isMultiFullscreen() || !toolbar) return;
+    multiFsHideTimer = setTimeout(() =>
+      toolbar.classList.remove('is-visible'), ms || 2500);
+  }
+  function showToolbar(){
+    if(!toolbar) return;
+    toolbar.classList.add('is-visible');
+    scheduleToolbarHide(2500);
+  }
+  async function toggleMultiFullscreen(){
+    if(!shell) return;
+    if(isMultiFullscreen()){
+      try{
+        if(document.exitFullscreen) await document.exitFullscreen();
+        else if(document.webkitExitFullscreen) document.webkitExitFullscreen();
+      }catch(_){}
+      return;
+    }
+    try{
+      if(shell.requestFullscreen) await shell.requestFullscreen();
+      else if(shell.webkitRequestFullscreen) shell.webkitRequestFullscreen();
+      else toast('当前浏览器不支持全屏中控');
+    }catch(_){
+      toast('全屏中控没能打开，请检查浏览器权限');
+    }
+  }
+  function onMultiFullscreenChange(){
+    const on = isMultiFullscreen();
+    if(multiFsBtn){
+      multiFsBtn.textContent = on ? '⛶ 退出全屏' : '⛶ 全屏中控';
+      multiFsBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+    if(on){
+      showToolbar(); // 先露一下工具条，2.5 秒后自动隐藏
+      toast('已进入全屏中控，鼠标移到顶部可切换分屏，按 Esc 退出');
+      focusIndex(Math.min(lastFocusIndex, layout - 1));
+    }else{
+      clearTimeout(multiFsHideTimer);
+      if(toolbar) toolbar.classList.remove('is-visible');
+    }
+    repositionOverlays();
+  }
+  if(multiFsBtn)
+    multiFsBtn.addEventListener('click', () => { toggleMultiFullscreen(); });
+  document.addEventListener('fullscreenchange', onMultiFullscreenChange);
+  document.addEventListener('webkitfullscreenchange', onMultiFullscreenChange);
+  if(shell){
+    shell.addEventListener('pointermove', ev => {
+      if(!isMultiFullscreen()) return;
+      if(ev.clientY <= 48) showToolbar();
+    });
+    shell.addEventListener('pointerdown', ev => {
+      if(isMultiFullscreen() && ev.clientY <= 8) showToolbar();
+    }, true);
+  }
+  if(toolbar){
+    toolbar.addEventListener('pointerenter', () => {
+      clearTimeout(multiFsHideTimer);
+      toolbar.classList.add('is-visible');
+    });
+    toolbar.addEventListener('pointerleave', () => scheduleToolbarHide(800));
+  }
+  window.oarToggleMultiFullscreen = toggleMultiFullscreen;
+  window.oarIsMultiFullscreen = isMultiFullscreen;
   grid.addEventListener('pointerdown', ev => {
     const article = ev.target.closest && ev.target.closest('.oar-pane');
     if(article && !article.hidden) focusIndex(Number(article.dataset.paneIndex));

@@ -172,25 +172,29 @@ font-size:10.5px;font-weight:650;color:#aeb8cc}
 #ccDiagSec .diag-actions{margin-top:6px}
 
 /* OAR 多屏操控外壳：布局显隐不影响现有单屏 remote.js 的 DOM 与连接状态。 */
-.oar-panes{display:flex;flex-direction:column;gap:10px}
-.oar-pane-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
-.oar-pane-toolbar-copy{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
-.oar-pane-toolbar-copy strong{font-size:13px;color:#dce3f2}
-.oar-pane-toolbar-hint{font-size:12px;color:var(--muted)}
-.oar-layout-switch{display:inline-flex;align-items:center;gap:4px;padding:3px;border-radius:10px;
+.oar-panes{display:flex;flex-direction:column;gap:6px}
+/* 多屏页只有一行紧凑工具条（分屏切换 + 全屏中控），不占画面高度 */
+.oar-pane-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;
+flex-wrap:nowrap;height:36px;min-height:36px}
+.oar-layout-switch{display:inline-flex;align-items:center;gap:2px;padding:2px;border-radius:9px;
 background:#0c1018;border:1px solid var(--border)}
 .oar-layout-btn{background:transparent;color:var(--muted);border:1px solid transparent;border-radius:7px;
-padding:5px 10px;font-size:12px;line-height:1.3;cursor:pointer}
+padding:3px 9px;font-size:12px;line-height:1.3;cursor:pointer}
+.oar-multi-fs-btn{flex:0 0 auto;background:#0c1018;color:#dce3f2;
+border:1px solid var(--border);border-radius:9px;padding:5px 12px;
+font-size:12px;line-height:1.3;cursor:pointer;white-space:nowrap}
+.oar-multi-fs-btn:hover{filter:none;background:rgba(255,255,255,.07);color:var(--text)}
+.oar-multi-fs-btn:focus-visible{outline:2px solid rgba(79,140,255,.65);outline-offset:1px}
 .oar-layout-btn:hover{filter:none;background:rgba(255,255,255,.07);color:var(--text)}
 .oar-layout-btn.active{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:650}
 .oar-layout-btn:focus-visible{outline:2px solid rgba(79,140,255,.65);outline-offset:1px}
 .oar-pane-grid{display:grid;gap:8px;align-items:stretch;
 grid-template-columns:repeat(var(--oar-cols,1),minmax(0,1fr))}
-#oarPaneGrid[data-layout="1"]{--oar-cols:1}
-#oarPaneGrid[data-layout="2"]{--oar-cols:2}
-#oarPaneGrid[data-layout="4"]{--oar-cols:2}
-#oarPaneGrid[data-layout="9"]{--oar-cols:3}
-#oarPaneGrid[data-layout="16"]{--oar-cols:4}
+#oarPaneGrid[data-layout="1"]{--oar-cols:1;--oar-rows:1}
+#oarPaneGrid[data-layout="2"]{--oar-cols:2;--oar-rows:1}
+#oarPaneGrid[data-layout="4"]{--oar-cols:2;--oar-rows:2}
+#oarPaneGrid[data-layout="9"]{--oar-cols:3;--oar-rows:3}
+#oarPaneGrid[data-layout="16"]{--oar-cols:4;--oar-rows:4}
 .oar-pane{position:relative;display:flex;flex-direction:column;min-width:0;min-height:0;
 background:#0c1018;border:1px solid var(--border);border-radius:12px;overflow:hidden;
 transition:border-color .12s ease,box-shadow .12s ease}
@@ -230,9 +234,7 @@ font:10px/1.3 ui-monospace,Consolas,monospace;pointer-events:none}
 #remoteWrap.oar-pane-video:not(.is-pseudo-fs):not(:fullscreen){position:absolute;inset:0;
 min-height:0;width:100%;height:100%;border:0;border-radius:0;box-shadow:none}
 @media (max-width:720px){
-  .oar-pane-toolbar{align-items:flex-start}
-  .oar-pane-toolbar-hint{display:none}
-  .oar-layout-switch{width:100%;justify-content:space-between}
+  .oar-layout-switch{flex:1 1 auto;justify-content:space-between}
   .oar-layout-btn{flex:1 1 0;padding-left:4px;padding-right:4px}
   #oarPaneGrid[data-layout="2"]{--oar-cols:1}
   #oarPaneGrid[data-layout="4"],#oarPaneGrid[data-layout="9"],#oarPaneGrid[data-layout="16"]{--oar-cols:2}
@@ -246,3 +248,16 @@ min-height:0;width:100%;height:100%;border:0;border-radius:0;box-shadow:none}
 .oar-pane #remoteCcBtn{display:inline-flex;z-index:7}
 .oar-pane #remoteCc{z-index:6}
 .oar-pane #remoteHud{z-index:5}
+/* 全屏中控：整个多屏容器全屏，格子铺满无边距；工具条悬浮顶部，
+   默认滑出隐藏（.is-visible 时出现，JS 按鼠标位置/计时切换）。
+   单格自己的全屏仍是 wrap 全屏，与这里互不影响。 */
+#oarPaneShell:fullscreen{width:100%;height:100%;background:#000;gap:0}
+#oarPaneShell:fullscreen .oar-pane-toolbar{position:fixed;top:0;left:0;right:0;z-index:60;
+padding:6px 10px;background:rgba(10,13,20,.92);
+border-bottom:1px solid rgba(255,255,255,.1);
+transform:translateY(-110%);transition:transform .18s ease}
+#oarPaneShell:fullscreen .oar-pane-toolbar.is-visible{transform:none}
+#oarPaneShell:fullscreen .oar-pane-grid{flex:1 1 auto;min-height:0;height:100%;gap:2px;
+grid-template-rows:repeat(var(--oar-rows,1),minmax(0,1fr))}
+#oarPaneShell:fullscreen .oar-pane{border:0;border-radius:0}
+#oarPaneShell:fullscreen .oar-pane-stage{flex:1 1 auto;min-height:0;aspect-ratio:auto}

@@ -69,4 +69,64 @@ const tabSwitch = admin.slice(admin.indexOf('window.oarOnTabSwitch = function'),
                               admin.indexOf('buttons.forEach'));
 assert(!tabSwitch.includes('remoteStart') && !tabSwitch.includes('.connect('),
        'tab switch never auto-connects');
+
+// No title/description block on the multipane page: only one compact
+// toolbar row (layout switch + 全屏中控) above the grid.
+assert(!multi.includes('<h2>多屏中控</h2>'), 'multipane title removed');
+assert(!multi.includes('oar-pane-toolbar-copy'), 'toolbar copy removed');
+assert(!multi.includes('每格独立连接一台设备'), 'toolbar hint removed');
+assert(!css.includes('oar-pane-toolbar-copy') &&
+       !css.includes('oar-pane-toolbar-hint'), 'toolbar copy styles removed');
+assert(multi.includes('id="oarMultiFsBtn"'), 'fullscreen-center button');
+assert(multi.includes('全屏中控'), 'fullscreen-center label plain language');
+assert(css.includes('.oar-pane-toolbar{') && css.includes('height:36px'),
+       'toolbar is one compact 36px row');
+const toolbarAt = multi.indexOf('oar-pane-toolbar');
+assert(toolbarAt >= 0 && toolbarAt < multi.indexOf('oarPaneGrid'),
+       'toolbar sits above grid');
+for (const n of [1, 2, 4, 9, 16])
+  assert(multi.includes(`data-oar-layout="${n}"`),
+         `layout ${n} switch stays in multipane toolbar`);
+
+// 全屏中控: whole shell fullscreen (not a single pane wrap), floating
+// auto-hide toolbar, grid fills screen, Esc exits, no keyboard lock.
+assert(admin.includes('shell.requestFullscreen()'),
+       'fullscreen targets the whole multipane shell');
+assert(admin.includes('window.oarToggleMultiFullscreen'),
+       'fullscreen toggle exposed');
+assert(admin.includes("addEventListener('fullscreenchange', onMultiFullscreenChange)"),
+       'fullscreen change handled');
+assert(admin.includes('ev.clientY <= 48'),
+       'mouse to top edge reveals toolbar');
+assert(admin.includes("toolbar.classList.remove('is-visible')"),
+       'toolbar auto-hides');
+assert(admin.includes('按 Esc 退出'), 'Esc exit told to user plainly');
+const multiFsBlock = admin.slice(
+  admin.indexOf('// 全屏中控：整个多屏容器'),
+  admin.indexOf('window.oarIsMultiFullscreen'));
+assert(multiFsBlock.length > 0, 'fullscreen-center block present');
+assert(!multiFsBlock.includes('keyboard.lock(') &&
+       !multiFsBlock.includes('remoteLockKeys('),
+       'fullscreen-center never locks keyboard (single-pane lock only)');
+assert(css.includes('#oarPaneShell:fullscreen{'),
+       'shell fullscreen fills screen');
+assert(css.includes('#oarPaneShell:fullscreen .oar-pane-toolbar{position:fixed'),
+       'toolbar floats on top in fullscreen');
+assert(css.includes('transform:translateY(-110%)'),
+       'toolbar hidden by default in fullscreen');
+assert(css.includes('#oarPaneShell:fullscreen .oar-pane-toolbar.is-visible{transform:none}'),
+       'toolbar slides in when visible');
+assert(css.includes('grid-template-rows:repeat(var(--oar-rows,1),minmax(0,1fr))'),
+       'grid rows fill fullscreen height');
+assert(css.includes('#oarPaneShell:fullscreen .oar-pane-stage{flex:1 1 auto'),
+       'cell stage stretches in fullscreen (no fixed 16/9 letterbox row)');
+for (const [layout, rows] of [[1, 1], [2, 1], [4, 2], [9, 3], [16, 4]])
+  assert(css.includes(
+    `#oarPaneGrid[data-layout="${layout}"]{--oar-cols:`) &&
+    css.includes(`--oar-rows:${rows}}`),
+    `layout ${layout} declares ${rows} fullscreen row(s)`);
+// Esc in container fullscreen exits instead of forwarding to remote;
+// single-pane fullscreen (fsEl === own wrap) still forwards Esc.
+assert(remote.includes("key === 'Escape' && fsEl && fsEl !== $('remoteWrap')"),
+       'Esc not forwarded during container fullscreen');
 console.log('multi-pane integration ok');

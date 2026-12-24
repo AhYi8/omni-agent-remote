@@ -3726,6 +3726,11 @@ function remoteNorm(e){
     if(inField(ae) && ae !== ime) return;
     const key = remoteKeyName(e);
     if(!isAllowedKey(key)) return;
+    // 全屏中控（整个多屏容器全屏、不锁键）下 Esc 是浏览器退出
+    // 全屏，不要再转发给远端；单格全屏锁键时 fullscreenElement
+    // 就是本格 wrap，Esc 照常转发（长按退出由锁键逻辑处理）。
+    const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+    if(key === 'Escape' && fsEl && fsEl !== $('remoteWrap')) return;
     e.preventDefault();
     e.stopPropagation();
     if(!remote.heldKeys) remote.heldKeys = new Set();
@@ -3738,6 +3743,8 @@ function remoteNorm(e){
     if(inField(ae) && ae !== ime) return;
     const key = remoteKeyName(e);
     if(!isAllowedKey(key)) return;
+    const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+    if(key === 'Escape' && fsEl && fsEl !== $('remoteWrap')) return;
     e.preventDefault();
     e.stopPropagation();
     if(remote.heldKeys) remote.heldKeys.delete(key);
