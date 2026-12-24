@@ -135,6 +135,27 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
     let mut use_gdi = false;
     let mut wgc: Option<wgc::WgcCapturer> = None;
     let mut capture_mode: &'static str = "dxgi";
+    // Downscale encode (max-width < native) must capture via WGC:
+    // the DXGI frame.to() conversion targets the encoder-sized
+    // yuvfmt, so every frame failed conversion/encode and the
+    // viewer stayed black at 0fps (0.1.45 first cut, 2026-12-24).
+    // WGC BGRA -> scaled NV12 is the proven downscale path.
+    if w < real_w || h < real_h {
+        match wgc::WgcCapturer::new_primary() {
+            Ok(wc) => {
+                real_w = wc.width;
+                real_h = wc.height;
+                eprintln!(
+                    "downscale {real_w}x{real_h} -> {w}x{h}: capturing via WGC"
+                );
+                wgc = Some(wc);
+                capture_mode = "wgc";
+            }
+            Err(e) => {
+                eprintln!("downscale WGC unavailable ({e:#}); staying on DXGI");
+            }
+        }
+    }
     let mut cur_max_width: usize = args.max_width as usize;
     let mut privacy = privacy::PrivacyScreen::new();
     let mut privacy_p2p_active = false;
