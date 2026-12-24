@@ -173,3 +173,71 @@ font:11px/1.45 ui-monospace,Consolas,monospace;color:#e4eaf6}
 font-size:10.5px;font-weight:650;color:#aeb8cc}
 #ccDiagSec .diag-events{margin:4px 0 0;padding-left:14px;font-size:10.5px;line-height:1.45;color:#aeb8cc}
 #ccDiagSec .diag-actions{margin-top:6px}
+
+/* OAR 多屏操控外壳：布局显隐不影响现有单屏 remote.js 的 DOM 与连接状态。 */
+.oar-panes{display:flex;flex-direction:column;gap:10px}
+.oar-pane-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.oar-pane-toolbar-copy{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+.oar-pane-toolbar-copy strong{font-size:13px;color:#dce3f2}
+.oar-pane-toolbar-hint{font-size:12px;color:var(--muted)}
+.oar-layout-switch{display:inline-flex;align-items:center;gap:4px;padding:3px;border-radius:10px;
+background:#0c1018;border:1px solid var(--border)}
+.oar-layout-btn{background:transparent;color:var(--muted);border:1px solid transparent;border-radius:7px;
+padding:5px 10px;font-size:12px;line-height:1.3;cursor:pointer}
+.oar-layout-btn:hover{filter:none;background:rgba(255,255,255,.07);color:var(--text)}
+.oar-layout-btn.active{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:650}
+.oar-layout-btn:focus-visible{outline:2px solid rgba(79,140,255,.65);outline-offset:1px}
+.oar-pane-grid{display:grid;gap:8px;align-items:stretch;
+grid-template-columns:repeat(var(--oar-cols,1),minmax(0,1fr))}
+#oarPaneGrid[data-layout="1"]{--oar-cols:1}
+#oarPaneGrid[data-layout="2"]{--oar-cols:2}
+#oarPaneGrid[data-layout="4"]{--oar-cols:2}
+#oarPaneGrid[data-layout="9"]{--oar-cols:3}
+#oarPaneGrid[data-layout="16"]{--oar-cols:4}
+.oar-pane{position:relative;display:flex;flex-direction:column;min-width:0;min-height:0;
+background:#0c1018;border:1px solid var(--border);border-radius:12px;overflow:hidden;
+transition:border-color .12s ease,box-shadow .12s ease}
+.oar-pane[hidden]{display:none!important}
+.oar-pane.is-focused{border-color:var(--accent);
+box-shadow:0 0 0 2px rgba(79,140,255,.55),0 0 26px rgba(79,140,255,.18)}
+.oar-pane:focus{outline:none}
+.oar-pane-head{display:flex;align-items:center;gap:6px;min-height:34px;padding:5px 8px;
+background:#131925;border-bottom:1px solid rgba(255,255,255,.07)}
+.oar-pane-title{display:inline-flex;align-items:center;gap:5px;flex:0 0 auto;
+font-size:11px;font-weight:650;color:#dce3f2;white-space:nowrap}
+.oar-pane-chip{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;
+padding:0 4px;border-radius:6px;background:rgba(79,140,255,.18);color:#9dc1ff;
+font-size:10px;font-weight:700}
+.oar-pane-device{flex:1 1 80px;min-width:0;width:auto;padding:3px 6px;border-radius:6px;
+border:1px solid rgba(255,255,255,.13);background:rgba(255,255,255,.05);
+color:#dce3f2;font-size:11px;line-height:1.35}
+.oar-pane-device option{background:#121726;color:#eef2fa}
+.oar-pane-state{flex:0 0 auto;font-size:10px;color:#9aa6be;border:1px solid rgba(154,163,181,.22);
+border-radius:999px;padding:1px 6px;white-space:nowrap}
+.oar-pane-stage{position:relative;width:100%;aspect-ratio:16/9;min-height:0;background:#000;overflow:hidden}
+.oar-pane-video{position:absolute;inset:0;width:100%;height:100%;background:#000}
+.oar-pane-video-placeholder{display:flex;align-items:center;justify-content:center;color:#6f7b91;
+font-size:12px;background:radial-gradient(circle at 50% 45%,rgba(79,140,255,.08),transparent 55%),#070a10;
+-webkit-user-select:none;user-select:none}
+.oar-pane-video-placeholder::before{content:'视频区';position:absolute;bottom:8px;left:8px;
+font-size:10px;color:#566279;letter-spacing:.04em}
+.oar-pane.is-placeholder .oar-pane-hud-mount,
+.oar-pane.is-placeholder .oar-pane-cc-mount{position:absolute;top:8px;z-index:1;
+display:inline-flex;align-items:center;padding:3px 7px;border:1px dashed rgba(154,163,181,.32);
+border-radius:7px;background:rgba(10,13,20,.5);color:#7f8a9e;
+font:10px/1.3 ui-monospace,Consolas,monospace;pointer-events:none}
+.oar-pane.is-placeholder .oar-pane-hud-mount{left:8px}
+.oar-pane.is-placeholder .oar-pane-cc-mount{right:8px}
+.oar-pane.is-placeholder .oar-pane-hud-mount::before,
+.oar-pane.is-placeholder .oar-pane-cc-mount::before{content:attr(data-mount-label);white-space:nowrap}
+#remoteWrap.oar-pane-video:not(.is-pseudo-fs):not(:fullscreen){position:absolute;inset:0;
+min-height:0;width:100%;height:100%;border:0;border-radius:0;box-shadow:none}
+@media (max-width:720px){
+  .oar-pane-toolbar{align-items:flex-start}
+  .oar-pane-toolbar-hint{display:none}
+  .oar-layout-switch{width:100%;justify-content:space-between}
+  .oar-layout-btn{flex:1 1 0;padding-left:4px;padding-right:4px}
+  #oarPaneGrid[data-layout="2"]{--oar-cols:1}
+  #oarPaneGrid[data-layout="4"],#oarPaneGrid[data-layout="9"],#oarPaneGrid[data-layout="16"]{--oar-cols:2}
+  .oar-pane-state{display:none}
+}
