@@ -555,8 +555,10 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                     ws.send_json({"type": "error",
                                   "message": "expected hello or enroll"})
                     return
-                agent = self.registry.attach(record, ws, hello.get("services") or [],
-                                        hello.get("os"))
+                agent = self.registry.attach(
+                    record, ws, hello.get("services") or [],
+                    hello.get("os"), hostname=hello.get("hostname"),
+                    username=hello.get("username"))
                 self.audit.write({"event": "host_connected", "ip": ip,
                              "host": record["name"]})
                 self.registry.notify("host_connected", host=record["name"], ip=ip)

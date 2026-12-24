@@ -23,7 +23,7 @@ import urllib.error
 from pathlib import Path
 from urllib.parse import urlparse, quote
 
-CLIENT_VERSION = "0.2.7"
+CLIENT_VERSION = "0.2.8"
 IS_LINUX = sys.platform.startswith("linux")
 OS_NAME = "linux" if IS_LINUX else "macos"
 BASE_DIR = (Path.home() / ".local" / "share" / "McpGatewayAgent") if IS_LINUX else (
@@ -179,6 +179,7 @@ class WSClient:
 
 _mcp_session = None
 _mcp_init_done = False
+_mcp_lock = threading.Lock()
 
 
 def _mcp_post(payload):
@@ -226,6 +227,13 @@ READONLY = {"Snapshot", "Scrape", "Wait", "ControlStatus", "DisplayInventory"}
 
 
 def mcp_call(method, params):
+    # Desktop MCP session state is shared; concurrent RPC workers must
+    # not interleave initialize/retry on it.
+    with _mcp_lock:
+        return _mcp_call_locked(method, params)
+
+
+def _mcp_call_locked(method, params):
     global _mcp_init_done
     if not _mcp_init_done:
         _mcp_init()
@@ -1354,28 +1362,92 @@ def handle(method, params):
 
 
 import queue as _queue
-_rpc_queue = _queue.Queue()
+
+# RPC concurrency: a single serial worker let one long exec (up to
+# 300s) queue every later RPC behind it, so gateway_status timed out
+# while the heartbeat still showed the device online. Now status
+# methods run on a dedicated fast lane, everything else on a bounded
+# worker pool with a bounded queue: overload is an immediate explicit
+# error, never unbounded pile-up. Requests carry the gateway timeout
+# as deadline_ms; one that sat in queue past its deadline is answered
+# as expired instead of executing stale work nobody waits for.
+RPC_WORKERS = 8
+RPC_QUEUE_MAX = 32
+RPC_FAST_METHODS = frozenset({"ping", "stream_status"})
+_rpc_queue = _queue.Queue(maxsize=RPC_QUEUE_MAX)
+_rpc_fast_queue = _queue.Queue(maxsize=64)
+# Methods that mutate shared client state stay serialized with each
+# other even on the pool (config file, self-update). Desktop MCP has
+# its own lock in mcp_call; stream/terminal state lock internally.
+_rpc_state_lock = threading.Lock()
+RPC_SERIAL_METHODS = frozenset({"set_config", "update"})
 
 
-def _rpc_worker():
-    while True:
-        ws, msg = _rpc_queue.get()
-        try:
+def _rpc_reply(ws, msg, ok, payload):
+    body = {"type": "res", "id": msg.get("id"), "ok": ok}
+    body["result" if ok else "error"] = payload
+    try:
+        ws.send_json(body)
+    except Exception:
+        pass
+
+
+def _rpc_run(ws, msg, queued_at):
+    deadline_ms = msg.get("deadline_ms")
+    if deadline_ms:
+        waited = time.monotonic() - queued_at
+        if waited * 1000 >= float(deadline_ms):
+            _rpc_reply(ws, msg, False,
+                       f"rpc {msg.get('method')} expired in queue after "
+                       f"{waited:.1f}s (deadline {int(deadline_ms)}ms), "
+                       "not executed")
+            return
+    try:
+        if msg.get("method") in RPC_SERIAL_METHODS:
+            with _rpc_state_lock:
+                result = handle(msg.get("method"), msg.get("params"))
+        else:
             result = handle(msg.get("method"), msg.get("params"))
-            ws.send_json({"type": "res", "id": msg.get("id"),
-                          "ok": True, "result": result})
-        except Exception as e:
-            try:
-                ws.send_json({"type": "res", "id": msg.get("id"),
-                              "ok": False, "error": str(e)})
-            except Exception:
-                pass
+        _rpc_reply(ws, msg, True, result)
+    except Exception as e:
+        _rpc_reply(ws, msg, False, str(e))
+
+
+def _rpc_worker(q):
+    while True:
+        ws, msg, queued_at = q.get()
+        try:
+            _rpc_run(ws, msg, queued_at)
+        finally:
+            q.task_done()
+
+
+def rpc_submit(ws, msg):
+    """Queue one gateway RPC; False means rejected (queue full)."""
+    q = (_rpc_fast_queue if msg.get("method") in RPC_FAST_METHODS
+         else _rpc_queue)
+    try:
+        q.put_nowait((ws, msg, time.monotonic()))
+        return True
+    except _queue.Full:
+        _rpc_reply(ws, msg, False,
+                   f"rpc queue full ({q.maxsize} waiting), "
+                   f"{msg.get('method')} rejected; retry later")
+        return False
+
+
+def _rpc_start():
+    threading.Thread(target=_rpc_worker, args=(_rpc_fast_queue,),
+                     daemon=True, name="rpc-fast").start()
+    for i in range(RPC_WORKERS):
+        threading.Thread(target=_rpc_worker, args=(_rpc_queue,),
+                         daemon=True, name=f"rpc-{i}").start()
 
 
 def main():
     global _active_ws
     load_config()
-    threading.Thread(target=_rpc_worker, daemon=True).start()
+    _rpc_start()
     backoff = 2
     while True:
         ws = WSClient(CONFIG["server"])
@@ -1424,10 +1496,10 @@ def main():
                 elif t == "term_close":
                     term_close(msg)
                 elif t == "req":
-                    # RPCs run on a serial worker thread: a long
-                    # ssh_exec must not queue terminal input behind it
-                    # in this receive loop (that froze the terminal).
-                    _rpc_queue.put((ws, msg))
+                    # RPCs run off this receive loop (fast lane +
+                    # bounded pool): a long ssh_exec must not queue
+                    # terminal input or gateway_status behind it.
+                    rpc_submit(ws, msg)
         except Exception as e:
             log(f"connection lost: {e}; retry in {backoff}s")
             _active_ws = None

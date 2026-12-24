@@ -14,7 +14,7 @@ from urllib.parse import quote
 from gateway_auth import summarize_args
 from gateway_common import SUPPORTED_PROTOCOLS, VERSION, log
 from gateway_tools import (
-    DEVICE_ID_PROP, LOCAL_TOOLS, MAX_OUTPUT, NEW_TOOL_NAMES, READONLY_TOOLS, check_sensitive_path, clean_new_tool_args, group_allowed, new_tool_command, slim_desktop_tool, tool_group)
+    DEVICE_ID_PROP, LOCAL_TOOL_NAMES, LOCAL_TOOLS, MAX_OUTPUT, NEW_TOOL_NAMES, READONLY_TOOLS, check_sensitive_path, clean_new_tool_args, group_allowed, new_tool_command, slim_desktop_tool, tool_group)
 
 
 class McpRoutes:
@@ -71,11 +71,32 @@ class McpRoutes:
             raise RuntimeError(f"host {host_name} is offline")
         return agent
 
+    def _desktop_tools_wanted(self, token):
+        """False when this token can never see a desktop tool.
+
+        Fetching the desktop list anyway cost a bound-to-agents token
+        ~32s on first tools/list (30s tools_list timeout against a
+        device whose tools it cannot use).
+        """
+        groups = token.get("tool_groups")
+        if groups is not None and "desktop" not in groups:
+            return False
+        allowed = token.get("allowed_tools")
+        if allowed is not None and not (set(allowed) - LOCAL_TOOL_NAMES):
+            return False
+        return True
+
     def _visible_tools(self, token, host_name=None):
         raw_tools = []
         try:
-            if host_name:
-                raw_tools = list(self._agent(host_name).tools())
+            if not self._desktop_tools_wanted(token):
+                raw_tools = []
+            elif host_name:
+                agent = self._agent(host_name)
+                # Linux agents have no desktop MCP; asking only adds
+                # an RPC round trip (or a queue wait) for an error.
+                if getattr(agent, "os", "windows") != "linux":
+                    raw_tools = list(agent.tools())
             elif self.registry is not None:
                 # No device chosen yet: advertise the desktop tools
                 # of any online computer so agents know they exist.
@@ -88,9 +109,15 @@ class McpRoutes:
                         pass
                 with self.registry.lock:
                     candidates += list(self.registry.online.values())
+                seen = set()
                 for agent in candidates:
+                    if id(agent) in seen:
+                        continue
+                    seen.add(id(agent))
+                    if getattr(agent, "os", "windows") == "linux":
+                        continue
                     try:
-                        raw_tools = list(agent.tools())
+                        raw_tools = list(agent.tools(timeout=5))
                         break
                     except Exception:
                         continue

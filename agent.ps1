@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.6.24'
+$script:ClientVersion = '0.6.25'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -30,6 +30,13 @@ $script:Config     = $null
 $script:DshJobs    = New-Object System.Collections.Generic.List[object]
 $script:WsSendLock = New-Object object
 $script:TermSessions = @{}
+# RPC concurrency (task 8): long requests run on a bounded runspace
+# pool instead of inline in the receive loop, where one 300s exec
+# queued gateway_status and terminal input behind it.
+$script:RpcPool = $null
+$script:RpcJobs = New-Object System.Collections.Generic.List[object]
+$script:RpcInFlight = [hashtable]::Synchronized(@{ count = 0 })
+$script:RpcMaxInFlight = 40
 
 # Single instance: the waiting wscript launcher + task restart policy
 # can otherwise start a second agent while the first still runs
@@ -1243,6 +1250,128 @@ $c[$k] = "$($Msg.params.$k)"
 }
 
 
+
+# ---------- concurrent RPC dispatch ----------
+# Fast/status methods stay inline in the receive loop (they are
+# O(1) state reads). Stateful stream/terminal/config methods also
+# stay inline: they own $script:* state a pooled runspace cannot
+# share back. Long or blocking methods (exec, dsh, desktop MCP,
+# file transfer) go to a bounded runspace pool so they never queue
+# ping/terminal input behind them. Overload past RpcMaxInFlight is
+# an immediate explicit error, and a request that sat queued past
+# the gateway deadline_ms is answered expired, never executed stale.
+
+function Cleanup-RpcJobs {
+    for ($i = $script:RpcJobs.Count - 1; $i -ge 0; $i--) {
+        $j = $script:RpcJobs[$i]
+        if ($j.ar.IsCompleted) {
+            try { [void]$j.ps.EndInvoke($j.ar) } catch {}
+            try { $j.ps.Dispose() } catch {}
+            $script:RpcJobs.RemoveAt($i)
+        }
+    }
+}
+
+function Get-RpcPool {
+    if ($script:RpcPool) { return $script:RpcPool }
+    $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    foreach ($fn in (Get-ChildItem Function:)) {
+        if (-not $fn.Definition) { continue }
+        try {
+            $entry = New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry(
+                $fn.Name, $fn.Definition)
+            $iss.Commands.Add($entry)
+        } catch {}
+    }
+    $pool = [runspacefactory]::CreateRunspacePool(1, 8, $iss, $Host)
+    $pool.Open()
+    $script:RpcPool = $pool
+    return $pool
+}
+
+function Dispatch-Request {
+    param($Ws, $Msg)
+    $method = "$($Msg.method)"
+    $background = @('exec', 'dsh_call', 'mcp_call', 'tools_list',
+                    'file_read', 'file_write', 'get_config')
+    if ($background -notcontains $method) {
+        Handle-Request $Ws $Msg
+        return
+    }
+    Cleanup-RpcJobs
+    $inFlight = 0
+    [Threading.Monitor]::Enter($script:RpcInFlight.SyncRoot)
+    try {
+        $inFlight = [int]$script:RpcInFlight.count
+        if ($inFlight -lt $script:RpcMaxInFlight) {
+            $script:RpcInFlight.count = $inFlight + 1
+        }
+    } finally {
+        [Threading.Monitor]::Exit($script:RpcInFlight.SyncRoot)
+    }
+    if ($inFlight -ge $script:RpcMaxInFlight) {
+        try {
+            Send-Json $Ws ([ordered]@{
+                type = 'res'; id = $Msg.id; ok = $false
+                error = "rpc queue full ($($script:RpcMaxInFlight) in flight), $method rejected; retry later"
+            })
+        } catch {}
+        return
+    }
+    $json = $Msg | ConvertTo-Json -Depth 100 -Compress
+    $queuedTicks = [DateTime]::UtcNow.Ticks
+    $ps = [powershell]::Create()
+    $ps.RunspacePool = Get-RpcPool
+    [void]$ps.AddScript({
+        param($ws, $json, $cfg, $sendLock, $baseDir, $logPath,
+              $maxOutput, $clientVersion, $mcpSession, $mcpReady,
+              $inFlightBox, $queuedTicks)
+        try {
+            # Pooled runspaces get fresh $script:* state; seed what
+            # the background methods read. McpSession updates do not
+            # flow back, so a pooled mcp_call may re-initialize the
+            # desktop session (Invoke-McpWithRetry already handles
+            # an expired session by re-initializing).
+            $script:Config = $cfg
+            $script:WsSendLock = $sendLock
+            $script:BaseDir = $baseDir
+            $script:LogPath = $logPath
+            $script:MaxOutput = $maxOutput
+            Set-Variable -Scope Script -Name ClientVersion -Value $clientVersion
+            $script:McpSession = $mcpSession
+            $script:McpReady = $mcpReady
+            $script:DshJobs = New-Object System.Collections.Generic.List[object]
+            $script:TermSessions = @{}
+            $msg = $json | ConvertFrom-Json
+            $deadlineMs = 0
+            if ($msg.deadline_ms) { $deadlineMs = [int64]$msg.deadline_ms }
+            if ($deadlineMs -gt 0) {
+                $waitedMs = ([DateTime]::UtcNow.Ticks - $queuedTicks) / 10000
+                if ($waitedMs -ge $deadlineMs) {
+                    Send-Json $ws ([ordered]@{
+                        type = 'res'; id = $msg.id; ok = $false
+                        error = "rpc $($msg.method) expired in queue after $([Math]::Round($waitedMs / 1000, 1))s (deadline ${deadlineMs}ms), not executed"
+                    })
+                    return
+                }
+            }
+            Handle-Request $ws $msg
+        } catch {
+            try { Write-Log "rpc dispatch failed: $($_.Exception.Message)" } catch {}
+        } finally {
+            [Threading.Monitor]::Enter($inFlightBox.SyncRoot)
+            try { $inFlightBox.count = [int]$inFlightBox.count - 1 }
+            finally { [Threading.Monitor]::Exit($inFlightBox.SyncRoot) }
+        }
+    }).AddArgument($Ws).AddArgument($json).AddArgument($script:Config).
+        AddArgument($script:WsSendLock).AddArgument($script:BaseDir).
+        AddArgument($script:LogPath).AddArgument($script:MaxOutput).
+        AddArgument($script:ClientVersion).AddArgument($script:McpSession).
+        AddArgument($script:McpReady).AddArgument($script:RpcInFlight).
+        AddArgument($queuedTicks)
+    $ar = $ps.BeginInvoke()
+    $script:RpcJobs.Add([pscustomobject]@{ ps = $ps; ar = $ar })
+}
 # ---------- remote desktop streaming + input ----------
 # ffmpeg ddagrab (DXGI) -> H.264 -> RTSP/TCP to MediaMTX.
 # Verified on lenovo: libx264 ultrafast/zerolatency/baseline 60fps is
@@ -2574,7 +2703,10 @@ while ($true) {
                     throw "server error: $($msg.message)"
                 }
                 'req' {
-                    Handle-Request $ws $msg
+                    # Long RPCs go to the bounded pool; ping and
+                    # stream_status stay inline so gateway_status
+                    # answers in seconds during a long exec.
+                    Dispatch-Request $ws $msg
                 }
                 'term_input' { Invoke-TermInput $msg }
                 'term_resize' { Invoke-TermResize $msg }
@@ -2583,6 +2715,7 @@ while ($true) {
                     Write-Log "unknown message type: $($msg.type)"
                 }
             }
+            Cleanup-RpcJobs
             $text = $null; $msg = $null
         }
         throw 'connection closed'

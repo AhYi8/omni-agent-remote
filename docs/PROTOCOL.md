@@ -20,6 +20,16 @@
     远控类 `start_stream`/`stop_stream`/`stream_set`/`stream_status`/
     `stream_feedback`/`remote_input`/`webrtc_offer`、`ping`；客户端以 `res` 回结果。
   - `error`：协议错误（如期望 hello/enroll 却收到其它首帧）。
+- RPC 并发与时限（任务 8）：网关 `req` 带 `deadline_ms`（= 网关侧超时）。
+  客户端 `ping`/`stream_status` 走快速通道，不排在长命令后面；其余 RPC
+  并发执行但有上限与有界队列，满了立即回 `res ok=false` 明确报错。
+  请求在客户端队列里等超过 `deadline_ms` 时回过期错误且不执行。
+  老客户端忽略 `deadline_ms`（串行行为不变）；老网关不带该字段时
+  客户端不做过期丢弃。`hello`/`enroll` 的 `hostname`/`username`
+  每次上线刷新设备记录（设备名不变）。
+- tools/list：绑定 Linux 设备或无桌面工具权限的 Token 不请求桌面
+  工具清单；桌面清单拉取短超时 + 缓存，失败短时负缓存，不阻塞
+  本地工具清单返回。
 - 443 中继隧道：`wss://<网关域名>/remote-tunnel`，首帧 `tunnel_hello`
   （`session_id` + 发布密钥），网关回 `tunnel_ok` 后转发 RTSP 字节流。
   仅 443 出站的电脑靠它推流，零配置自动回退。

@@ -183,7 +183,10 @@ while ($true) {
                     throw "server error: $($msg.message)"
                 }
                 'req' {
-                    Handle-Request $ws $msg
+                    # Long RPCs go to the bounded pool; ping and
+                    # stream_status stay inline so gateway_status
+                    # answers in seconds during a long exec.
+                    Dispatch-Request $ws $msg
                 }
                 'term_input' { Invoke-TermInput $msg }
                 'term_resize' { Invoke-TermResize $msg }
@@ -192,6 +195,7 @@ while ($true) {
                     Write-Log "unknown message type: $($msg.type)"
                 }
             }
+            Cleanup-RpcJobs
             $text = $null; $msg = $null
         }
         throw 'connection closed'
