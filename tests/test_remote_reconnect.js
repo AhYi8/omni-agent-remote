@@ -152,7 +152,7 @@ function makeHarness() {
     clearInterval: id => timers.delete(id),
     console,
     performance: { now: () => now },
-    Date: { now: () => now },
+    Date: class extends Date { static now() { return now; } },
     toast: m => toasts.push(m),
     api: async (url, body) => { apiCalls.push({ url, body }); return apiImpl(url, body); },
     fetch: (...a) => fetchImpl(...a),
