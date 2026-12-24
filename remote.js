@@ -1991,7 +1991,12 @@ async function remoteConnectWhep(reason){
   pc.addTransceiver('video', {direction:'recvonly'});
   pc.ontrack = ev=>{ try{ ev.receiver.jitterBufferTarget = 0; }catch(e){}
     try{ ev.receiver.playoutDelayHint = 0; }catch(e){}
-    if(whepStale()) return;
+    if(whepStale()){
+      // Explicitly stop the late track instead of just ignoring it,
+      // so the decoder/transport resources behind it are released.
+      try{ if(ev.track) ev.track.stop(); }catch(e){}
+      return;
+    }
     cur.whepStream = ev.streams[0] || new MediaStream([ev.track]);
     cur.whepPeer = pc;
     if(cur.p2pActive) return;
@@ -2912,7 +2917,10 @@ let remoteTryP2p = async function remoteTryP2p(){
       if(!cur.iceRestarting) remoteScheduleP2pReconnect(cur, 'dc-closed');
     };
     pc.ontrack = ev=>{
-      if(stale() || cur.p2pPc !== pc) return;
+      if(stale() || cur.p2pPc !== pc){
+        try{ if(ev.track) ev.track.stop(); }catch(_){}
+        return;
+      }
       cur.p2pStream = ev.streams && ev.streams[0] ?
         ev.streams[0] : new MediaStream([ev.track]);
       cur.p2pPeer = pc;
@@ -4764,6 +4772,12 @@ const paneApi = {
   },
   connect(host, mode){
     if(paneDestroyed) return Promise.reject(new Error('remote pane destroyed: ' + paneId));
+    // Blank host ('   '): prompt to pick a computer and do not write
+    // the whitespace into host intent or the selector.
+    if(typeof host === 'string' && host !== '' && !remoteHostKey(host)){
+      toast('先选一台电脑');
+      return Promise.resolve();
+    }
     // Duplicate-host pre-check before mutating host intent, so a
     // rejected connect leaves getHost()/the selector untouched.
     const target = host || paneHost ||

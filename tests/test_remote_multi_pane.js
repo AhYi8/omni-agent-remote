@@ -870,6 +870,296 @@ async function main() {
     assert.equal(p14.remote, null, 'session_limit creates no session');
   }
 
+
+  // 19. Low-risk follow-ups from the 923afa5 review:
+  //     a) stale ontrack explicitly stops the arriving track (WHEP+P2P)
+  //     b) WHEP stale checks at the remaining await stages
+  //        (setLocalDescription / ICE gather / r.text() /
+  //        setRemoteDescription), not only createOffer/fetch
+  //     c) connect('   ') prompts to pick a computer and writes no
+  //        whitespace into host intent or the selector
+  //     d) the manager-installed duplicate checker takes precedence
+  //        over an injected options.duplicateHostChecker
+  {
+    const flush = async n => {
+      for (let i = 0; i < (n || 20); i++) await Promise.resolve();
+    };
+    const whepSession19 = host => Object.assign(
+      fakeSession(host, 'control'), {
+        p2pActive: false, pc: null, reconnecting: false, failCount: 0,
+        whep_url: 'https://whep/' + host, view_user: 'u', view_key: 'k',
+        reconnectTimer: null,
+      });
+    // Fake pc with per-stage behaviour hooks for the await tests.
+    const fakePcClass19 = (pcs, behavior) => class {
+      constructor() {
+        this.iceGatheringState = behavior.iceGatheringState || 'complete';
+        this.localDescription = null;
+        this.closed = false;
+        this.setLocalCalls = 0;
+        this.setRemoteCalls = 0;
+        pcs.push(this);
+      }
+      addTransceiver() {}
+      createDataChannel() { return {readyState: 'connecting', send() {}}; }
+      createOffer() {
+        return behavior.createOffer
+          ? behavior.createOffer(this)
+          : Promise.resolve({type: 'offer', sdp: 'offer-sdp'});
+      }
+      setLocalDescription(offer) {
+        this.setLocalCalls++;
+        this.localDescription = offer;
+        return behavior.setLocalDescription
+          ? behavior.setLocalDescription(this) : Promise.resolve();
+      }
+      setRemoteDescription() {
+        this.setRemoteCalls++;
+        return behavior.setRemoteDescription
+          ? behavior.setRemoteDescription(this) : Promise.resolve();
+      }
+      close() { this.closed = true; }
+    };
+    const whepPane19 = (behavior, fetchImpl) => {
+      const h = makeHarness();
+      const pcs = [];
+      h.sandbox.RTCPeerConnection = fakePcClass19(pcs, behavior);
+      h.sandbox.btoa = x => Buffer.from(x, 'binary').toString('base64');
+      h.sandbox.MediaStream = class {
+        constructor(tracks) { this.tracks = tracks || []; }
+        getTracks() { return this.tracks; }
+      };
+      const fetchCalls = [];
+      h.sandbox.fetch = (url, opts) => {
+        fetchCalls.push([url, opts]);
+        return fetchImpl
+          ? fetchImpl(url, opts)
+          : Promise.resolve({ok: true, text: async () => 'answer-sdp'});
+      };
+      const r = makeRoot('hosta');
+      const pane = h.ctx.createRemotePane({id: 'W19', root: r.root,
+        focused: true});
+      const sess = whepSession19('hosta');
+      pane.remote = sess;
+      return {h, pcs, pane, sess, fetchCalls, r};
+    };
+    const switchSession19 = pane => {
+      const next = whepSession19('hostb');
+      next.gen = 2;
+      pane.remote = next;
+      return next;
+    };
+
+    // 19a. Stale WHEP ontrack: arriving track is stopped, not attached.
+    {
+      let resolveOffer;
+      const w = whepPane19({
+        createOffer: () => new Promise(res => { resolveOffer = res; }),
+      });
+      const connecting = w.pane.remoteConnectWhep('');
+      assert.equal(w.pcs.length, 1, 'WHEP pc created (stale ontrack)');
+      const next = switchSession19(w.pane);
+      let stops = 0;
+      const track = {stop() { stops++; }};
+      w.pcs[0].ontrack({receiver: {}, streams: [{getTracks: () => [track]}],
+        track});
+      assert.equal(stops, 1, 'stale WHEP ontrack stops the track');
+      assert.ok(!w.sess.whepStream, 'stale track not attached to old session');
+      assert.ok(!next.whepStream, 'stale track not attached to new session');
+      resolveOffer({type: 'offer', sdp: 'old-offer'});
+      await connecting;
+      assert.equal(w.fetchCalls.length, 0, 'stale WHEP offer never posted');
+    }
+
+    // 19a2. Stale P2P ontrack: arriving track is stopped, not attached.
+    {
+      const h = makeHarness();
+      const pcs = [];
+      let resolveOffer;
+      h.sandbox.RTCPeerConnection = fakePcClass19(pcs, {
+        createOffer: () => new Promise(res => { resolveOffer = res; }),
+      });
+      h.sandbox.MediaStream = class {
+        constructor(tracks) { this.tracks = tracks || []; }
+        getTracks() { return this.tracks; }
+      };
+      const pane = h.ctx.createRemotePane({id: 'P19',
+        root: makeRoot('hosta').root, focused: true});
+      const sess = fakeSession('hosta', 'control');
+      sess.p2pConnecting = false;
+      pane.remote = sess;
+      const trying = pane.remoteTryP2p();
+      assert.equal(pcs.length, 1, 'P2P pc created (stale ontrack)');
+      assert.equal(typeof pcs[0].ontrack, 'function');
+      const next = fakeSession('hostb', 'control');
+      next.gen = 2;
+      pane.remote = next;
+      let stops = 0;
+      const track = {stop() { stops++; }};
+      pcs[0].ontrack({streams: [{getTracks: () => [track]}], track});
+      assert.equal(stops, 1, 'stale P2P ontrack stops the track');
+      assert.ok(!sess.p2pStream, 'stale P2P track not attached');
+      resolveOffer({type: 'offer', sdp: 'old-offer'});
+      await trying;
+      assert.equal(pcs[0].closed, true, 'stale P2P pc closed');
+    }
+
+    // 19b1. Stale during setLocalDescription: offer never posted.
+    {
+      let resolveLocal;
+      const w = whepPane19({
+        setLocalDescription: () => new Promise(res => { resolveLocal = res; }),
+      });
+      const connecting = w.pane.remoteConnectWhep('');
+      await flush();
+      assert.equal(w.pcs[0].setLocalCalls, 1, 'setLocalDescription in flight');
+      switchSession19(w.pane);
+      resolveLocal();
+      await connecting;
+      assert.equal(w.fetchCalls.length, 0,
+        'stale after setLocalDescription: offer never posted');
+      assert.equal(w.pcs[0].closed, true,
+        'stale after setLocalDescription: pc closed');
+      assert.equal(w.pcs[0].setRemoteCalls, 0,
+        'stale after setLocalDescription: no answer applied');
+    }
+
+    // 19b2. Stale during ICE gather: offer never posted once gather ends.
+    {
+      const w = whepPane19({iceGatheringState: 'gathering'});
+      const connecting = w.pane.remoteConnectWhep('');
+      await flush();
+      assert.equal(w.fetchCalls.length, 0, 'ICE gather still pending');
+      assert.equal(typeof w.pcs[0].onicegatheringstatechange, 'function');
+      switchSession19(w.pane);
+      w.pcs[0].iceGatheringState = 'complete';
+      w.pcs[0].onicegatheringstatechange();
+      await connecting;
+      assert.equal(w.fetchCalls.length, 0,
+        'stale after ICE gather: offer never posted');
+      assert.equal(w.pcs[0].closed, true, 'stale after ICE gather: pc closed');
+      assert.equal(w.pcs[0].setRemoteCalls, 0,
+        'stale after ICE gather: no answer applied');
+    }
+
+    // 19b3. Stale during r.text(): answer never applied.
+    {
+      let resolveText;
+      let textCalls = 0;
+      const w = whepPane19({}, () => Promise.resolve({
+        ok: true,
+        text: () => { textCalls++;
+          return new Promise(res => { resolveText = res; }); },
+      }));
+      const connecting = w.pane.remoteConnectWhep('');
+      await flush();
+      assert.equal(w.fetchCalls.length, 1, 'offer posted before r.text()');
+      assert.equal(textCalls, 1, 'r.text() in flight');
+      switchSession19(w.pane);
+      resolveText('answer-sdp');
+      await connecting;
+      assert.equal(w.pcs[0].setRemoteCalls, 0,
+        'stale during r.text(): answer not applied');
+      assert.equal(w.pcs[0].closed, true, 'stale during r.text(): pc closed');
+    }
+
+    // 19b4. Stale during setRemoteDescription: attempt aborted after the
+    //       await, pc closed and detached, new session untouched.
+    {
+      let resolveRemote;
+      const w = whepPane19({
+        setRemoteDescription: () =>
+          new Promise(res => { resolveRemote = res; }),
+      });
+      const connecting = w.pane.remoteConnectWhep('');
+      await flush();
+      assert.equal(w.pcs[0].setRemoteCalls, 1,
+        'setRemoteDescription in flight');
+      const next = switchSession19(w.pane);
+      resolveRemote();
+      await connecting;
+      assert.equal(w.pcs[0].closed, true,
+        'stale during setRemoteDescription: pc closed');
+      assert.equal(w.sess.pc, null,
+        'stale during setRemoteDescription: pc detached from old session');
+      assert.equal(next.pc, null, 'new session pc slot untouched');
+      assert.equal(w.pane.remote, next, 'new session remains current');
+    }
+
+    // 19c. Blank host: prompt, no whitespace in intent/selector, no start.
+    {
+      const h = makeHarness();
+      const toasts = [];
+      const starts = [];
+      const api = async (url, body) => {
+        if (url === '/admin/api/remote/start') starts.push(body);
+        return {ok: true};
+      };
+      const r1 = makeRoot('');
+      const p1 = h.ctx.createRemotePane({id: 'B1', root: r1.root,
+        focused: true, toast: m => toasts.push(m), api});
+      await p1.connect('   ');
+      assert.ok(toasts.some(m => m.includes('先选一台电脑')),
+        'blank host prompts to pick a computer: ' + toasts.join(' | '));
+      assert.equal(p1.getHost(), '', 'blank host not written into intent');
+      assert.equal(r1.els.remoteHost.value, '',
+        'blank host not written into selector');
+      assert.equal(starts.length, 0, 'blank host creates no session');
+      // Existing intent/selector survive a later blank connect.
+      const r2 = makeRoot('hosta');
+      const p2 = h.ctx.createRemotePane({id: 'B2', root: r2.root,
+        host: 'hosta', focused: false, toast: m => toasts.push(m), api});
+      await p2.connect('   ');
+      assert.equal(p2.getHost(), 'hosta',
+        'blank connect keeps previous host intent');
+      assert.equal(r2.els.remoteHost.value, 'hosta',
+        'blank connect keeps previous selector value');
+      assert.equal(starts.length, 0, 'blank connect still creates no session');
+    }
+
+    // 19d. Manager checker wins over injected duplicateHostChecker:
+    //      injected returning null cannot allow a manager duplicate, and
+    //      injected returning a pane cannot block a manager-free host.
+    {
+      const h = makeHarness();
+      const starts = [];
+      const pendingApi = async (url, body) => {
+        if (url === '/admin/api/remote/start') {
+          starts.push(body);
+          return new Promise(() => {});
+        }
+        return {ok: true};
+      };
+      const manager = h.ctx.createRemotePaneManager();
+      const pa = h.ctx.createRemotePane({id: 'M1',
+        root: makeRoot('hosta').root, host: 'hosta', focused: true,
+        api: pendingApi});
+      const injectedSeen = [];
+      const pb = h.ctx.createRemotePane({id: 'M2',
+        root: makeRoot('').root, focused: false, api: pendingApi,
+        duplicateHostChecker: host => {
+          injectedSeen.push(host);
+          // Injected says: hosta is free, hostb is taken. The manager
+          // knows the opposite; the manager must win both ways.
+          return host === 'hostb' ? {id: 'injected-other'} : null;
+        }});
+      manager.add(pa);
+      manager.add(pb);
+      await assert.rejects(pb.connect('hosta'),
+        /duplicate host pane: hosta/,
+        'manager checker rejects duplicate despite injected null');
+      assert.equal(starts.length, 0, 'manager rejection: no session');
+      assert.equal(pb.getHost(), '', 'manager rejection leaves intent empty');
+      pb.connect('hostb');
+      await flush(5);
+      assert.equal(starts.length, 1,
+        'manager-free host proceeds despite injected duplicate');
+      assert.equal(starts[0].host, 'hostb');
+      assert.deepEqual(injectedSeen, [],
+        'injected checker not consulted while manager checker installed');
+    }
+  }
+
   console.log('test_remote_multi_pane: all checks passed');
 }
 
