@@ -28,11 +28,12 @@ use std::time::{Duration, Instant, SystemTime};
 use str0m::change::SdpOffer;
 use str0m::channel::{ChannelId, Reliability};
 use str0m::crypto::from_feature_flags;
-use str0m::format::Codec;
+use str0m::format::{Codec, PayloadParams};
 use str0m::media::{MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 
+use crate::rtsp::H264StreamState;
 use crate::video_queue::{note_failed_send, take_keyframe_request, QueueWindow, LOG_INTERVAL};
 use crate::permission::{filter_input_events, Mode, Permission};
 use crate::InputEvent;
@@ -257,6 +258,7 @@ pub struct P2pHandle {
     dc_out_tx: mpsc::SyncSender<String>,
     connected: Arc<AtomicBool>,
     keyframe_req: Arc<AtomicBool>,
+    urgent_kf_req: Arc<AtomicBool>,
     dc_opened: Arc<AtomicBool>,
     full_drops: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -273,11 +275,13 @@ impl P2pHandle {
         let (dc_out_tx, dc_out_rx) = mpsc::sync_channel::<String>(32);
         let connected = Arc::new(AtomicBool::new(false));
         let keyframe_req = Arc::new(AtomicBool::new(false));
+        let urgent_kf_req = Arc::new(AtomicBool::new(false));
         let dc_opened = Arc::new(AtomicBool::new(false));
         let full_drops = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let thread_drops = Arc::clone(&full_drops);
         let conn_flag = Arc::clone(&connected);
         let kf_flag = Arc::clone(&keyframe_req);
+        let urgent_kf_flag = Arc::clone(&urgent_kf_req);
         let dco_flag = Arc::clone(&dc_opened);
         std::thread::Builder::new()
             .name("p2p-webrtc".into())
@@ -285,7 +289,7 @@ impl P2pHandle {
                 from_feature_flags().install_process_default();
                 run_loop(
                     cmd_rx, frame_rx, dc_out_rx, input_tx, ctrl_tx, conn_flag, kf_flag,
-                    dco_flag, thread_drops, permission,
+                    urgent_kf_flag, dco_flag, thread_drops, permission,
                 );
             })
             .expect("spawn p2p thread");
@@ -295,6 +299,7 @@ impl P2pHandle {
             dc_out_tx,
             connected,
             keyframe_req,
+            urgent_kf_req,
             dc_opened,
             full_drops,
         }
@@ -306,6 +311,18 @@ impl P2pHandle {
 
     pub fn take_keyframe_request(&self, ready: bool) -> bool {
         take_keyframe_request(&self.keyframe_req, ready)
+    }
+
+    /// True once immediately after a peer connects so the sender can bypass
+    /// PLI cooldown and emit an instant SPS+PPS+IDR frame.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn take_urgent_keyframe(&self) -> bool {
+        if self.urgent_kf_req.swap(false, Ordering::Relaxed) {
+            self.keyframe_req.store(false, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn take_dc_opened(&self) -> bool {
@@ -342,12 +359,165 @@ fn emit(v: serde_json::Value) {
     println!("{v}");
 }
 
+/// Non-blocking token-bucket UDP burst pacer.
+///
+/// AMF/hardware IDR keyframes are 145–245 KB (~130–225 RTP packets). Blasting
+/// the entire keyframe synchronously in <0.5 ms overflows Windows' default
+/// 64 KB UDP receive buffer and Wi-Fi/NAT queues (~12% packet loss right on the
+/// IDR). Capping bursts at 28 KB and draining at ~40 Mbps (5000 B/ms) adds
+/// 0 ms latency to normal P-frames, STUN, RTCP, and DataChannel input while
+/// delivering large IDRs cleanly in strict FIFO order.
+struct TxPacer {
+    queue: VecDeque<(Vec<u8>, SocketAddr)>,
+    tokens: usize,
+    last_refill: Instant,
+}
+
+impl TxPacer {
+    const MAX_BURST_BYTES: usize = 28 * 1024;
+    const BYTES_PER_MS: usize = 5_000; // 40 Mbps
+    const MAX_QUEUED_PACKETS: usize = 1024;
+
+    fn new(now: Instant) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            tokens: Self::MAX_BURST_BYTES,
+            last_refill: now,
+        }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let dt_us = now.saturating_duration_since(self.last_refill).as_micros();
+        if dt_us == 0 {
+            return;
+        }
+        let add = ((dt_us * Self::BYTES_PER_MS as u128) / 1000) as usize;
+        if add > 0 {
+            self.tokens = (self.tokens + add).min(Self::MAX_BURST_BYTES);
+            self.last_refill = now;
+        }
+    }
+
+    fn push(&mut self, data: Vec<u8>, dest: SocketAddr) {
+        if self.queue.len() >= Self::MAX_QUEUED_PACKETS {
+            self.queue.pop_front();
+        }
+        self.queue.push_back((data, dest));
+    }
+
+    fn drain_with<F: FnMut(&[u8], SocketAddr)>(&mut self, now: Instant, mut send_fn: F) {
+        self.refill(now);
+        while let Some((pkt, _)) = self.queue.front() {
+            let cost = pkt.len().max(1);
+            if self.tokens < cost && self.tokens < Self::MAX_BURST_BYTES {
+                break;
+            }
+            let (pkt, dest) = self.queue.pop_front().unwrap();
+            self.tokens = self.tokens.saturating_sub(cost);
+            send_fn(&pkt, dest);
+        }
+    }
+
+    fn drain(&mut self, now: Instant, socket: &UdpSocket) {
+        self.drain_with(now, |pkt, dest| {
+            let _ = socket.send_to(pkt, dest);
+        });
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
+    fn next_delay(&self, now: Instant) -> Option<Duration> {
+        let (pkt, _) = self.queue.front()?;
+        let need = pkt.len().saturating_sub(self.tokens);
+        if need == 0 {
+            return Some(Duration::ZERO);
+        }
+        let elapsed_us = now.saturating_duration_since(self.last_refill).as_micros() as u64;
+        let target_us = ((need as u64) * 1000).div_ceil(Self::BYTES_PER_MS as u64);
+        Some(Duration::from_micros(target_us.saturating_sub(elapsed_us).max(1000)))
+    }
+}
+
+/// Configure str0m with `packetization-mode=1` H.264 profiles in preference
+/// order: High (matching Windows hwcodec `FF_PROFILE_H264_HIGH` and macOS
+/// VideoToolbox) first, with Constrained High, Main, Constrained Baseline,
+/// and Baseline fallbacks — all with RTX enabled.
+///
+/// `packetization-mode=0` is excluded because str0m's `H264Packetizer` emits
+/// STAP-A and FU-A packets which require `packetization-mode=1` per RFC 6184.
+fn configure_h264_codecs(mut cfg: RtcConfig) -> RtcConfig {
+    let cc = cfg.codec_config();
+    cc.clear();
+    cc.add_h264(114.into(), Some(115.into()), true, 0x64001f); // High
+    cc.add_h264(116.into(), Some(117.into()), true, 0x640c1f); // Constrained High
+    cc.add_h264(123.into(), Some(119.into()), true, 0x4d001f); // Main
+    cc.add_h264(108.into(), Some(109.into()), true, 0x42e01f); // Constrained Baseline
+    cc.add_h264(127.into(), Some(121.into()), true, 0x42001f); // Baseline
+    cfg
+}
+
+/// Select the best negotiated H.264 payload type for the active encoder's
+/// `profile_idc` (defaulting to `0x64` High when SPS has not yet been seen).
+fn select_h264_pt<'a>(
+    params: impl Iterator<Item = &'a PayloadParams>,
+    target_profile_idc: Option<u8>,
+) -> Option<(Pt, Option<u32>, Option<u8>, Option<Pt>)> {
+    let desired = target_profile_idc.unwrap_or(0x64);
+    params
+        .filter(|p| p.spec().codec == Codec::H264)
+        .max_by_key(|p| {
+            let fmt = p.spec().format;
+            let pm = fmt.packetization_mode.unwrap_or(0);
+            let plid = fmt.profile_level_id.unwrap_or(0x42001f);
+            let pidc = ((plid >> 16) & 0xff) as u8;
+            let iop = ((plid >> 8) & 0xff) as u8;
+            let level = (plid & 0xff) as usize;
+            let mut score: usize = 0;
+            if pm == 1 {
+                score += 100_000;
+            }
+            if pidc == desired {
+                score += 10_000;
+            }
+            score += match pidc {
+                0x64 => 4_000,                  // High / Constrained High
+                0x4d => 3_000,                  // Main
+                0x42 if (iop & 0x40) != 0 => 2_000, // Constrained Baseline
+                0x42 => 1_000,                  // Baseline
+                _ => 500,
+            };
+            if p.resend().is_some() {
+                score += 200;
+            }
+            // Prefer standard High (iop==0x00) slightly over Constrained High when equal.
+            if pidc == 0x64 && iop == 0x00 {
+                score += 100;
+            }
+            score + level
+        })
+        .map(|p| {
+            (
+                p.pt(),
+                p.spec().format.profile_level_id,
+                p.spec().format.packetization_mode,
+                p.resend(),
+            )
+        })
+}
+
 struct Session {
     rtc: Rtc,
     socket: UdpSocket,
     local_addr: SocketAddr,
     video_mid: Option<Mid>,
     h264_pt: Option<Pt>,
+    h264_profile_idc: Option<u8>,
+    awaiting_keyframe: bool,
+    tx_pacer: TxPacer,
+    last_write_err_log: Instant,
+    write_err_suppressed: u64,
     dc_id: Option<ChannelId>,
     motion_id: Option<ChannelId>,
     bulk_id: Option<ChannelId>,
@@ -416,11 +586,13 @@ fn run_loop(
     ctrl_tx: mpsc::Sender<P2pControl>,
     conn_flag: Arc<AtomicBool>,
     kf_flag: Arc<AtomicBool>,
+    urgent_kf_flag: Arc<AtomicBool>,
     dco_flag: Arc<AtomicBool>,
     full_drops: Arc<std::sync::atomic::AtomicU64>,
     permission: Permission,
 ) {
     let mut session: Option<Session> = None;
+    let mut h264_state = H264StreamState::default();
     let mut last_denied_log = Instant::now() - Duration::from_secs(10);
     let mut buf = vec![0u8; 2048];
     let mut last_cursor_poll = Instant::now();
@@ -464,16 +636,21 @@ fn run_loop(
             Err(mpsc::TryRecvError::Disconnected) => return,
         }
 
-        // Drain encoded frames (discard when no connected peer).
+        // Drain encoded frames (always sniff SPS/PPS even when no peer is
+        // connected so encoder frame #0's parameter sets are never lost).
         let mut latest_frames = Vec::new();
         let mut observed_batch = 0;
         let observe = session.as_ref().is_some_and(|s| s.connected);
         while let Ok(f) = frame_rx.try_recv() {
-            if let Some(queued_at) = f.queued_at.filter(|_| observe) {
-                queue_window.record_wait(queued_at.elapsed());
-                observed_batch += 1;
+            if observe {
+                if let Some(queued_at) = f.queued_at {
+                    queue_window.record_wait(queued_at.elapsed());
+                    observed_batch += 1;
+                }
+                latest_frames.push(f);
+            } else {
+                h264_state.observe(&f.data);
             }
-            latest_frames.push(f);
         }
         // std::mpsc does not expose occupancy. A drain batch can include
         // concurrent arrivals; log it as a batch, not a queue length.
@@ -500,11 +677,45 @@ fn run_loop(
 
         // Write pending video frames into str0m if negotiated & connected.
         if sess.connected {
-            if let (Some(mid), Some(pt)) = (sess.video_mid, sess.h264_pt) {
+            if let Some(mid) = sess.video_mid {
                 for f in latest_frames {
+                    let (prepared, is_idr) = h264_state.prepare_frame(&f.data);
+                    let pidc = h264_state.profile_idc();
+                    if pidc.is_some() && pidc != sess.h264_profile_idc {
+                        if let Some(w) = sess.rtc.writer(mid) {
+                            if let Some((pt, plid, pm, rtx)) =
+                                select_h264_pt(w.payload_params(), pidc)
+                            {
+                                sess.h264_pt = Some(pt);
+                                sess.h264_profile_idc = pidc;
+                                eprintln!(
+                                    "p2p: matched video pt={pt:?} for sps profile=0x{:02x} plid={plid:06x?} pm={pm:?} rtx={rtx:?}",
+                                    pidc.unwrap_or(0)
+                                );
+                            }
+                        }
+                    }
+                    if sess.awaiting_keyframe {
+                        if !is_idr {
+                            continue;
+                        }
+                        sess.awaiting_keyframe = false;
+                    }
+                    let Some(pt) = sess.h264_pt else { continue };
+                    let payload = prepared.unwrap_or(f.data);
                     let now = Instant::now();
                     if let Some(w) = sess.rtc.writer(mid) {
-                        let _ = w.write(pt, now, MediaTime::from_90khz(f.pts_90k), f.data);
+                        if let Err(e) = w.write(pt, now, MediaTime::from_90khz(f.pts_90k), payload)
+                        {
+                            if sess.last_write_err_log.elapsed() >= Duration::from_secs(5) {
+                                let sup = sess.write_err_suppressed;
+                                sess.write_err_suppressed = 0;
+                                sess.last_write_err_log = Instant::now();
+                                eprintln!("p2p: video write failed: {e} (suppressed={sup})");
+                            } else {
+                                sess.write_err_suppressed += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -627,7 +838,8 @@ fn run_loop(
             match sess.rtc.poll_output() {
                 Ok(Output::Timeout(t)) => break t,
                 Ok(Output::Transmit(tx)) => {
-                    let _ = sess.socket.send_to(&tx.contents, tx.destination);
+                    sess.tx_pacer.push(tx.contents.to_vec(), tx.destination);
+                    sess.tx_pacer.drain(Instant::now(), &sess.socket);
                 }
                 Ok(Output::Event(ev)) => match ev {
                     Event::IceConnectionStateChange(state) => {
@@ -635,15 +847,23 @@ fn run_loop(
                             IceConnectionState::New => "new",
                             IceConnectionState::Checking => "checking",
                             IceConnectionState::Connected => {
-                                sess.connected = true;
-                                conn_flag.store(true, Ordering::Relaxed);
-                                kf_flag.store(true, Ordering::Relaxed);
+                                if !sess.connected {
+                                    sess.connected = true;
+                                    sess.awaiting_keyframe = true;
+                                    conn_flag.store(true, Ordering::Relaxed);
+                                    kf_flag.store(true, Ordering::Relaxed);
+                                    urgent_kf_flag.store(true, Ordering::Relaxed);
+                                }
                                 "connected"
                             }
                             IceConnectionState::Completed => {
-                                sess.connected = true;
-                                conn_flag.store(true, Ordering::Relaxed);
-                                kf_flag.store(true, Ordering::Relaxed);
+                                if !sess.connected {
+                                    sess.connected = true;
+                                    sess.awaiting_keyframe = true;
+                                    conn_flag.store(true, Ordering::Relaxed);
+                                    kf_flag.store(true, Ordering::Relaxed);
+                                    urgent_kf_flag.store(true, Ordering::Relaxed);
+                                }
                                 "completed"
                             }
                             IceConnectionState::Disconnected => {
@@ -664,14 +884,21 @@ fn run_loop(
                     }
                     Event::MediaAdded(m) => {
                         if m.kind == MediaKind::Video {
-                            let pt = sess.rtc.writer(m.mid).and_then(|w| {
-                                w.payload_params()
-                                    .find(|p| p.spec().codec == Codec::H264)
-                                    .map(|p| p.pt())
+                            let target_pidc = h264_state.profile_idc();
+                            let picked = sess.rtc.writer(m.mid).and_then(|w| {
+                                select_h264_pt(w.payload_params(), target_pidc)
                             });
                             sess.video_mid = Some(m.mid);
-                            sess.h264_pt = pt;
-                            eprintln!("p2p: video mid={:?} h264_pt={:?}", m.mid, pt);
+                            sess.h264_pt = picked.map(|(pt, _, _, _)| pt);
+                            sess.h264_profile_idc = target_pidc;
+                            eprintln!(
+                                "p2p: video mid={:?} h264_pt={:?} plid={:06x?} pm={:?} rtx={:?}",
+                                m.mid,
+                                picked.map(|x| x.0),
+                                picked.and_then(|x| x.1),
+                                picked.and_then(|x| x.2),
+                                picked.and_then(|x| x.3),
+                            );
                         }
                     }
                     Event::ChannelOpen(id, label) => {
@@ -934,9 +1161,13 @@ fn run_loop(
         }
 
         let now = Instant::now();
-        let wait = deadline
+        sess.tx_pacer.drain(now, &sess.socket);
+        let mut wait = deadline
             .saturating_duration_since(now)
             .min(Duration::from_millis(15));
+        if let Some(pace_wait) = sess.tx_pacer.next_delay(now) {
+            wait = wait.min(pace_wait);
+        }
         if wait.is_zero() {
             let _ = sess.rtc.handle_input(Input::Timeout(now));
             continue;
@@ -977,6 +1208,9 @@ fn run_loop(
         if received_any {
             let _ = sess.socket.set_nonblocking(false);
         }
+        if sess.tx_pacer.has_pending() {
+            sess.tx_pacer.drain(Instant::now(), &sess.socket);
+        }
         if fatal {
             conn_flag.store(false, Ordering::Relaxed);
             let _ = sess.upload.try_send(FileJob::CancelAll);
@@ -1006,10 +1240,7 @@ fn create_session(offer_sdp: &str) -> anyhow::Result<(Session, String)> {
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
     let local_addr = SocketAddr::new(primary_ip, port);
 
-    let mut rtc = RtcConfig::new()
-        .clear_codecs()
-        .enable_h264(true)
-        .build(Instant::now());
+    let mut rtc = configure_h264_codecs(RtcConfig::new()).build(Instant::now());
 
     // Advertise primary + any additional LAN/VPN/Tailscale IPv4 host candidates.
     let mut added_ips = Vec::new();
@@ -1048,6 +1279,11 @@ fn create_session(offer_sdp: &str) -> anyhow::Result<(Session, String)> {
             local_addr,
             video_mid: None,
             h264_pt: None,
+            h264_profile_idc: None,
+            awaiting_keyframe: true,
+            tx_pacer: TxPacer::new(Instant::now()),
+            last_write_err_log: Instant::now() - Duration::from_secs(10),
+            write_err_suppressed: 0,
             dc_id: None,
             motion_id: None,
             bulk_id: None,
@@ -1291,5 +1527,575 @@ mod tests {
         assert_eq!(partial_count(&dir), 0);
         assert!(!dir.join("dropped.bin").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_h264_pt_prefers_high_pm1_over_baseline_and_pm0() {
+        use str0m::format::{CodecSpec, FormatParams};
+        use str0m::media::Frequency;
+
+        let mk = |pt: u8, rtx: Option<u8>, pm: u8, plid: u32| {
+            PayloadParams::new(
+                pt.into(),
+                rtx.map(Into::into),
+                CodecSpec {
+                    codec: Codec::H264,
+                    clock_rate: Frequency::NINETY_KHZ,
+                    channels: None,
+                    format: FormatParams {
+                        level_asymmetry_allowed: Some(true),
+                        packetization_mode: Some(pm),
+                        profile_level_id: Some(plid),
+                        ..Default::default()
+                    },
+                },
+            )
+        };
+        // Exact codec list offered by Chrome (from 2026-12-24 dell SDP).
+        let chrome_params = vec![
+            mk(102, Some(103), 1, 0x42001f), // Baseline pm=1 (old bug picked this!)
+            mk(104, Some(107), 0, 0x42001f), // Baseline pm=0
+            mk(108, Some(109), 1, 0x42e01f), // Constrained Baseline pm=1
+            mk(114, Some(115), 0, 0x42e01f), // Constrained Baseline pm=0
+            mk(116, Some(117), 1, 0x4d001f), // Main pm=1
+            mk(39, Some(40), 0, 0x4d001f),   // Main pm=0
+            mk(118, Some(119), 1, 0x64001f), // High pm=1 (must be picked!)
+        ];
+
+        // Default / High SPS (0x64): must pick Pt(118) High pm=1 with RTX 119.
+        let picked = select_h264_pt(chrome_params.iter(), None).unwrap();
+        assert_eq!(picked.0, Pt::from(118));
+        assert_eq!(picked.1, Some(0x64001f));
+        assert_eq!(picked.2, Some(1));
+        assert_eq!(picked.3, Some(Pt::from(119)));
+
+        // Explicit Main SPS (0x4d): picks Pt(116) Main pm=1, never Pt(39) pm=0.
+        let picked_main = select_h264_pt(chrome_params.iter(), Some(0x4d)).unwrap();
+        assert_eq!(picked_main.0, Pt::from(116));
+        assert_eq!(picked_main.2, Some(1));
+
+        // When peer only offers Baseline + Main (no High), falls back to Main pm=1.
+        let no_high = &chrome_params[..6];
+        let picked_fallback = select_h264_pt(no_high.iter(), Some(0x64)).unwrap();
+        assert_eq!(picked_fallback.0, Pt::from(116));
+    }
+
+    #[test]
+    fn tx_pacer_caps_idr_burst_and_preserves_order() {
+        let t0 = Instant::now();
+        let mut pacer = TxPacer::new(t0);
+        let dest: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+
+        // 150 packets * 1150 bytes = ~172 KB (typical AMF IDR).
+        for seq in 0u16..150 {
+            let mut pkt = vec![0u8; 1150];
+            pkt[0..2].copy_from_slice(&seq.to_be_bytes());
+            pacer.push(pkt, dest);
+        }
+
+        let mut sent_seqs = Vec::new();
+        let mut first_burst_bytes = 0usize;
+        pacer.drain_with(t0, |pkt, _| {
+            first_burst_bytes += pkt.len();
+            sent_seqs.push(u16::from_be_bytes([pkt[0], pkt[1]]));
+        });
+        assert!(
+            first_burst_bytes <= TxPacer::MAX_BURST_BYTES,
+            "first burst {first_burst_bytes} must stay <= {}",
+            TxPacer::MAX_BURST_BYTES
+        );
+        assert!(pacer.has_pending(), "172 KB IDR should pace across multiple intervals");
+
+        // Advance time in 4ms ticks until drained; verify strict FIFO ordering.
+        let mut now = t0;
+        for _ in 0..40 {
+            now += Duration::from_millis(4);
+            pacer.drain_with(now, |pkt, _| {
+                sent_seqs.push(u16::from_be_bytes([pkt[0], pkt[1]]));
+            });
+            if !pacer.has_pending() {
+                break;
+            }
+        }
+        assert!(!pacer.has_pending());
+        assert_eq!(sent_seqs, (0u16..150).collect::<Vec<_>>());
+    }
+
+    /// Drive two in-memory str0m Rtc endpoints (sender <-> receiver) until
+    /// connected and exchange video frames, verifying Chrome-style H.264 SDP
+    /// negotiation (High `64001f` pm=1), late-join SPS/PPS injection, and
+    /// clean depacketization at the receiver.
+    #[test]
+    fn str0m_p2p_loopback_late_join_injects_sps_pps_and_selects_high_pt() {
+        use str0m::media::Direction;
+
+        from_feature_flags().install_process_default();
+        let mut now = Instant::now();
+        let a_addr: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let b_addr: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+
+        // Receiver simulates Chrome's multi-profile H.264 offer (Baseline 102,
+        // Constrained Baseline 108, Main 116, High 118, plus pm=0 variants).
+        let mut rx_cfg = RtcConfig::new().clear_codecs();
+        {
+            let cc = rx_cfg.codec_config();
+            cc.add_h264(102.into(), Some(103.into()), true, 0x42001f);
+            cc.add_h264(104.into(), Some(107.into()), false, 0x42001f);
+            cc.add_h264(108.into(), Some(109.into()), true, 0x42e01f);
+            cc.add_h264(116.into(), Some(117.into()), true, 0x4d001f);
+            cc.add_h264(118.into(), Some(119.into()), true, 0x64001f);
+        }
+        let mut rx = rx_cfg.build(now);
+        rx.add_local_candidate(Candidate::host(b_addr, "udp").unwrap());
+        let mut change = rx.sdp_api();
+        let _rx_mid = change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let (offer, pending) = change.apply().unwrap();
+
+        // Sender uses our exact production codec config.
+        let mut tx = configure_h264_codecs(RtcConfig::new()).build(now);
+        tx.add_local_candidate(Candidate::host(a_addr, "udp").unwrap());
+        let answer = tx.sdp_api().accept_offer(offer).unwrap();
+        rx.sdp_api().accept_answer(pending, answer).unwrap();
+
+        let mut tx_mid = None;
+        let mut tx_pt = None;
+        let mut tx_connected = false;
+        let mut rx_frames: Vec<(bool, Vec<u8>)> = Vec::new();
+        let mut h264_state = H264StreamState::default();
+
+        // Encoder frame #0 happened BEFORE P2P connected (discarded on wire,
+        // but sniffed by H264StreamState!).
+        let pre_connect_frame0 = [
+            0, 0, 0, 1, 0x09, 0x10,
+            0, 0, 0, 1, 0x67, 0x64, 0x04, 0x32, 0xac, 0x2b, 0x40, 0x3c, 0x01, 0x13, 0xf2,
+            0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80,
+            0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21,
+        ];
+        h264_state.observe(&pre_connect_frame0);
+        assert_eq!(h264_state.profile_idc(), Some(0x64));
+
+        // Handshake ICE + DTLS in-memory.
+        for _ in 0..80 {
+            for (src_is_tx, src_addr, dst_addr) in [(true, a_addr, b_addr), (false, b_addr, a_addr)] {
+                let mut outgoing = Vec::new();
+                loop {
+                    let out = if src_is_tx { tx.poll_output() } else { rx.poll_output() }.unwrap();
+                    match out {
+                        Output::Timeout(_) => break,
+                        Output::Transmit(t) => outgoing.push(t.contents),
+                        Output::Event(ev) => {
+                            if src_is_tx {
+                                match ev {
+                                    Event::IceConnectionStateChange(
+                                        IceConnectionState::Connected | IceConnectionState::Completed,
+                                    ) => tx_connected = true,
+                                    Event::MediaAdded(m) if m.kind == MediaKind::Video => {
+                                        tx_mid = Some(m.mid);
+                                        let picked = tx.writer(m.mid).and_then(|w| {
+                                            select_h264_pt(w.payload_params(), h264_state.profile_idc())
+                                        });
+                                        tx_pt = picked.map(|x| x.0);
+                                    }
+                                    _ => {}
+                                }
+                            } else if let Event::MediaData(md) = ev {
+                                let is_kf = crate::rtsp::split_nals(&md.data)
+                                    .iter()
+                                    .any(|n| !n.is_empty() && (n[0] & 0x1f) == 5);
+                                rx_frames.push((is_kf, md.data.to_vec()));
+                            }
+                        }
+                    }
+                }
+                for bytes in outgoing {
+                    let recv = Input::Receive(
+                        now,
+                        Receive {
+                            proto: Protocol::Udp,
+                            source: src_addr,
+                            destination: dst_addr,
+                            contents: (&bytes[..]).try_into().unwrap(),
+                        },
+                    );
+                    if src_is_tx {
+                        let _ = rx.handle_input(recv);
+                    } else {
+                        let _ = tx.handle_input(recv);
+                    }
+                }
+            }
+            if tx_connected && tx_mid.is_some() && tx_pt.is_some() {
+                break;
+            }
+            now += Duration::from_millis(10);
+            let _ = tx.handle_input(Input::Timeout(now));
+            let _ = rx.handle_input(Input::Timeout(now));
+        }
+
+        assert!(tx_connected, "in-memory str0m loopback should connect");
+        assert_eq!(
+            tx_pt,
+            Some(Pt::from(118)),
+            "must negotiate Chrome High profile Pt(118) 64001f pm=1"
+        );
+
+        // Send: (1) orphan P-frame (must be gated), (2) bare AMF IDR [9, 5]
+        // (must get cached SPS+PPS injected), (3) subsequent P-frame.
+        let orphan_p = vec![0, 0, 0, 1, 0x09, 0x30, 0, 0, 0, 1, 0x41, 0x9a, 0x01];
+        let mut bare_amf_idr = vec![0, 0, 0, 1, 0x09, 0x10, 0, 0, 0, 1, 0x65, 0x88, 0x84];
+        bare_amf_idr.extend(std::iter::repeat_n(0xab, 4000)); // > MTU to exercise FU-A + STAP-A
+        let follow_p = vec![0, 0, 0, 1, 0x09, 0x30, 0, 0, 0, 1, 0x41, 0x9b, 0x02, 0x03];
+
+        let mut awaiting_keyframe = true;
+        let mid = tx_mid.unwrap();
+        let pt = tx_pt.unwrap();
+        for (idx, frame) in [orphan_p, bare_amf_idr, follow_p].into_iter().enumerate() {
+            let (prepared, is_idr) = h264_state.prepare_frame(&frame);
+            if awaiting_keyframe {
+                if !is_idr {
+                    continue;
+                }
+                awaiting_keyframe = false;
+            }
+            let wire = prepared.unwrap_or(frame);
+            tx.writer(mid)
+                .unwrap()
+                .write(pt, now, MediaTime::from_90khz((idx as u64 + 1) * 3000), wire)
+                .unwrap();
+            for _ in 0..8 {
+                now += Duration::from_millis(5);
+                let _ = tx.handle_input(Input::Timeout(now));
+                let mut pkts = Vec::new();
+                while let Ok(out) = tx.poll_output() {
+                    match out {
+                        Output::Timeout(_) => break,
+                        Output::Transmit(t) => pkts.push(t.contents),
+                        Output::Event(_) => {}
+                    }
+                }
+                for bytes in pkts {
+                    let _ = rx.handle_input(Input::Receive(
+                        now,
+                        Receive {
+                            proto: Protocol::Udp,
+                            source: a_addr,
+                            destination: b_addr,
+                            contents: (&bytes[..]).try_into().unwrap(),
+                        },
+                    ));
+                }
+                let _ = rx.handle_input(Input::Timeout(now));
+                while let Ok(out) = rx.poll_output() {
+                    match out {
+                        Output::Timeout(_) => break,
+                        Output::Transmit(_) => {}
+                        Output::Event(Event::MediaData(md)) => {
+                            let is_kf = crate::rtsp::split_nals(&md.data)
+                                .iter()
+                                .any(|n| !n.is_empty() && (n[0] & 0x1f) == 5);
+                            rx_frames.push((is_kf, md.data.to_vec()));
+                        }
+                        Output::Event(_) => {}
+                    }
+                }
+            }
+        }
+
+        // Receiver must have received the IDR (with SPS+PPS) + follow-up P-frame,
+        // and NOT the orphan P-frame.
+        assert_eq!(rx_frames.len(), 2, "expected IDR + P-frame at receiver");
+        assert!(rx_frames[0].0, "first received frame must be a keyframe");
+        let first_nals: Vec<u8> = crate::rtsp::split_nals(&rx_frames[0].1)
+            .into_iter()
+            .filter(|n| !n.is_empty())
+            .map(|n| n[0] & 0x1f)
+            .collect();
+        assert_eq!(
+            first_nals,
+            vec![7, 8, 5],
+            "receiver depacketized IDR must contain inline SPS(7)+PPS(8)+IDR(5)"
+        );
+        assert!(!rx_frames[1].0, "second received frame must be P-frame");
+    }
+
+    /// Real hardware self-verification test (Windows lenovo only, `--ignored`):
+    /// Captures live desktop via WGC, encodes via `hwram:h264_amf` 1920x1200,
+    /// discards frame #0 (simulating late P2P connect), performs full str0m
+    /// DTLS/SRTP WebRTC loopback with Chrome's SDP offer, exercises BOTH
+    /// immediate-connect rebuilt IDR AND periodic frame #90 bare IDR injection,
+    /// and writes the receiver-depacketized H.264 stream to `OMNI_LOOPBACK_H264`
+    /// for independent `ffmpeg` decode + pixel verification.
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore]
+    fn live_wgc_amf_str0m_loopback_decodable() {
+        use crate::capture::make_hwram_encoder;
+        use crate::scale::bgra_to_nv12_scaled;
+        use crate::wgc::WgcCapturer;
+        use scrap::codec::base_bitrate;
+        use std::io::Write;
+        use str0m::media::Direction;
+
+        from_feature_flags().install_process_default();
+        let cache = std::fs::read_to_string(r"C:\ProgramData\McpGatewayAgent\hwcodec-cache.json")
+            .expect("read hwcodec-cache.json");
+        scrap::hwcodec::HwCodecConfig::set(cache.trim().to_string());
+
+        let mut wc = WgcCapturer::new_primary().expect("WgcCapturer::new_primary");
+        let mut grabbed = None;
+        for _ in 0..30 {
+            if let Ok(Some((bgra, sw, sh, stride))) = wc.grab(Duration::from_millis(100)) {
+                grabbed = Some((bgra.to_vec(), sw, sh, stride));
+                break;
+            }
+        }
+        let (mut bgra, sw, sh, stride) = grabbed.expect("WGC frame");
+        let (enc_w, enc_h) = (1920usize, 1200usize);
+        let base = base_bitrate(enc_w as u32, enc_h as u32).max(1);
+        let ratio = 2500.0 / base as f32;
+        let (mut enc, enc_name) = make_hwram_encoder(enc_w, enc_h, ratio).expect("hwram encoder");
+        let yf = enc.yuvfmt();
+        let ys = yf.stride.first().copied().unwrap_or(enc_w);
+        let us = yf.stride.get(1).copied().unwrap_or(enc_w);
+        let mut yuv = Vec::new();
+        assert!(bgra_to_nv12_scaled(&bgra, stride, sw, sh, &mut yuv, enc_w, enc_h, ys, us, yf.u));
+
+        let mut h264_state = H264StreamState::default();
+        // Encode frames 0..5 BEFORE P2P connects (dropped on wire, sniffed by h264_state).
+        for idx in 0..5i64 {
+            let vf = enc
+                .encode_to_message(scrap::EncodeInput::YUV(&yuv), idx * 33)
+                .expect("pre-connect encode");
+            for f in vf.h264s().frames.iter() {
+                h264_state.observe(&f.data);
+            }
+        }
+        assert_eq!(h264_state.profile_idc(), Some(0x64), "AMF must report High profile 0x64");
+
+        // Establish real str0m P2P loopback with Chrome's exact SDP codec list.
+        let mut now = Instant::now();
+        let a_addr: SocketAddr = "127.0.0.1:42001".parse().unwrap();
+        let b_addr: SocketAddr = "127.0.0.1:42002".parse().unwrap();
+        let mut rx_cfg = RtcConfig::new().clear_codecs();
+        {
+            let cc = rx_cfg.codec_config();
+            cc.add_h264(102.into(), Some(103.into()), true, 0x42001f);
+            cc.add_h264(104.into(), Some(107.into()), false, 0x42001f);
+            cc.add_h264(108.into(), Some(109.into()), true, 0x42e01f);
+            cc.add_h264(116.into(), Some(117.into()), true, 0x4d001f);
+            cc.add_h264(118.into(), Some(119.into()), true, 0x64001f);
+        }
+        let mut rx = rx_cfg.build(now);
+        rx.add_local_candidate(Candidate::host(b_addr, "udp").unwrap());
+        let mut change = rx.sdp_api();
+        let _rx_mid = change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let (offer, pending) = change.apply().unwrap();
+
+        let mut tx = configure_h264_codecs(RtcConfig::new()).build(now);
+        tx.add_local_candidate(Candidate::host(a_addr, "udp").unwrap());
+        let answer = tx.sdp_api().accept_offer(offer).unwrap();
+        rx.sdp_api().accept_answer(pending, answer).unwrap();
+
+        let mut tx_mid = None;
+        let mut tx_pt = None;
+        let mut tx_connected = false;
+        let mut rx_frames: Vec<(bool, Vec<u8>)> = Vec::new();
+        let mut pacer = TxPacer::new(now);
+        let mut max_burst_seen = 0usize;
+        let mut total_rtp_packets = 0usize;
+
+        let pump = |tx: &mut Rtc,
+                    rx: &mut Rtc,
+                    pacer: &mut TxPacer,
+                    now: &mut Instant,
+                    tx_mid: &mut Option<Mid>,
+                    tx_pt: &mut Option<Pt>,
+                    tx_connected: &mut bool,
+                    rx_frames: &mut Vec<(bool, Vec<u8>)>,
+                    max_burst_seen: &mut usize,
+                    total_rtp_packets: &mut usize,
+                    h264_state: &H264StreamState| {
+            loop {
+                match tx.poll_output().unwrap() {
+                    Output::Timeout(_) => break,
+                    Output::Transmit(t) => pacer.push(t.contents.to_vec(), b_addr),
+                    Output::Event(ev) => match ev {
+                        Event::IceConnectionStateChange(
+                            IceConnectionState::Connected | IceConnectionState::Completed,
+                        ) => *tx_connected = true,
+                        Event::MediaAdded(m) if m.kind == MediaKind::Video => {
+                            *tx_mid = Some(m.mid);
+                            *tx_pt = tx
+                                .writer(m.mid)
+                                .and_then(|w| select_h264_pt(w.payload_params(), h264_state.profile_idc()))
+                                .map(|x| x.0);
+                        }
+                        _ => {}
+                    },
+                }
+            }
+            let mut burst_bytes = 0usize;
+            let mut to_rx = Vec::new();
+            pacer.drain_with(*now, |pkt, _| {
+                burst_bytes += pkt.len();
+                *total_rtp_packets += 1;
+                to_rx.push(pkt.to_vec());
+            });
+            *max_burst_seen = (*max_burst_seen).max(burst_bytes);
+            for pkt in to_rx {
+                let _ = rx.handle_input(Input::Receive(
+                    *now,
+                    Receive {
+                        proto: Protocol::Udp,
+                        source: a_addr,
+                        destination: b_addr,
+                        contents: (&pkt[..]).try_into().unwrap(),
+                    },
+                ));
+            }
+            let mut to_tx = Vec::new();
+            loop {
+                match rx.poll_output().unwrap() {
+                    Output::Timeout(_) => break,
+                    Output::Transmit(t) => to_tx.push(t.contents),
+                    Output::Event(Event::MediaData(md)) => {
+                        let is_kf = crate::rtsp::split_nals(&md.data)
+                            .iter()
+                            .any(|n| !n.is_empty() && (n[0] & 0x1f) == 5);
+                        rx_frames.push((is_kf, md.data.to_vec()));
+                    }
+                    Output::Event(_) => {}
+                }
+            }
+            for pkt in to_tx {
+                let _ = tx.handle_input(Input::Receive(
+                    *now,
+                    Receive {
+                        proto: Protocol::Udp,
+                        source: b_addr,
+                        destination: a_addr,
+                        contents: (&pkt[..]).try_into().unwrap(),
+                    },
+                ));
+            }
+        };
+
+        for _ in 0..80 {
+            pump(
+                &mut tx, &mut rx, &mut pacer, &mut now, &mut tx_mid, &mut tx_pt,
+                &mut tx_connected, &mut rx_frames, &mut max_burst_seen, &mut total_rtp_packets,
+                &h264_state,
+            );
+            if tx_connected && tx_mid.is_some() && tx_pt.is_some() {
+                break;
+            }
+            now += Duration::from_millis(10);
+            let _ = tx.handle_input(Input::Timeout(now));
+            let _ = rx.handle_input(Input::Timeout(now));
+        }
+        assert!(tx_connected);
+        assert_eq!(tx_pt, Some(Pt::from(118)), "must select High Pt(118)");
+
+        // Simulate our exact P2P-connect fix:
+        // (a) Rebuild HwRamEncoder immediately on connect + emit cached static frame
+        // (b) Continue encoding through frame 92 to ALSO verify bare periodic IDR (#90)
+        //     gets cached SPS+PPS injected automatically!
+        let (rebuilt_enc, _) = make_hwram_encoder(enc_w, enc_h, ratio).expect("rebuild hwram");
+        enc = rebuilt_enc;
+        let mid = tx_mid.unwrap();
+        let pt = tx_pt.unwrap();
+        let mut awaiting_kf = true;
+        let mut sent_frames = 0usize;
+
+        for idx in 0..95usize {
+            // Subtle moving indicator on real captured desktop so P-frames aren't trivial empty.
+            let bar_x = (idx * 16) % (sw - 48);
+            for y in 20..60 {
+                let row = &mut bgra[y * stride..y * stride + sw * 4];
+                for x in bar_x..bar_x + 48 {
+                    row[x * 4] = 40;
+                    row[x * 4 + 1] = 220;
+                    row[x * 4 + 2] = 240;
+                }
+            }
+            if idx > 0 {
+                assert!(bgra_to_nv12_scaled(&bgra, stride, sw, sh, &mut yuv, enc_w, enc_h, ys, us, yf.u));
+            }
+            let vf = enc
+                .encode_to_message(scrap::EncodeInput::YUV(&yuv), (idx * 33) as i64)
+                .expect("encode");
+            for f in vf.h264s().frames.iter() {
+                let (prepared, is_idr) = h264_state.prepare_frame(&f.data);
+                if awaiting_kf {
+                    if !is_idr {
+                        continue;
+                    }
+                    awaiting_kf = false;
+                }
+                let wire = prepared.unwrap_or_else(|| f.data.to_vec());
+                tx.writer(mid)
+                    .unwrap()
+                    .write(pt, now, MediaTime::from_90khz((idx as u64 + 1) * 3000), wire)
+                    .unwrap();
+                sent_frames += 1;
+            }
+            for _ in 0..8 {
+                now += Duration::from_millis(4);
+                let _ = tx.handle_input(Input::Timeout(now));
+                let _ = rx.handle_input(Input::Timeout(now));
+                pump(
+                    &mut tx, &mut rx, &mut pacer, &mut now, &mut tx_mid, &mut tx_pt,
+                    &mut tx_connected, &mut rx_frames, &mut max_burst_seen, &mut total_rtp_packets,
+                    &h264_state,
+                );
+            }
+        }
+        // Final drain of any paced tail packets.
+        for _ in 0..30 {
+            now += Duration::from_millis(4);
+            let _ = tx.handle_input(Input::Timeout(now));
+            let _ = rx.handle_input(Input::Timeout(now));
+            pump(
+                &mut tx, &mut rx, &mut pacer, &mut now, &mut tx_mid, &mut tx_pt,
+                &mut tx_connected, &mut rx_frames, &mut max_burst_seen, &mut total_rtp_packets,
+                &h264_state,
+            );
+        }
+
+        assert!(
+            max_burst_seen <= TxPacer::MAX_BURST_BYTES,
+            "paced burst {max_burst_seen} exceeded cap {}",
+            TxPacer::MAX_BURST_BYTES
+        );
+        assert_eq!(rx_frames.len(), sent_frames, "every sent frame must arrive cleanly");
+        assert!(rx_frames[0].0, "frame 0 at receiver must be IDR");
+        assert!(rx_frames[90].0, "frame 90 periodic IDR at receiver must be IDR");
+        let f90_nals: Vec<u8> = crate::rtsp::split_nals(&rx_frames[90].1)
+            .into_iter()
+            .filter(|n| !n.is_empty())
+            .map(|n| n[0] & 0x1f)
+            .collect();
+        assert!(
+            f90_nals.contains(&7) && f90_nals.contains(&8) && f90_nals.contains(&5),
+            "periodic frame #90 at receiver must carry injected SPS+PPS+IDR, got {f90_nals:?}"
+        );
+
+        if let Ok(out_path) = std::env::var("OMNI_LOOPBACK_H264") {
+            let mut file = std::fs::File::create(&out_path).expect("create loopback h264");
+            for (_, data) in &rx_frames {
+                file.write_all(data).unwrap();
+            }
+            // Also write a second file starting ONLY at frame #90 to prove
+            // mid-stream join at periodic IDR is independently decodable too!
+            let mid_path = format!("{out_path}.from90.h264");
+            let mut mid_file = std::fs::File::create(&mid_path).expect("create from90 h264");
+            for (_, data) in &rx_frames[90..] {
+                mid_file.write_all(data).unwrap();
+            }
+            eprintln!(
+                "LOOPBACK OK: encoder={enc_name} pt={tx_pt:?} sent={sent_frames} rx={} rtp_pkts={total_rtp_packets} max_burst={max_burst_seen}B out={out_path}",
+                rx_frames.len()
+            );
+        }
     }
 }
