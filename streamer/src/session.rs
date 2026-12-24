@@ -280,7 +280,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     let s = qos.set_manual(bitrate_kbps, fps, auto_qos);
                     if let Some(mw) = max_width {
                         cur_max_width = mw as usize;
-                        if wgc.is_some() {
+                        if !encoder.input_texture() {
                             let (nw, nh) = compute_enc_dims(real_w, real_h, cur_max_width);
                             if nw != w || nh != h {
                                 let nb = base_bitrate(nw as u32, nh as u32).max(1);
@@ -294,7 +294,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                                     scaled_yuv.clear();
                                     repeat_counter = 0;
                                     still_polish.reset(Instant::now());
-                                    eprintln!("wgc encoder resized to {w}x{h} ({encoder_name})");
+                                    eprintln!("encoder resized to {w}x{h} ({encoder_name})");
                                 }
                             }
                         }
@@ -357,7 +357,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     let s = qos.set_manual(bitrate_kbps, fps, auto_qos);
                     if let Some(mw) = max_width {
                         cur_max_width = mw as usize;
-                        if wgc.is_some() {
+                        if !encoder.input_texture() {
                             let (nw, nh) = compute_enc_dims(real_w, real_h, cur_max_width);
                             if nw != w || nh != h {
                                 let nb = base_bitrate(nw as u32, nh as u32).max(1);
@@ -371,7 +371,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                                     scaled_yuv.clear();
                                     repeat_counter = 0;
                                     still_polish.reset(Instant::now());
-                                    eprintln!("wgc encoder resized to {w}x{h} ({encoder_name})");
+                                    eprintln!("encoder resized to {w}x{h} ({encoder_name})");
                                 }
                             }
                         }

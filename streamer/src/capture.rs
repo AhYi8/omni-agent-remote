@@ -33,6 +33,7 @@ pub fn display_order(meta: &[(String, bool)]) -> Vec<usize> {
 mod imp {
     use super::display_order;
     use crate::control::status;
+    use crate::scale::compute_enc_dims;
     use crate::{qos, Args};
     use scrap::codec::{base_bitrate, Encoder, EncoderCfg};
     use scrap::hwcodec::HwRamEncoder;
@@ -154,11 +155,14 @@ mod imp {
             let display_name = display.name();
             let real_w = display.width();
             let real_h = display.height();
-            // Match encoder dimensions to the captured frame for scrap DXGI/GDI
-            // (VRam zero-copy requires src <= dst; scrap frame.to does not resize).
-            // WGC path uses scale::bgra_to_{nv12,i420}_scaled for live downscaling.
-            let enc_w = (real_w & !1).max(2);
-            let enc_h = (real_h & !1).max(2);
+            // Honor --max-width on the DXGI path too: encoding native
+            // 2560x1600 when the viewer asked for 1920 left dell Chrome
+            // black at 0fps while the sender happily encoded 11fps
+            // (2026-12-24). Downscaling needs CPU YUV buffers, so it
+            // forces HwRamEncoder below (VRAM zero-copy cannot resize);
+            // session.rs scale_nv12/scale_i420 handles the resize.
+            let (enc_w, enc_h) = compute_enc_dims(real_w, real_h, args.max_width as usize);
+            let downscale = enc_w < real_w || enc_h < real_h;
             let base = base_bitrate(enc_w as u32, enc_h as u32).max(1);
             let quality = args.bitrate_kbps as f32 / base as f32;
             let mut capturer = match Capturer::new(display) {
@@ -174,7 +178,7 @@ mod imp {
                 eprintln!("{last_err}, trying next display");
                 continue;
             }
-            match make_encoder(&capturer, enc_w, enc_h, quality, use_gdi) {
+            match make_encoder(&capturer, enc_w, enc_h, quality, use_gdi || downscale) {
                 Ok((encoder, encoder_name)) => {
                     chosen = Some((
                         capturer,
