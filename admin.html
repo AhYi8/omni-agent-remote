@@ -1555,12 +1555,14 @@ $('pwChange').onclick = async ()=>{
     btn.addEventListener('click', () => { applyLayout(btn.dataset.oarLayout); }));
 
   // 全屏中控：整个多屏容器一起全屏（不是单格远控全屏），格子铺满
-  // 屏幕，工具条悬浮顶部自动隐藏、鼠标移到顶部出现，Esc 退出。
+  // 屏幕，工具条悬浮顶部自动隐藏；鼠标必须贴住最顶部边缘（y<=2px）
+  // 停留 1.5 秒才唤出（中途离开边缘取消计时），Esc 退出。
   // 这里不锁键盘（navigator.keyboard.lock 只属于单格全屏），所以
   // Esc 是浏览器原生退出；单格自己的全屏/锁键逻辑不受影响，
   // 从单格全屏退出会回到中控全屏并自动解锁（remote.js 按
   // fullscreenElement 是否为本格 wrap 判断）。
   let multiFsHideTimer = 0;
+  let multiFsDwellTimer = 0; // 贴顶边停留计时，离开边缘即取消
   // 工具条显隐与容器顶部内边距同步：显示时容器加 .toolbar-visible，
   // CSS 给全屏容器 padding-top:36px 把格子整体下推，工具条不再挡住
   // 最上面一排分屏的控制区；隐藏时收回，格子重新铺满。
@@ -1608,11 +1610,13 @@ $('pwChange').onclick = async ()=>{
       multiFsBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
     }
     if(on){
-      showToolbar(); // 先露一下工具条，2.5 秒后自动隐藏
-      toast('已进入全屏中控，鼠标移到顶部可切换分屏，按 Esc 退出');
+      setToolbarVisible(false); // 进全屏不露工具条，只 toast 说明唤出方式
+      toast('已进入全屏中控，鼠标贴住顶部边缘停留可唤出工具条，按 Esc 退出');
       focusIndex(Math.min(lastFocusIndex, layout - 1));
     }else{
       clearTimeout(multiFsHideTimer);
+      clearTimeout(multiFsDwellTimer);
+      multiFsDwellTimer = 0;
       setToolbarVisible(false);
     }
     repositionOverlays();
@@ -1622,13 +1626,28 @@ $('pwChange').onclick = async ()=>{
   document.addEventListener('fullscreenchange', onMultiFullscreenChange);
   document.addEventListener('webkitfullscreenchange', onMultiFullscreenChange);
   if(shell){
+    // 唤出工具条：鼠标贴到最顶部边缘（y<=2px）并停留满 1.5 秒；
+    // 停留期间离开边缘取消计时，重新贴边重新计。工具条已显示时
+    // 不重复计时，自动隐藏仍走 scheduleToolbarHide。
     shell.addEventListener('pointermove', ev => {
       if(!isMultiFullscreen()) return;
-      if(ev.clientY <= 48) showToolbar();
+      if(ev.clientY <= 2){
+        if(!multiFsDwellTimer &&
+           !(toolbar && toolbar.classList.contains('is-visible'))){
+          multiFsDwellTimer = setTimeout(() => {
+            multiFsDwellTimer = 0;
+            if(isMultiFullscreen()) showToolbar();
+          }, 1500);
+        }
+      }else if(multiFsDwellTimer){
+        clearTimeout(multiFsDwellTimer);
+        multiFsDwellTimer = 0;
+      }
     });
-    shell.addEventListener('pointerdown', ev => {
-      if(isMultiFullscreen() && ev.clientY <= 8) showToolbar();
-    }, true);
+    shell.addEventListener('pointerleave', () => {
+      clearTimeout(multiFsDwellTimer);
+      multiFsDwellTimer = 0;
+    });
   }
   if(toolbar){
     toolbar.addEventListener('pointerenter', () => {

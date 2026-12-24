@@ -96,8 +96,19 @@ assert(admin.includes('window.oarToggleMultiFullscreen'),
        'fullscreen toggle exposed');
 assert(admin.includes("addEventListener('fullscreenchange', onMultiFullscreenChange)"),
        'fullscreen change handled');
-assert(admin.includes('ev.clientY <= 48'),
-       'mouse to top edge reveals toolbar');
+assert(admin.includes('ev.clientY <= 2'),
+       'toolbar reveal needs mouse at the very top edge (y<=2px)');
+assert(!admin.includes('ev.clientY <= 48'),
+       'old 48px top zone no longer reveals toolbar');
+assert(admin.includes('multiFsDwellTimer = setTimeout') &&
+       admin.includes('}, 1500);'),
+       'toolbar appears only after 1.5s dwell at top edge');
+assert(admin.includes('clearTimeout(multiFsDwellTimer)'),
+       'leaving the edge cancels the dwell timer');
+assert(admin.includes('鼠标贴住顶部边缘停留可唤出工具条，按 Esc 退出'),
+       'entering fullscreen only toasts how to reveal toolbar');
+assert(!admin.includes('showToolbar(); // 先露一下工具条'),
+       'entering fullscreen does not flash the toolbar');
 assert(admin.includes('setToolbarVisible(false)'),
        'toolbar auto-hides');
 assert(admin.includes("shell.classList.toggle('toolbar-visible', visible)"),
