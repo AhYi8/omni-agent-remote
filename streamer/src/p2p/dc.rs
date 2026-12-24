@@ -86,12 +86,17 @@ enum DcEnvelope {
         id: u32,
         name: String,
         size: u64,
+        #[serde(default)]
+        sha256: Option<String>,
     },
     FileUpChunk {
         id: u32,
         data: String,
     },
     FileUpEnd {
+        id: u32,
+    },
+    FileUpCancel {
         id: u32,
     },
     FileDownReq {
@@ -128,9 +133,10 @@ pub(super) enum DcAction {
     Monitor(usize),
     Action(String),
     FileList(String),
-    FileUpStart { id: u32, name: String, size: u64 },
+    FileUpStart { id: u32, name: String, size: u64, sha256: Option<String> },
     FileUpChunk { id: u32, data: String },
     FileUpEnd { id: u32 },
+    FileUpCancel { id: u32 },
     FileDownReq { dir: String, name: String },
     ModifierMap { meta: String, alt: String, control: String },
     Unknown,
@@ -221,9 +227,12 @@ pub(super) fn parse_dc_message(data: &[u8]) -> DcAction {
             DcEnvelope::Monitor { index } => DcAction::Monitor(index),
             DcEnvelope::Action { name } => DcAction::Action(name),
             DcEnvelope::FileList { dir } => DcAction::FileList(dir),
-            DcEnvelope::FileUpStart { id, name, size } => DcAction::FileUpStart { id, name, size },
+            DcEnvelope::FileUpStart { id, name, size, sha256 } => {
+                DcAction::FileUpStart { id, name, size, sha256 }
+            }
             DcEnvelope::FileUpChunk { id, data } => DcAction::FileUpChunk { id, data },
             DcEnvelope::FileUpEnd { id } => DcAction::FileUpEnd { id },
+            DcEnvelope::FileUpCancel { id } => DcAction::FileUpCancel { id },
             DcEnvelope::FileDownReq { dir, name } => DcAction::FileDownReq { dir, name },
             DcEnvelope::ModifierMap { meta, alt, control } => {
                 DcAction::ModifierMap { meta, alt, control }
@@ -283,6 +292,23 @@ mod tests {
             parse_dc_message(br#"{"type":"modifier_map","meta":"control","alt":"option","control":"command"}"#),
             DcAction::ModifierMap { meta, alt, control }
                 if meta == "control" && alt == "option" && control == "command"
+        ));
+        // 旧客户端不带哈希字段仍按原协议解析；新客户端附带哈希与取消消息可识别。
+        assert!(matches!(
+            parse_dc_message(br#"{"type":"file_up_start","id":1,"name":"a.txt","size":3}"#),
+            DcAction::FileUpStart { id: 1, size: 3, sha256: None, .. }
+        ));
+        assert!(matches!(
+            parse_dc_message(br#"{"type":"file_up_start","id":2,"name":"a.txt","size":3,"sha256":"abcd"}"#),
+            DcAction::FileUpStart { id: 2, sha256: Some(hash), .. } if hash == "abcd"
+        ));
+        assert!(matches!(
+            parse_dc_message(br#"{"type":"file_up_cancel","id":7}"#),
+            DcAction::FileUpCancel { id: 7 }
+        ));
+        assert!(matches!(
+            parse_dc_message(br#"{"type":"unknown_future_message"}"#),
+            DcAction::Unknown
         ));
     }
 

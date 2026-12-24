@@ -95,11 +95,13 @@ sha256 按生产文件字节计算（CRLF），改行尾等于改版本，禁止
 | `clip_img_end` | 双向 | `id: u32` | 剪贴板图片分片结束，接收端重组并写入剪贴板或渲染预览。 |
 | `file_list` | 浏览器 → streamer | `dir: "downloads" \| "desktop"`（其它值回退 `"downloads"`） | 请求列出被控端安全目录下的文件。 |
 | `file_list_res` | streamer → 浏览器 | `dir: string`、`files: [{name: string, size: u64, mtime: u64}]` | 返回按 `mtime`（Unix 秒）降序的最多 40 个普通文件。 |
-| `file_up_start` | 浏览器 → streamer | `id: u32`、`name: string`、`size: u64` | 开始上传文件到被控端 `Downloads` 目录（单文件上限 100 MiB，文件名严格净化并自动防覆盖重命名）。 |
+| `file_caps` | streamer → 浏览器 | `version: u32`（当前 `1`）、`cancel: bool`、`sha256: bool` | DataChannel 打开后由新版 streamer 主动通告文件能力；老版本两端都会忽略未知消息或字段。 |
+| `file_up_start` | 浏览器 → streamer | `id: u32`、`name: string`、`size: u64`、`sha256?: string`（64 位十六进制） | 开始上传文件到被控端 `Downloads` 目录（单文件上限 100 MiB，文件名严格净化并自动防覆盖重命名）。先写入同目录 `.part` 临时文件；旧浏览器不带 `sha256` 时只核对大小。 |
 | `file_up_chunk` | 浏览器 → streamer | `id: u32`、`data: string`（原始 16 KiB 分片后 base64） | 上传文件数据分片，streamer 流式落盘。 |
-| `file_up_end` | 浏览器 → streamer | `id: u32` | 上传分片结束，触发落盘刷新。 |
+| `file_up_end` | 浏览器 → streamer | `id: u32` | 上传分片结束，核对声明大小与可选 SHA-256 后原子发布为最终文件。 |
+| `file_up_cancel` | 浏览器 → streamer | `id: u32` | 取消指定上传并清理 `.part` 临时文件；取消、DataChannel/ICE 断开或 30 秒无新分片超时均不会留下半成品，streamer 启动时另会回收超过 24 小时的遗留临时文件。`sha256` 与 `file_up_cancel` 仅在新版 capability 通告后由新版前端发送，旧版按原 `start/chunk/end` 流程回退。 |
 | `file_up_done` | streamer → 浏览器 | `id: u32`、`name: string`、`path: string`、`size: u64` | 上传成功回执（返回最终文件名、完整路径与实际写入字节数）。 |
-| `file_up_err` | streamer → 浏览器 | `id: u32`、`error: string` | 上传开始/分片/结束任一步失败回执。 |
+| `file_up_err` | streamer → 浏览器 | `id: u32`、`error: string` | 上传开始/分片/结束/超时任一步失败回执。 |
 | `file_down_req` | 浏览器 → streamer | `dir: "downloads" \| "desktop"`、`name: string` | 请求下载被控端安全目录下的指定普通文件（上限 100 MiB）；失败时返回 `notice`（`code: "file_down_err"`）。 |
 | `file_down_start` | streamer → 浏览器 | `id: u32`、`name: string`、`size: u64` | 下载开始头信息。 |
 | `file_down_chunk` | streamer → 浏览器 | `id: u32`、`data: string`（原始 16 KiB 分片后 base64） | 下载文件数据分片。 |

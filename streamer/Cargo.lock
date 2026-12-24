@@ -4885,6 +4885,7 @@ dependencies = [
  "scrap",
  "serde 1.0.230",
  "serde_json 1.0.157",
+ "sha2 0.10.9",
  "str0m",
  "windows 0.51.1",
 ]
