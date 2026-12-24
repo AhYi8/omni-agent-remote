@@ -323,7 +323,7 @@ async function main() {
   // 9. Legacy default pane still exposed as globals (single-pane compat).
   assert.equal(typeof h.ctx.remoteStart, 'function');
   assert.equal(typeof h.ctx.createRemotePane, 'function');
-  assert.equal(h.ctx.defaultRemotePane.id, 'default');
+  assert.equal(h.ctx.defaultRemotePane.id, 'pane-0');
 
   // 10. Manager rejects duplicate host by default; explicit opt-in allows.
   {

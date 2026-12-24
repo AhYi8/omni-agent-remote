@@ -108,25 +108,40 @@ function paneRemoveListeners(){
   paneListeners.length = 0;
 }
 // Scoped $: with a root, never fall back to another pane's elements.
+// The default pane (pane-0, no explicit root) scopes to its grid cell
+// first so cloned panes' duplicate ids never leak in, and only falls
+// back to the page for the shared top bar (host select / info / TCC)
+// that lives outside the cell in single-pane layout.
+function paneScopeRoot(){
+  if(paneRoot) return paneRoot;
+  if(paneId === 'pane-0' && typeof document !== 'undefined' &&
+     typeof document.querySelector === 'function'){
+    return document.querySelector('[data-pane-id="pane-0"]');
+  }
+  return null;
+}
 const $ = function(id){
-  if(paneRoot){
-    if(typeof paneRoot.querySelector === 'function'){
-      return paneRoot.querySelector('#' + id) ||
-        paneRoot.querySelector('[data-remote-id="' + id + '"]') || null;
-    }
-    return null;
+  const root = paneScopeRoot();
+  if(root){
+    if(typeof root.querySelector === 'function'){
+      const hit = root.querySelector('#' + id) ||
+        root.querySelector('[data-remote-id="' + id + '"]');
+      if(hit) return hit;
+      if(paneRoot) return null; // explicit root: no cross-pane fallback
+    }else if(paneRoot) return null;
   }
   if(typeof globalThis.$ === 'function') return globalThis.$(id);
   return document.getElementById(id);
 };
 function paneQueryAll(sel){
-  if(paneRoot && typeof paneRoot.querySelectorAll === 'function'){
-    return paneRoot.querySelectorAll(sel);
+  const root = paneScopeRoot();
+  if(root && typeof root.querySelectorAll === 'function'){
+    return root.querySelectorAll(sel);
   }
   return document.querySelectorAll(sel);
 }
 function paneById(id){
-  if(paneRoot) return $(id);
+  if(paneScopeRoot()) return $(id);
   return document.getElementById(id);
 }
 const toast = options.toast || function(){ return globalThis.toast.apply(null, arguments); };
@@ -2204,7 +2219,7 @@ async function remoteStart(mode = 'control', opts = {}){
     }catch(e){}
   }, 600);
   let s;
-  try{ s = await api('/admin/api/remote/start', {host, mode: targetMode}); }
+  try{ s = await api('/admin/api/remote/start', {host, mode: targetMode, pane_id: paneId}); }
   catch(e){
     if(isStale()) return;
     const msg = String(e && e.message || e);
@@ -2218,6 +2233,11 @@ async function remoteStart(mode = 'control', opts = {}){
       remoteStatus('启动失败：请在被控 Mac 的「系统设置 → 隐私与安全性 → 辅助功能」中勾选 streamer-mac 后重试');
     } else {
       remoteStatus('启动失败：'+msg);
+      // 409 same-device / session-limit from the gateway is already
+      // plain-language; surface it as a toast too so multi-pane users
+      // see why this cell did not connect.
+      if(msg.includes('已在另一个分屏') || msg.includes('分屏已达上限'))
+        toast(msg);
     }
     remoteMode = targetMode;
     remoteSyncCcUi();
@@ -4840,7 +4860,7 @@ function createRemotePaneManager(managerOptions){
 }
 
 // Default pane + legacy globals: single-pane page behaves exactly as before.
-const defaultRemotePane = createRemotePane({id: 'default', focused: true});
+const defaultRemotePane = createRemotePane({id: 'pane-0', focused: true});
 (function(){
   const legacy = ["remoteIsWatchMode", "remoteGetMode", "remoteModeUnconfirmed", "remoteInputBlocked", "remoteConnectedStatusText", "remoteStatus", "remoteFocusVideo", "remoteUpdateLockBadge", "remoteLockKeys", "remoteUnlockKeys", "remoteIsFullscreen", "remoteIsTouchDevice", "remoteIsMobileUi", "remoteLockLandscape", "remoteUnlockLandscape", "remoteOnFullscreenChange", "remoteFullscreen", "remoteLoadMacModMap", "remoteSyncMacModUi", "remoteSendMacModMap", "remoteUpdateMacModMap", "remoteResetMacModMap", "remoteComputePixelExactCss", "remoteComputeDisplayScale", "remoteApplyFitMode", "remoteSyncModeUi", "remoteRequestServerMode", "remoteSetMode", "remoteSyncCcUi", "remoteIsMacHost", "remoteRenderTccUi", "remoteOpenMacTcc", "remoteRetryMacTcc", "remoteToggleCc", "remoteApplyConfig", "remoteApplySavedPrefsOnConnect", "remoteSetAutoQos", "remoteSetMaxWidth", "remoteSetQuality", "remoteSetFps", "remoteSetMouseMode", "remoteSetFit", "remoteForceIdr", "remoteBulkChannel", "remotePackBulk", "remoteBulkReceive", "remoteBulkWritable", "remoteNextTransfer", "remoteBulkAction", "remoteSetupSplit", "remoteSyncUploadCancelBtn", "remoteCancelUpload", "remoteSetupUploadCancelButton", "remoteListFiles", "remoteRenderFileList", "remoteSaveDownloadedFile", "remoteUploadFile", "remoteToggleAudio", "remotePlayAdpcm", "remoteSyncPowerUi", "remoteTogglePowerSave", "remoteShowSyncedImg", "remoteCopySyncedImg", "remoteSendClipboardImage", "remoteRenderMonitors", "remoteAction", "remoteSnapshot", "remoteSendCombo", "remoteReleaseAllMods", "remoteToggleHudFromCc", "remoteSyncPrivacyUi", "remoteTogglePrivacy", "remoteSendClipboard", "remotePasteLocalClipboard", "remoteHudVisible", "remoteHudUpdate", "remoteTierTxt", "remoteBackoffDelay", "remotePlainReason", "remoteSnapshotSession", "remoteRestoreSessionState", "remoteApplyServerMode", "remoteConnectWhep", "remoteReconnectSoon", "remoteMarkFrame", "remoteWatchVideoFrames", "remoteClearSecureNotice", "remoteWatchStall", "remoteVideoMetrics", "remoteInboundVideo", "remoteCounterDelta", "remoteVideoSample", "remoteFeedback", "remoteCheckLag", "remoteEncoderTxt", "remoteStart", "remoteScheduleP2pReconnect", "remoteKickReconnect", "remoteIceRestartP2p", "remoteTryP2p", "remoteReleaseHeldKeys", "remoteReleaseActiveInputs", "remoteStop", "remoteQueue", "remoteMapEventsForP2p", "remoteSendP2pInput", "remoteFlush", "remoteApplyView", "remoteResetView", "remoteClampViewPan", "remoteNormFromRect", "remoteNorm", "remoteSendKeyTap", "remoteAdjustForViewport", "remoteEnsureKbUi", "remoteOpenKeyboard", "remoteCloseKeyboard", "remoteToggleKeyboard", "remoteFloatMouseToPx", "remotePositionFloatMouse", "remoteSyncFloatMouseToNorm", "remoteSendFloatAction", "remoteEnsureFloatMouse", "remoteToggleFloatMouse", "remoteClampNum", "remoteLoadOverlayLayout", "remoteSaveOverlayLayout", "remoteSnapToEdge", "remoteEdgeLayoutToPx", "remoteCcPanelPosition", "remoteGetWrapSize", "remotePositionOverlay", "remotePositionCcPanel", "remotePositionOverlays", "remoteBindDraggableOverlay", "remoteToggleHudCollapse", "remoteResetOverlayPositions", "remoteRecordDiagEvent", "remoteEvalDiagHealth", "remoteDiagChannelStates", "remoteBuildDiagSummary", "remoteEscHtml", "remoteEnsureDiagUi", "remoteRenderDiagUi", "remoteCopyDiagSummary", "remoteExportDiagSummary", "remoteInitOverlays", "remote", "remoteMode", "remoteStartSeq", "remoteModeSeq", "remoteStarting", "remoteResetTouchState", "remotePrefs", "remoteKeysLocked", "remoteKeysLockMode", "remoteLockEpoch", "remotePseudoFs", "remoteMacModMap", "remoteTcc", "remoteUploadState", "remoteUploadCancelBtn", "remoteAudioOn", "remotePowerSave", "remoteSyncedImgUrl", "remoteView", "remoteKbOpen", "remoteFloatMouseHidden", "remoteFloatState", "remoteHudLayout", "remoteCcLayout", "REMOTE_WATCH_SAFE_ACTIONS", "REMOTE_LOCK_KEYS", "QUALITY_PRESETS", "MAC_MOD_DEFAULT", "MAC_MOD_LABELS", "REMOTE_BULK_CHUNK", "REMOTE_BULK_HIGH", "REMOTE_IMAGE_LIMIT", "IMA_STEPS", "IMA_IDXT", "OVERLAY_EDGE_MARGIN", "OVERLAY_DRAG_THRESHOLD", "OVERLAY_HUD_KEY", "OVERLAY_CC_KEY", "OVERLAY_DEFAULT_HUD", "OVERLAY_DEFAULT_CC", "DIAG_MAX_EVENTS", "remoteAudioCtx", "remoteGain", "remoteAudioTime"];
   for(const name of legacy){

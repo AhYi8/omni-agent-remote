@@ -983,6 +983,7 @@ function renderHostSelects(){
       `<option value="${esc(h.name)}">${esc(h.name)}${h.disabled?'（已停用）':(h.online?'':'（离线）')}</option>`))
     .join('');
   dd.value = status.default_device || '';
+  if(window.oarSyncPaneHosts) window.oarSyncPaneHosts();
 }
 function renderHosts(){
   const hosts = status.hosts||[];
@@ -1284,49 +1285,283 @@ $('pwChange').onclick = async ()=>{
 <script src="/static/terminal.js?v=0.8.14"></script>
 <script src="/static/remote.js?v=0.8.14"></script>
 <script>
-// 多屏外壳只管理格子显隐与焦点，不创建连接，也不触碰 remote.js 的会话状态。
+// 多屏整合：每格克隆完整远控 DOM + 独立 createRemotePane 实例。
+// 第 1 格就是默认实例（单屏行为不变，顶部栏仍是它的控制栏）；
+// 增格新建空位实例，减格销毁多余格会话，布局切换不重连已有格。
 (function(){
   const grid = document.getElementById('oarPaneGrid');
-  if(!grid) return;
-  const panes = Array.from(grid.querySelectorAll('.oar-pane[data-pane-id]'));
+  if(!grid || typeof createRemotePane !== 'function' ||
+     typeof createRemotePaneManager !== 'function') return;
+  const articles = Array.from(grid.querySelectorAll('.oar-pane[data-pane-id]'));
   const buttons = Array.from(document.querySelectorAll('.oar-layout-btn[data-oar-layout]'));
   const layouts = new Set([1, 2, 4, 9, 16]);
-  const normalizeLayout = n => {
-    const value = Number(n);
-    return layouts.has(value) ? value : 1;
-  };
-  const setFocused = index => {
-    const pane = panes.find(p => Number(p.dataset.paneIndex) === Number(index));
-    if(!pane || pane.hidden) return false;
-    panes.forEach(p => p.classList.toggle('is-focused', p === pane));
-    return true;
-  };
-  const applyLayout = n => {
-    const layout = normalizeLayout(n);
-    grid.dataset.layout = String(layout);
-    panes.forEach((pane, index) => {
-      const active = index < layout;
-      pane.hidden = !active;
-      pane.classList.toggle('is-active', active);
+  const manager = createRemotePaneManager();
+  const entries = new Map(); // index -> {article, pane}
+  // Pristine templates captured before any connection mutates them.
+  const wrapTemplate = document.getElementById('remoteWrap');
+  const tccBarTemplate = document.getElementById('remoteTccBar');
+  const tccGuideTemplate = document.getElementById('remoteTccGuide');
+  const placeholderHtml = articles.map(a => a.innerHTML);
+  let layout = 1;
+  let layoutSeq = 0;
+
+  function hostOptions(){
+    const hosts = (typeof status !== 'undefined' && status && status.hosts) || [];
+    return '<option value="">选择设备…</option>' + hosts.map(h =>
+      '<option value="' + esc(h.name) + '">' + esc(h.name) +
+      (h.disabled ? '（已停用）' : (h.online ? '' : '（离线）')) + '</option>').join('');
+  }
+  function syncHosts(){
+    const opts = hostOptions();
+    for(const {article} of entries.values()){
+      const sel = article.querySelector('.oar-pane-device');
+      if(!sel) continue;
+      const cur = sel.value;
+      sel.innerHTML = opts;
+      if(Array.from(sel.options).some(o => o.value === cur)) sel.value = cur;
+    }
+    const first = entries.get(0);
+    const top = document.getElementById('remoteHost');
+    if(first && top){
+      const sel = first.article.querySelector('.oar-pane-device');
+      if(sel && sel.value !== top.value) sel.value = top.value;
+    }
+  }
+  window.oarSyncPaneHosts = syncHosts;
+
+  function setState(article, text){
+    const el = article.querySelector('.oar-pane-state');
+    if(el) el.textContent = text;
+  }
+  function refreshFocusClasses(){
+    const focused = manager.focused();
+    for(const {article, pane} of entries.values()){
+      article.classList.toggle('is-focused', !!focused && pane.id === focused.id);
+    }
+  }
+  function focusIndex(index){
+    const entry = entries.get(index);
+    if(!entry || entry.article.hidden) return;
+    manager.focus(entry.pane.id);
+    refreshFocusClasses();
+  }
+
+  // Cloned inline handlers would call the legacy globals (pane-0).
+  // Rebind every on* attribute inside a clone to its own pane instance.
+  function rebindClone(root, pane){
+    const parseArgs = src => {
+      const inner = src.slice(src.indexOf('(') + 1, src.lastIndexOf(')')).trim();
+      if(!inner) return [];
+      return JSON.parse('[' + inner.replace(/'/g, '"') + ']');
+    };
+    root.querySelectorAll('[onclick],[onchange],[oninput]').forEach(el => {
+      for(const attr of ['onclick', 'onchange', 'oninput']){
+        const code = el.getAttribute(attr);
+        if(!code) continue;
+        el.removeAttribute(attr);
+        const eventName = attr.slice(2);
+        el.addEventListener(eventName, ev => {
+          if(code.includes('ccClipImgFile') || code.includes('ccFileUpload')){
+            if(pane.remoteIsWatchMode()){
+              toast(code.includes('ccFileUpload')
+                ? '观看模式禁止上传文件' : '观看模式禁止向远端发送图片');
+              return;
+            }
+            const input = root.querySelector(
+              code.includes('ccFileUpload') ? '#ccFileUpload' : '#ccClipImgFile');
+            if(input) input.click();
+            return;
+          }
+          if(code.includes('remoteGain')){
+            if(pane.remoteGain) pane.remoteGain.gain.value = el.value / 100;
+            return;
+          }
+          if(code.includes('this.files[0]')){
+            const fn = code.startsWith('remoteUploadFile')
+              ? pane.remoteUploadFile : pane.remoteSendClipboardImage;
+            fn(el.files && el.files[0]);
+            el.value = '';
+            return;
+          }
+          const m = code.match(/^(\w+)\((.*)\)$/s);
+          if(m && typeof pane[m[1]] === 'function'){
+            pane[m[1]].apply(pane, parseArgs(code));
+          }
+        });
+      }
     });
+    // Nodes injected by pane-0 before cloning (diagnostics, upload
+    // cancel) carry property listeners that cloneNode does not copy.
+    const copyBtn = root.querySelector('#ccDiagCopyBtn');
+    if(copyBtn) copyBtn.addEventListener('click', () => pane.remoteCopyDiagSummary());
+    const exportBtn = root.querySelector('#ccDiagExportBtn');
+    if(exportBtn) exportBtn.addEventListener('click', () => pane.remoteExportDiagSummary());
+    root.querySelectorAll('#ccFileSec .cc-btn').forEach(btn => {
+      if(btn.textContent.trim() === '取消上传'){
+        btn.addEventListener('click', () => pane.remoteCancelUpload('button'));
+        pane.remoteUploadCancelBtn = btn;
+      }
+    });
+  }
+
+  function buildClone(article, index){
+    article.classList.remove('is-placeholder');
+    const head = article.querySelector('.oar-pane-head');
+    const sel = head.querySelector('.oar-pane-device');
+    sel.id = 'remoteHost'; // pane-scoped lookup finds this cell's select
+    const bar = document.createElement('span');
+    bar.className = 'oar-pane-actions';
+    bar.innerHTML =
+      '<button type="button" class="oar-pane-btn" data-act="control">连接</button>' +
+      '<button type="button" class="oar-pane-btn ghost" data-act="watch">观看</button>' +
+      '<button type="button" class="oar-pane-btn ghost" data-act="stop">断开</button>' +
+      '<button type="button" class="oar-pane-btn ghost" data-act="fullscreen">全屏</button>' +
+      '<button type="button" class="oar-pane-btn ghost hidden" id="remoteKbBtn">键盘</button>' +
+      '<button type="button" class="oar-pane-btn ghost hidden" id="remoteFloatMouseToggle">悬浮鼠标</button>' +
+      '<label class="hud-switch oar-pane-hud-switch">' +
+      '<input type="checkbox" id="remoteHudToggle" checked>状态框</label>';
+    head.insertBefore(bar, head.querySelector('.oar-pane-state'));
+    const sub = document.createElement('div');
+    sub.className = 'oar-pane-subbar';
+    sub.innerHTML = '<span class="muted oar-pane-info" id="remoteInfo">' +
+      '选一台在线电脑，点「连接」操控，或点「观看」只看画面</span>';
+    if(tccBarTemplate) sub.appendChild(tccBarTemplate.cloneNode(true));
+    if(tccGuideTemplate) sub.appendChild(tccGuideTemplate.cloneNode(true));
+    article.insertBefore(sub, article.querySelector('.oar-pane-stage'));
+    const stage = article.querySelector('.oar-pane-stage');
+    stage.innerHTML = '';
+    const wrap = wrapTemplate.cloneNode(true);
+    wrap.classList.remove('oar-pane-video-primary', 'is-pseudo-fs', 'kb-open');
+    wrap.style.paddingBottom = '';
+    // The template may carry pane-0's live state; a new cell starts clean.
+    const hud = wrap.querySelector('#remoteHud');
+    if(hud){ hud.innerHTML = ''; hud.classList.add('hidden'); }
+    const cc = wrap.querySelector('#remoteCc');
+    if(cc) cc.classList.add('hidden');
+    const clip = wrap.querySelector('#ccClipText');
+    if(clip) clip.value = '';
+    const fileList = wrap.querySelector('#ccFileList');
+    if(fileList){ fileList.innerHTML = ''; fileList.style.display = 'none'; }
+    const monitors = wrap.querySelector('#ccMonitorsGrid');
+    if(monitors) monitors.innerHTML = '';
+    const monitorsSec = wrap.querySelector('#ccMonitorsSec');
+    if(monitorsSec) monitorsSec.style.display = 'none';
+    stage.appendChild(wrap);
+  }
+
+  function wireHeader(article, pane){
+    article.querySelectorAll('[data-act]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        focusIndex(Number(article.dataset.paneIndex));
+        const act = btn.dataset.act;
+        if(act === 'control') pane.connect(undefined, 'control').catch(()=>{});
+        else if(act === 'watch') pane.connect(undefined, 'watch').catch(()=>{});
+        else if(act === 'stop') pane.disconnect();
+        else if(act === 'fullscreen') pane.remoteFullscreen();
+      });
+    });
+    const kb = article.querySelector('#remoteKbBtn');
+    if(kb) kb.addEventListener('click', () => pane.remoteToggleKeyboard());
+    const fm = article.querySelector('#remoteFloatMouseToggle');
+    if(fm) fm.addEventListener('click', () => pane.remoteToggleFloatMouse());
+    const hud = article.querySelector('#remoteHudToggle');
+    if(hud) hud.addEventListener('change', () => pane.remoteHudVisible());
+  }
+
+  function ensurePane(index){
+    if(entries.has(index)) return entries.get(index);
+    const article = articles[index];
+    let pane;
+    if(index === 0){
+      pane = defaultRemotePane; // legacy globals + top bar stay as-is
+      const sel = article.querySelector('.oar-pane-device');
+      sel.addEventListener('change', () => {
+        const top = document.getElementById('remoteHost');
+        if(top){ top.value = sel.value; top.dispatchEvent(new Event('change')); }
+      });
+      const top = document.getElementById('remoteHost');
+      if(top) top.addEventListener('change', syncHosts);
+    }else{
+      buildClone(article, index);
+      pane = createRemotePane({
+        id: 'pane-' + index,
+        root: article,
+        focused: false,
+        storagePrefix: 'oar-pane-' + index + '-',
+        onEvent: (type, detail) => {
+          if(type === 'connected') setState(article, '已连接');
+          else if(type === 'disconnected') setState(article, '空位');
+          else if(type === 'reconnecting') setState(article, '重连中');
+          else if(type === 'recovered') setState(article, '已连接');
+          else if(type === 'mode-changed')
+            setState(article, detail.mode === 'watch' ? '观看中' : '操控中');
+          else if(type === 'focus-changed') refreshFocusClasses();
+        },
+      });
+      rebindClone(article, pane);
+      wireHeader(article, pane);
+    }
+    const entry = {article, pane};
+    entries.set(index, entry);
+    manager.add(pane);
+    if(index > 0) pane.mount(article);
+    syncHosts();
+    return entry;
+  }
+
+  async function dropPane(index){
+    const entry = entries.get(index);
+    if(!entry || index === 0) return;
+    entries.delete(index);
+    await manager.remove(entry.pane.id); // destroys session + listeners
+    entry.article.innerHTML = placeholderHtml[index];
+    entry.article.classList.add('is-placeholder');
+    refreshFocusClasses();
+  }
+
+  async function applyLayout(n){
+    const seq = ++layoutSeq;
+    const next = layouts.has(Number(n)) ? Number(n) : 1;
+    layout = next;
+    grid.dataset.layout = String(next);
     buttons.forEach(btn => {
-      const active = Number(btn.dataset.oarLayout) === layout;
+      const active = Number(btn.dataset.oarLayout) === next;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-pressed', active ? 'true' : 'false');
     });
-    const current = panes.find(p => p.classList.contains('is-focused') && !p.hidden);
-    setFocused(current ? current.dataset.paneIndex : 0);
-  };
-  buttons.forEach(btn => btn.addEventListener('click', ()=>applyLayout(btn.dataset.oarLayout)));
+    // Grow first (new empty cells), then shrink (destroy surplus
+    // sessions). Cells that stay visible are never touched, so their
+    // connections survive layout switches.
+    for(let i = 0; i < next; i++) ensurePane(i);
+    articles.forEach((article, i) => {
+      article.hidden = i >= next;
+      article.classList.toggle('is-active', i < next);
+    });
+    for(let i = articles.length - 1; i >= next; i--){
+      await dropPane(i);
+      if(seq !== layoutSeq) return; // a newer layout click took over
+    }
+    const focused = manager.focused();
+    if(!focused || Number(focused.id.replace('pane-', '')) >= next) focusIndex(0);
+    refreshFocusClasses();
+    syncHosts();
+  }
+
+  buttons.forEach(btn =>
+    btn.addEventListener('click', () => { applyLayout(btn.dataset.oarLayout); }));
   grid.addEventListener('pointerdown', ev => {
-    const pane = ev.target.closest && ev.target.closest('.oar-pane');
-    if(pane && !pane.hidden) setFocused(pane.dataset.paneIndex);
+    const article = ev.target.closest && ev.target.closest('.oar-pane');
+    if(article && !article.hidden) focusIndex(Number(article.dataset.paneIndex));
   }, true);
   grid.addEventListener('focusin', ev => {
-    const pane = ev.target.closest && ev.target.closest('.oar-pane');
-    if(pane && !pane.hidden) setFocused(pane.dataset.paneIndex);
+    const article = ev.target.closest && ev.target.closest('.oar-pane');
+    if(article && !article.hidden) focusIndex(Number(article.dataset.paneIndex));
   });
+
+  ensurePane(0);
   applyLayout(grid.dataset.layout || 1);
+  window.oarPaneManager = manager;
+  window.oarApplyPaneLayout = applyLayout;
 })();
 </script>
 </body>
