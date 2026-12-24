@@ -663,16 +663,54 @@ elif tool == "system_info":
                                   timeout=10).stdout.strip()
         except Exception:
             return ""
-    mem = sh("sysctl", "-n", "hw.memsize")
     disk = shutil.disk_usage("/")
-    out({"hostname": platform.node(), "user": os.environ.get("USER", ""),
-         "os": "macOS " + platform.mac_ver()[0],
-         "cpu": sh("sysctl", "-n", "machdep.cpu.brand_string"),
-         "cpu_cores": os.cpu_count(),
-         "ram_total_gb": round(int(mem) / 1e9, 1) if mem.isdigit() else None,
-         "disk_root_size_gb": round(disk.total / 1e9, 1),
-         "disk_root_free_gb": round(disk.free / 1e9, 1),
-         "uptime": sh("uptime")})
+    if sys.platform.startswith("linux"):
+        # This script also runs on Linux agents; it used to report
+        # "macOS " with empty sysctl fields there.
+        os_name = ""
+        try:
+            for line in Path("/etc/os-release").read_text().splitlines():
+                if line.startswith("PRETTY_NAME="):
+                    os_name = line.split("=", 1)[1].strip().strip('"')
+                    break
+        except Exception:
+            pass
+        cpu = ""
+        mem_kb = 0
+        try:
+            for line in Path("/proc/cpuinfo").read_text().splitlines():
+                if line.lower().startswith("model name"):
+                    cpu = line.split(":", 1)[1].strip()
+                    break
+        except Exception:
+            pass
+        try:
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                if line.startswith("MemTotal:"):
+                    mem_kb = int(line.split()[1])
+                    break
+        except Exception:
+            pass
+        out({"hostname": platform.node(),
+             "user": os.environ.get("USER", ""),
+             "os": os_name or ("Linux " + platform.release()),
+             "cpu": cpu, "cpu_cores": os.cpu_count(),
+             "ram_total_gb": round(mem_kb / 1048576, 1) if mem_kb else None,
+             "disk_root_size_gb": round(disk.total / 1e9, 1),
+             "disk_root_free_gb": round(disk.free / 1e9, 1),
+             "uptime": sh("uptime")})
+    else:
+        mem = sh("sysctl", "-n", "hw.memsize")
+        out({"hostname": platform.node(),
+             "user": os.environ.get("USER", ""),
+             "os": "macOS " + platform.mac_ver()[0],
+             "cpu": sh("sysctl", "-n", "machdep.cpu.brand_string"),
+             "cpu_cores": os.cpu_count(),
+             "ram_total_gb": round(int(mem) / 1e9, 1)
+             if mem.isdigit() else None,
+             "disk_root_size_gb": round(disk.total / 1e9, 1),
+             "disk_root_free_gb": round(disk.free / 1e9, 1),
+             "uptime": sh("uptime")})
 elif tool == "list_processes":
     raw = subprocess.run(["ps", "-Ao", "pid=,pcpu=,rss=,comm="],
                          capture_output=True, text=True, timeout=15).stdout

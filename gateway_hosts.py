@@ -137,6 +137,7 @@ class AgentHost:
         self._id = 0
         self.tools_cache = None
         self.tools_at = 0.0
+        self.tools_fail_at = 0.0
         self.connected_at = time.time()
         self.last_seen = time.time()
         self.stream_progress = None
@@ -149,8 +150,12 @@ class AgentHost:
             event = threading.Event()
             self.pending[req_id] = (event, {})
         try:
+            # deadline_ms lets the agent drop a request that sat in
+            # its queue past our timeout instead of executing stale
+            # work after we already gave up on it.
             self.ws.send_json({"type": "req", "id": req_id,
-                               "method": method, "params": params or {}})
+                               "method": method, "params": params or {},
+                               "deadline_ms": int(timeout * 1000)})
         except Exception as e:
             with self.lock:
                 self.pending.pop(req_id, None)
@@ -158,7 +163,9 @@ class AgentHost:
         if not event.wait(timeout):
             with self.lock:
                 self.pending.pop(req_id, None)
-            raise RuntimeError(f"host {self.record['name']} timed out")
+            raise RuntimeError(
+                f"host {self.record['name']} {method} timed out "
+                f"after {timeout}s")
         with self.lock:
             _, box = self.pending.pop(req_id, (None, {}))
         if not box.get("ok"):
@@ -194,14 +201,33 @@ class AgentHost:
             event.set()
         self.last_seen = time.time()
 
-    def tools(self, max_age=60):
+    def tools(self, max_age=60, timeout=10):
+        """Desktop tool list, cached; failures are cached briefly too.
+
+        tools/list must answer in seconds: a slow or busy desktop
+        agent gets a short timeout, a stale cache if we have one, and
+        a 30s negative cache so every new MCP session does not pay
+        the same timeout again.
+        """
         now = time.time()
         if self.tools_cache is not None and now - self.tools_at < max_age:
             return self.tools_cache
-        result = self.call("tools_list", {}, timeout=30)
+        if now - self.tools_fail_at < 30:
+            if self.tools_cache is not None:
+                return self.tools_cache
+            raise RuntimeError(
+                f"host {self.record['name']} tools_list recently failed")
+        try:
+            result = self.call("tools_list", {}, timeout=timeout)
+        except Exception:
+            self.tools_fail_at = time.time()
+            if self.tools_cache is not None:
+                return self.tools_cache
+            raise
         tools = result["tools"] if isinstance(result, dict) else result
         self.tools_cache = tools
-        self.tools_at = now
+        self.tools_at = time.time()
+        self.tools_fail_at = 0.0
         return tools
 
 
@@ -323,7 +349,8 @@ class HostRegistry:
                     h["services"] = services if isinstance(services, list) else []
             self._save(self.cfg.hosts_file, records)
 
-    def attach(self, record, ws, services=None, os_name=None):
+    def attach(self, record, ws, services=None, os_name=None,
+               hostname=None, username=None):
         os_name = os_name if os_name in ("macos", "windows", "linux") else \
             (record.get("os") or "windows")
         agent = AgentHost(record, ws, os_name)
@@ -336,6 +363,12 @@ class HostRegistry:
                     h["last_seen"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
                     h["services"] = services if isinstance(services, list) else ([services] if services else [])
                     h["os"] = os_name
+                    if hostname:
+                        h["hostname"] = str(hostname)[:128]
+                        record["hostname"] = h["hostname"]
+                    if username:
+                        h["username"] = str(username)[:128]
+                        record["username"] = h["username"]
             self._save(self.cfg.hosts_file, records)
         if old:
             old.ws.close()

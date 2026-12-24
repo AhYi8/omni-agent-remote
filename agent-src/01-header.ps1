@@ -30,6 +30,13 @@ $script:Config     = $null
 $script:DshJobs    = New-Object System.Collections.Generic.List[object]
 $script:WsSendLock = New-Object object
 $script:TermSessions = @{}
+# RPC concurrency (task 8): long requests run on a bounded runspace
+# pool instead of inline in the receive loop, where one 300s exec
+# queued gateway_status and terminal input behind it.
+$script:RpcPool = $null
+$script:RpcJobs = New-Object System.Collections.Generic.List[object]
+$script:RpcInFlight = [hashtable]::Synchronized(@{ count = 0 })
+$script:RpcMaxInFlight = 40
 
 # Single instance: the waiting wscript launcher + task restart policy
 # can otherwise start a second agent while the first still runs
