@@ -26,6 +26,22 @@ let paneDestroyed = false;
 let paneSyncMobileUi = null;
 const paneStoragePrefix = options.storagePrefix || '';
 const paneListeners = [];
+const paneObservers = [];
+let paneFocusRequester = null; // set by manager: () => manager.focus(paneId)
+function paneRequestFocus(){
+  if(paneDestroyed || paneFocused) return;
+  if(typeof paneFocusRequester === 'function') paneFocusRequester();
+  else paneSetFocused(true);
+}
+// Click-to-focus: first pointer-down on an unfocused pane only takes
+// focus; that click is consumed locally and never sent to the remote.
+// Returns true when the event was consumed by the focus switch.
+function paneClaimFocusFromPointer(){
+  if(paneDestroyed) return true;
+  if(paneFocused) return false;
+  paneRequestFocus();
+  return true;
+}
 function paneEmit(type, detail){
   if(typeof options.onEvent === 'function'){
     try{ options.onEvent(type, Object.assign({paneId: paneId}, detail || {})); }catch(_){}
@@ -554,6 +570,9 @@ function remoteSetMode(mode){
   if(prev === next){
     remoteMode = next;
     if(remote) remote.mode = next;
+    // 意图未变但服务端尚未确认（fail-closed 未确认 control）：允许重发
+    // 确认请求，否则一次丢失/失败的确认会让输入永远放不开。
+    if(remote && remoteModeUnconfirmed()) remoteRequestServerMode(remote, next);
     remoteSyncCcUi();
     return;
   }
@@ -1196,8 +1215,8 @@ async function remoteUploadFile(file){
 (function(){
   const wrap = $('remoteWrap');
   if(!wrap) return;
-  wrap.addEventListener('dragover', e=>{ e.preventDefault(); });
-  wrap.addEventListener('drop', e=>{
+  paneAddListener(wrap, 'dragover', e=>{ e.preventDefault(); });
+  paneAddListener(wrap, 'drop', e=>{
     e.preventDefault();
     if(remoteInputBlocked()){ toast('观看模式禁止上传文件'); return; }
     const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
@@ -1829,7 +1848,7 @@ async function remoteConnectWhep(reason){
 // Debounced reconnect with cooldown so a flapping stream cannot spin
 // a tight reconnect loop.
 function remoteReconnectSoon(reason, force){
-  if(!remote || remote.reconnecting || remote.p2pActive) return;
+  if(paneDestroyed || !remote || remote.reconnecting || remote.p2pActive) return;
   const wait = force ? 0 :
     Math.max(0, 3000 - (Date.now()-(remote.lastReconnect||0)));
   const cur = remote, gen = cur.gen;
@@ -2077,6 +2096,7 @@ function remoteEncoderTxt(enc){
   return enc;
 }
 async function remoteStart(mode = 'control', opts = {}){
+  if(paneDestroyed) return; // destroyed pane must not revive
   const targetMode = (mode === 'watch') ? 'watch' : 'control';
   const host = (opts && opts.host) || ($('remoteHost') ? $('remoteHost').value : '') || paneHost || '';
   if(host) paneHost = host;
@@ -2277,6 +2297,7 @@ async function remoteStart(mode = 'control', opts = {}){
 // 防重复：同一会话同时只允许一个重连定时器/一次协商；代次校验让旧
 // 会话、旧 peer 的迟到回调全部失效，防旧会话复活。
 function remoteScheduleP2pReconnect(cur, reason){
+  if(paneDestroyed) return;
   paneEmit('reconnecting', {reason: String(reason || '')});
   if(!cur || remote !== cur) return;
   if(cur.p2pReconnectTimer || cur.p2pConnecting || cur.iceRestarting) return;
@@ -2301,7 +2322,7 @@ function remoteScheduleP2pReconnect(cur, reason){
 }
 // 设备重新上线等明确信号时，跳过退避立即恢复。
 function remoteKickReconnect(cur){
-  if(!cur || remote !== cur) return;
+  if(paneDestroyed || !cur || remote !== cur) return;
   clearTimeout(cur.p2pReconnectTimer); cur.p2pReconnectTimer = null;
   cur.p2pReconnectGen = (cur.p2pReconnectGen || 0) + 1;
   cur.p2pAttempt = 0;
@@ -2794,7 +2815,7 @@ async function remoteStop(notify=true, opts = {}){
   }
 }
 let remoteQueue = function remoteQueue(ev){
-  if(!remote || remoteInputBlocked()) return;
+  if(paneDestroyed || !paneFocused || !remote || remoteInputBlocked()) return;
   // Coalesce moves only (keep latest); down/up/wheel/keys are never
   // merged or delayed -- flush them immediately so clicks land.
   if(ev.type==='move' && remote.queue.length &&
@@ -2902,7 +2923,7 @@ function remoteApplyView(){
       badge.id = 'remoteZoomBadge';
       badge.type = 'button';
       badge.title = '点击还原画面缩放';
-      badge.addEventListener('click', ev=>{ ev.stopPropagation(); remoteResetView(); });
+      paneAddListener(badge, 'click', ev=>{ ev.stopPropagation(); remoteResetView(); });
       w.appendChild(badge);
     }
     badge.textContent = Math.round(remoteView.scale * 100) + '% · 还原';
@@ -2945,24 +2966,28 @@ function remoteNorm(e){
 (function(){
   const rh = paneById('remoteHost');
   if(rh){
-    rh.addEventListener('change', ()=>{
+    paneAddListener(rh, 'change', ()=>{
       remoteTcc = {screen: null, ax: null};
       remoteSyncCcUi();
     });
     if(typeof MutationObserver !== 'undefined'){
-      new MutationObserver(()=>remoteSyncCcUi()).observe(rh, {childList: true});
+      const mo = new MutationObserver(()=>remoteSyncCcUi());
+      mo.observe(rh, {childList: true});
+      paneObservers.push(mo);
     }
   }
   const v = paneById('remoteVideo');
   if(!v) return;
-  v.addEventListener('loadedmetadata', ()=>{ remoteApplyFitMode(); remoteHudUpdate(); });
-  v.addEventListener('resize', ()=>{ remoteApplyFitMode(); remoteHudUpdate(); });
+  paneAddListener(v, 'loadedmetadata', ()=>{ remoteApplyFitMode(); remoteHudUpdate(); });
+  paneAddListener(v, 'resize', ()=>{ remoteApplyFitMode(); remoteHudUpdate(); });
   paneAddListener(window, 'resize', ()=>{ if(remotePrefs.fitMode === 'none') remoteApplyFitMode(); });
   let lastMove = 0;
   let lastTouchAt = 0;
+  let mouseFocusSwallow = false; // mouseup pairing the focus-claim mousedown
+  let touchFocusSwallow = false; // rest of the focus-claim touch gesture
   const isSyntheticMouse = () => (performance.now() - lastTouchAt) < 500;
-  v.addEventListener('mousemove', e=>{
-    if(!remote || remoteInputBlocked() || isSyntheticMouse()) return;
+  paneAddListener(v, 'mousemove', e=>{
+    if(!paneFocused || !remote || remoteInputBlocked() || isSyntheticMouse()) return;
     const now = performance.now();
     if(now-lastMove < 16) return; lastMove = now;
     const pt = remoteNorm(e);
@@ -2971,8 +2996,10 @@ function remoteNorm(e){
     }
     remoteQueue({type:'move', ...pt});
   });
-  v.addEventListener('mousedown', e=>{
-    if(!remote || remoteInputBlocked() || isSyntheticMouse()) return;
+  paneAddListener(v, 'mousedown', e=>{
+    if(isSyntheticMouse()) return;
+    if(paneClaimFocusFromPointer()){ mouseFocusSwallow = true; e.preventDefault(); return; }
+    if(!remote || remoteInputBlocked()) return;
     v.focus(); e.preventDefault();
     const button = ['left','middle','right'][e.button] || 'left';
     const pt = remoteNorm(e);
@@ -2981,12 +3008,13 @@ function remoteNorm(e){
     remoteQueue({type:'down', button, ...pt});
   });
   paneAddListener(window, 'mouseup', e=>{
-    if(!remote || remoteInputBlocked() || isSyntheticMouse()) return;
+    if(mouseFocusSwallow){ mouseFocusSwallow = false; return; }
+    if(!paneFocused || !remote || remoteInputBlocked() || isSyntheticMouse()) return;
     const button = ['left','middle','right'][e.button] || 'left';
     if(remote.heldButtons) remote.heldButtons.delete(button);
     remoteQueue({type:'up', button, ...remoteNorm(e)});
   });
-  v.addEventListener('contextmenu', e=>e.preventDefault());
+  paneAddListener(v, 'contextmenu', e=>e.preventDefault());
 
   // Touch gesture mapping for mobile browsers:
   // - Single tap -> left click
@@ -3030,8 +3058,13 @@ function remoteNorm(e){
   function touchMid(t1, t2){
     return {clientX: (t1.clientX + t2.clientX) / 2, clientY: (t1.clientY + t2.clientY) / 2};
   }
-  v.addEventListener('touchstart', e=>{
+  paneAddListener(v, 'touchstart', e=>{
     lastTouchAt = performance.now();
+    if(paneClaimFocusFromPointer()){
+      touchFocusSwallow = true;
+      clearLongPress(); touchState.mode = 'idle';
+      e.preventDefault(); return;
+    }
     if(!remote) return;
     const ts = e.touches;
     if(remoteInputBlocked()){
@@ -3088,8 +3121,9 @@ function remoteNorm(e){
       touchState.midY = mid.clientY;
     }
   }, {passive:false});
-  v.addEventListener('touchmove', e=>{
+  paneAddListener(v, 'touchmove', e=>{
     lastTouchAt = performance.now();
+    if(touchFocusSwallow || !paneFocused){ e.preventDefault(); return; }
     if(!remote) return;
     const ts = e.touches;
     if(remoteInputBlocked()){
@@ -3180,6 +3214,11 @@ function remoteNorm(e){
   }, {passive:false});
   function handleTouchEnd(e){
     lastTouchAt = performance.now();
+    if(touchFocusSwallow){
+      if(!e.touches || e.touches.length === 0) touchFocusSwallow = false;
+      clearLongPress(); touchState.mode = 'idle'; e.preventDefault(); return;
+    }
+    if(!paneFocused){ clearLongPress(); touchState.mode = 'idle'; return; }
     if(!remote){ clearLongPress(); touchState.mode = 'idle'; return; }
     const remaining = e.touches ? e.touches.length : 0;
     if(remoteInputBlocked()){
@@ -3212,10 +3251,12 @@ function remoteNorm(e){
     }
     touchState.mode = 'idle';
   }
-  v.addEventListener('touchend', handleTouchEnd, {passive:false});
-  v.addEventListener('touchcancel', handleTouchEnd, {passive:false});
-  v.addEventListener('wheel', e=>{
-    if(!remote || remoteInputBlocked()) return;
+  paneAddListener(v, 'touchend', handleTouchEnd, {passive:false});
+  paneAddListener(v, 'touchcancel', handleTouchEnd, {passive:false});
+  paneAddListener(v, 'wheel', e=>{
+    // Wheel over an unfocused pane is dropped (no focus steal, no remote
+    // input); click the pane first, then wheel goes to the focused pane.
+    if(!paneFocused || !remote || remoteInputBlocked()) return;
     e.preventDefault();
     const mult = e.deltaMode === 1 ? 32 : (e.deltaMode === 2 ? 320 : 1);
     remoteQueue({type:'wheel', delta_y: Math.round(-e.deltaY * mult),
@@ -3223,15 +3264,15 @@ function remoteNorm(e){
   }, {passive:false});
   const ime = paneById('remoteIme');
   if(ime){
-    ime.addEventListener('compositionstart', ()=>{ ime.composing = true; });
-    ime.addEventListener('compositionend', e=>{
+    paneAddListener(ime, 'compositionstart', ()=>{ ime.composing = true; });
+    paneAddListener(ime, 'compositionend', e=>{
       ime.composing = false;
-      if(remote && !remoteInputBlocked() && e.data) remoteQueue({type:'text', text:e.data});
+      if(paneFocused && remote && !remoteInputBlocked() && e.data) remoteQueue({type:'text', text:e.data});
       ime.value = '';
     });
-    ime.addEventListener('input', ()=>{
+    paneAddListener(ime, 'input', ()=>{
       // Non-composition text (only when user explicitly focuses ime).
-      if(remote && !remoteInputBlocked() && ime.value && !ime.composing){
+      if(paneFocused && remote && !remoteInputBlocked() && ime.value && !ime.composing){
         remoteQueue({type:'text', text:ime.value}); ime.value='';
       }
     });
@@ -3346,7 +3387,7 @@ function remoteEnsureKbUi(){
     fab.id = 'remoteKbFab';
     fab.type = 'button';
     fab.textContent = '⌨ 键盘';
-    fab.addEventListener('click', ev=>{ ev.stopPropagation(); remoteToggleKeyboard(); });
+    paneAddListener(fab, 'click', ev=>{ ev.stopPropagation(); remoteToggleKeyboard(); });
     w.appendChild(fab);
   }
   if(fab) fab.classList.toggle('hidden', !allowInput);
@@ -3362,22 +3403,22 @@ function remoteEnsureKbUi(){
       '<button type="button" id="remoteKbBsBtn">退格</button>' +
       '<button type="button" id="remoteKbEnterBtn">回车</button>' +
       '<button type="button" id="remoteKbCloseBtn">收起</button>';
-    bar.addEventListener('touchstart', ev=>ev.stopPropagation(), {passive:true});
-    bar.addEventListener('mousedown', ev=>ev.stopPropagation());
-    bar.addEventListener('click', ev=>ev.stopPropagation());
+    paneAddListener(bar, 'touchstart', ev=>ev.stopPropagation(), {passive:true});
+    paneAddListener(bar, 'mousedown', ev=>ev.stopPropagation());
+    paneAddListener(bar, 'click', ev=>ev.stopPropagation());
     w.appendChild(bar);
 
     const inp = $('remoteMobileKbInput');
     if(inp){
       inp.composing = false;
-      inp.addEventListener('compositionstart', ()=>{ inp.composing = true; });
-      inp.addEventListener('compositionend', e=>{
+      paneAddListener(inp, 'compositionstart', ()=>{ inp.composing = true; });
+      paneAddListener(inp, 'compositionend', e=>{
         inp.composing = false;
         const text = e.data || inp.value || '';
         if(remote && !remoteInputBlocked() && text) remoteQueue({type:'text', text});
         inp.value = '';
       });
-      inp.addEventListener('input', e=>{
+      paneAddListener(inp, 'input', e=>{
         if(!remote || remoteInputBlocked() || inp.composing || (e && e.isComposing)) return;
         const it = (e && e.inputType) || '';
         if(it === 'deleteContentBackward'){
@@ -3395,7 +3436,7 @@ function remoteEnsureKbUi(){
           inp.value = '';
         }
       });
-      inp.addEventListener('keydown', e=>{
+      paneAddListener(inp, 'keydown', e=>{
         if(!remote || remoteInputBlocked() || inp.composing || e.isComposing) return;
         if(e.key === 'Backspace' && !inp.value){
           e.preventDefault();
@@ -3414,13 +3455,13 @@ function remoteEnsureKbUi(){
       });
     }
     const bs = $('remoteKbBsBtn');
-    if(bs) bs.addEventListener('click', ()=>{
+    if(bs) paneAddListener(bs, 'click', ()=>{
       if(remoteInputBlocked()) return;
       remoteSendKeyTap('Backspace');
       const i = $('remoteMobileKbInput'); if(i) i.focus();
     });
     const en = $('remoteKbEnterBtn');
-    if(en) en.addEventListener('click', ()=>{
+    if(en) paneAddListener(en, 'click', ()=>{
       if(remoteInputBlocked()) return;
       const i = $('remoteMobileKbInput');
       if(remote && i && i.value){ remoteQueue({type:'text', text: i.value}); i.value = ''; }
@@ -3428,7 +3469,7 @@ function remoteEnsureKbUi(){
       if(i) i.focus();
     });
     const cl = $('remoteKbCloseBtn');
-    if(cl) cl.addEventListener('click', ()=>remoteCloseKeyboard());
+    if(cl) paneAddListener(cl, 'click', ()=>remoteCloseKeyboard());
   }
   return bar;
 }
@@ -3592,26 +3633,26 @@ function remoteEnsureFloatMouse(){
     const chip = fm.querySelector('.fm-chip');
     const head = fm.querySelector('.fm-head');
     const stopAll = ev=>{ ev.stopPropagation(); };
-    fm.addEventListener('touchstart', stopAll, {passive:false});
-    fm.addEventListener('touchmove', stopAll, {passive:false});
-    fm.addEventListener('touchend', stopAll, {passive:false});
-    fm.addEventListener('mousedown', stopAll);
-    fm.addEventListener('click', stopAll);
+    paneAddListener(fm, 'touchstart', stopAll, {passive:false});
+    paneAddListener(fm, 'touchmove', stopAll, {passive:false});
+    paneAddListener(fm, 'touchend', stopAll, {passive:false});
+    paneAddListener(fm, 'mousedown', stopAll);
+    paneAddListener(fm, 'click', stopAll);
 
     if(chip){
-      chip.addEventListener('touchstart', ev=>{
+      paneAddListener(chip, 'touchstart', ev=>{
         ev.preventDefault(); ev.stopPropagation();
         if(ev.touches && ev.touches[0]) startDrag(ev.touches[0].clientX, ev.touches[0].clientY);
       }, {passive:false});
-      chip.addEventListener('touchmove', ev=>{
+      paneAddListener(chip, 'touchmove', ev=>{
         ev.preventDefault(); ev.stopPropagation();
         if(ev.touches && ev.touches[0]) moveDrag(ev.touches[0].clientX, ev.touches[0].clientY);
       }, {passive:false});
-      chip.addEventListener('touchend', ev=>{
+      paneAddListener(chip, 'touchend', ev=>{
         ev.preventDefault(); ev.stopPropagation();
         endDrag(true);
       }, {passive:false});
-      chip.addEventListener('click', ev=>{
+      paneAddListener(chip, 'click', ev=>{
         ev.stopPropagation();
         if(!remoteFloatState.expanded){
           remoteFloatState.expanded = true;
@@ -3621,22 +3662,22 @@ function remoteEnsureFloatMouse(){
       });
     }
     if(head){
-      head.addEventListener('touchstart', ev=>{
+      paneAddListener(head, 'touchstart', ev=>{
         if(ev.target && ev.target.classList && ev.target.classList.contains('fm-close')) return;
         ev.preventDefault(); ev.stopPropagation();
         if(ev.touches && ev.touches[0]) startDrag(ev.touches[0].clientX, ev.touches[0].clientY);
       }, {passive:false});
-      head.addEventListener('touchmove', ev=>{
+      paneAddListener(head, 'touchmove', ev=>{
         ev.preventDefault(); ev.stopPropagation();
         if(ev.touches && ev.touches[0]) moveDrag(ev.touches[0].clientX, ev.touches[0].clientY);
       }, {passive:false});
-      head.addEventListener('touchend', ev=>{
+      paneAddListener(head, 'touchend', ev=>{
         ev.stopPropagation();
         endDrag(false);
       }, {passive:false});
     }
     const closeBtn = fm.querySelector('.fm-close');
-    if(closeBtn) closeBtn.addEventListener('click', ev=>{
+    if(closeBtn) paneAddListener(closeBtn, 'click', ev=>{
       ev.stopPropagation();
       remoteFloatState.expanded = false;
       fm.classList.remove('expanded');
@@ -3645,7 +3686,7 @@ function remoteEnsureFloatMouse(){
     const bindBtn = (sel, fn)=>{
       const el = fm.querySelector(sel);
       if(!el) return;
-      el.addEventListener('click', ev=>{ ev.stopPropagation(); fn(); });
+      paneAddListener(el, 'click', ev=>{ ev.stopPropagation(); fn(); });
     };
     bindBtn('.fm-left', ()=>remoteSendFloatAction('click', {button:'left'}));
     bindBtn('.fm-right', ()=>remoteSendFloatAction('click', {button:'right'}));
@@ -3882,7 +3923,7 @@ function remoteBindDraggableOverlay(el, getLayout, saveKey, onTap, onAfterMove){
     }
   };
 
-  el.addEventListener('mousedown', ev=>{
+  paneAddListener(el, 'mousedown', ev=>{
     stopBubble(ev);
     if(ev.button !== undefined && ev.button !== 0) return;
     if(ev.preventDefault) ev.preventDefault();
@@ -3897,26 +3938,26 @@ function remoteBindDraggableOverlay(el, getLayout, saveKey, onTap, onAfterMove){
     paneAddListener(window, 'mousemove', onWinMove);
     paneAddListener(window, 'mouseup', onWinUp);
   });
-  el.addEventListener('touchstart', ev=>{
+  paneAddListener(el, 'touchstart', ev=>{
     stopBubble(ev);
     if(ev.preventDefault) ev.preventDefault();
     if(ev.touches && ev.touches[0]) start(ev.touches[0].clientX, ev.touches[0].clientY);
   }, {passive: false});
-  el.addEventListener('touchmove', ev=>{
+  paneAddListener(el, 'touchmove', ev=>{
     stopBubble(ev);
     if(ev.preventDefault) ev.preventDefault();
     if(ev.touches && ev.touches[0]) move(ev.touches[0].clientX, ev.touches[0].clientY);
   }, {passive: false});
-  el.addEventListener('touchend', ev=>{
+  paneAddListener(el, 'touchend', ev=>{
     stopBubble(ev);
     if(ev.preventDefault) ev.preventDefault();
     end(true);
   }, {passive: false});
-  el.addEventListener('touchcancel', ev=>{
+  paneAddListener(el, 'touchcancel', ev=>{
     stopBubble(ev);
     end(false);
   }, {passive: false});
-  el.addEventListener('click', ev=>{
+  paneAddListener(el, 'click', ev=>{
     stopBubble(ev);
     if(suppressClick){
       suppressClick = false;
@@ -4180,8 +4221,8 @@ function remoteEnsureDiagUi(){
     '</div>';
   cc.appendChild(sec);
   const copyBtn = $('ccDiagCopyBtn'), exportBtn = $('ccDiagExportBtn');
-  if(copyBtn) copyBtn.addEventListener('click', ()=>remoteCopyDiagSummary());
-  if(exportBtn) exportBtn.addEventListener('click', ()=>remoteExportDiagSummary());
+  if(copyBtn) paneAddListener(copyBtn, 'click', ()=>remoteCopyDiagSummary());
+  if(exportBtn) paneAddListener(exportBtn, 'click', ()=>remoteExportDiagSummary());
   return sec;
 }
 function remoteRenderDiagUi(){
@@ -4307,11 +4348,11 @@ function remoteInitOverlays(){
     }
   };
   paneAddListener(window, 'resize', ()=>{
-    window.remoteSyncMobileUi();
+    if(typeof paneSyncMobileUi === 'function') paneSyncMobileUi();
     remotePositionOverlays();
   });
   paneAddListener(window, 'orientationchange', ()=>{
-    window.remoteSyncMobileUi();
+    if(typeof paneSyncMobileUi === 'function') paneSyncMobileUi();
     remotePositionOverlays();
   });
   if(typeof document !== 'undefined' && typeof document.addEventListener === 'function'){
@@ -4332,6 +4373,7 @@ function remoteInitOverlays(){
 
 // ---- Pane public API (layout layer) ----
 function paneSetFocused(focused){
+  if(paneDestroyed) return;
   const next = !!focused;
   if(paneFocused === next) return;
   paneFocused = next;
@@ -4349,6 +4391,7 @@ const paneApi = {
   id: paneId,
   get root(){ return paneRoot; },
   mount(root){
+    if(paneDestroyed) return paneApi;
     if(root) paneRoot = root;
     if(typeof paneSyncMobileUi === 'function') paneSyncMobileUi();
     remoteInitOverlays();
@@ -4358,14 +4401,37 @@ const paneApi = {
   async destroy(){
     if(paneDestroyed) return;
     paneDestroyed = true;
+    paneFocused = false;
+    // Stop media tracks before remoteStop drops the stream references.
+    const streams = new Set();
+    try{
+      const v = $('remoteVideo');
+      if(v && v.srcObject) streams.add(v.srcObject);
+    }catch(_){}
+    if(remote){
+      if(remote.p2pStream) streams.add(remote.p2pStream);
+      if(remote.whepStream) streams.add(remote.whepStream);
+      clearTimeout(remote.reconnectTimer);
+      clearTimeout(remote.p2pReconnectTimer);
+    }
+    for(const stream of streams){
+      try{
+        const tracks = typeof stream.getTracks === 'function' ? stream.getTracks() : [];
+        for(const track of tracks){ try{ track.stop(); }catch(_){} }
+      }catch(_){}
+    }
     try{ await remoteStop(true); }catch(_){}
+    for(const mo of paneObservers){ try{ mo.disconnect(); }catch(_){} }
+    paneObservers.length = 0;
     paneRemoveListeners();
+    paneFocusRequester = null;
     if(remoteAudioCtx && typeof remoteAudioCtx.close === 'function'){
       try{ await remoteAudioCtx.close(); }catch(_){}
     }
     paneEmit('destroyed', {});
   },
   connect(host, mode){
+    if(paneDestroyed) return Promise.reject(new Error('remote pane destroyed: ' + paneId));
     if(host){
       paneHost = host;
       const sel = $('remoteHost');
@@ -4376,6 +4442,14 @@ const paneApi = {
   disconnect(){ return remoteStop(true); },
   setFocused: paneSetFocused,
   isFocused(){ return paneFocused; },
+  isDestroyed(){ return paneDestroyed; },
+  getHost(){
+    if(remote && remote.host) return remote.host;
+    if(paneHost) return paneHost;
+    const sel = $('remoteHost');
+    return (sel && sel.value) || '';
+  },
+  setFocusRequester(fn){ paneFocusRequester = (typeof fn === 'function') ? fn : null; },
   setMode(mode){ return remoteSetMode(mode); },
   getMode(){ return remoteGetMode(); },
   isInputBlocked(){ return remoteInputBlocked(); },
@@ -4589,11 +4663,31 @@ return paneApi;
 }
 
 // Layout-layer helper: keeps exactly one pane focused (keyboard/audio route).
-function createRemotePaneManager(){
+function createRemotePaneManager(managerOptions){
+  managerOptions = managerOptions || {};
   const panes = new Map();
   return {
-    add(pane){
+    // Same host in two panes is rejected by default (two sessions would
+    // fight over one streamer); pass {allowDuplicateHost:true} to the
+    // manager or to add() to opt in explicitly.
+    add(pane, addOptions){
+      const allowDup = (addOptions && addOptions.allowDuplicateHost) ||
+        managerOptions.allowDuplicateHost;
+      const existing = panes.get(pane.id);
+      if(existing && existing !== pane)
+        throw new Error('duplicate pane id: ' + pane.id);
+      const host = (typeof pane.getHost === 'function' && pane.getHost()) || '';
+      if(host && !allowDup){
+        for(const other of panes.values()){
+          if(other !== pane && typeof other.getHost === 'function' &&
+             other.getHost() === host)
+            throw new Error('duplicate host pane: ' + host +
+              ' (pass allowDuplicateHost to allow)');
+        }
+      }
       panes.set(pane.id, pane);
+      if(typeof pane.setFocusRequester === 'function')
+        pane.setFocusRequester(()=>this.focus(pane.id));
       if(panes.size === 1) pane.setFocused(true);
       else if(pane.isFocused()) this.focus(pane.id);
       return pane;
@@ -4610,9 +4704,11 @@ function createRemotePaneManager(){
     async remove(id){
       const pane = panes.get(id);
       if(!pane) return;
+      const wasFocused = pane.isFocused();
       panes.delete(id);
+      if(typeof pane.setFocusRequester === 'function') pane.setFocusRequester(null);
       await pane.destroy();
-      if(pane.isFocused() && panes.size) this.focus(panes.keys().next().value);
+      if(wasFocused && panes.size) this.focus(panes.keys().next().value);
     },
   };
 }

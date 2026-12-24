@@ -20,7 +20,17 @@ function makeEl(id) {
       toggle: (c, force) => { if (force === undefined) force = !classes.has(c); force ? classes.add(c) : classes.delete(c); },
       contains: c => classes.has(c),
     },
-    addEventListener() {}, removeEventListener() {},
+    listeners: {},
+    addEventListener(type, fn) { (el.listeners[type] = el.listeners[type] || []).push(fn); },
+    removeEventListener(type, fn) {
+      const arr = el.listeners[type] || [];
+      const i = arr.indexOf(fn); if (i >= 0) arr.splice(i, 1);
+    },
+    dispatch(type, ev) {
+      ev = Object.assign({preventDefault() {}, stopPropagation() {}}, ev || {});
+      for (const fn of [...(el.listeners[type] || [])]) fn(ev);
+      return ev;
+    },
     appendChild(child) { el.children.push(child); return child; },
     querySelector() { return null; },
     querySelectorAll() { return []; },
@@ -47,10 +57,12 @@ function makeRoot(host) {
 function makeHarness() {
   const winListeners = {};
   const timers = [];
+  const observers = [];
+  let perfNow = 1000;
   const store = new Map();
   const sandbox = {
     console, Math, Date, JSON, Set, Map, Promise, parseInt, parseFloat,
-    performance: {now: () => 1000},
+    performance: {now: () => perfNow},
     setTimeout(fn, ms) { const t = {fn, ms, cleared: false}; timers.push(t); return t; },
     clearTimeout(t) { if (t) t.cleared = true; },
     setInterval: () => 0, clearInterval: () => {},
@@ -76,13 +88,23 @@ function makeHarness() {
       const i = arr.indexOf(fn); if (i >= 0) arr.splice(i, 1);
     },
     atob: s => Buffer.from(s, 'base64').toString('binary'),
+    MutationObserver: class {
+      constructor(cb) { this.cb = cb; this.disconnected = false; observers.push(this); }
+      observe() {}
+      disconnect() { this.disconnected = true; }
+    },
   };
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
   const ctx = vm.createContext(sandbox);
   vm.runInContext(remoteJs, ctx, {filename: 'remote.js'});
   return {
-    ctx, sandbox, winListeners,
+    ctx, sandbox, winListeners, observers,
+    advance(ms) { perfNow += ms; },
+    dispatchWindow(type, ev) {
+      ev = Object.assign({preventDefault() {}, stopPropagation() {}}, ev || {});
+      for (const fn of [...(winListeners[type] || [])]) fn(ev);
+    },
     flushTimers() {
       let guard = 0;
       while (timers.length && guard++ < 100) {
@@ -188,19 +210,165 @@ async function main() {
   assert.ok(!events.some(([id, type]) => id === 'B' && type === 'reconnecting'),
     'no B reconnecting event');
 
-  // 6. Destroying B leaves A fully functional.
+  // 6. Focus loss releases held key/mouse state and mutes audio (item 6).
+  const sentB = [];
+  paneB.remote.p2pDc = {readyState: 'open', send: m => sentB.push(JSON.parse(m))};
+  paneB.remote.heldKeys = new Set(['Shift']);
+  paneB.remote.heldButtons = new Map([['left', {nx: 0.5, ny: 0.5}]]);
+  paneB.remote.queue = [{type: 'key_down', key: 'x'}, {type: 'key_up', key: 'a'}];
+  paneB.remoteGain.gain.value = 0.8;
+  b.els.remoteVideo.muted = false;
+  manager.focus('A');
+  assert.equal(paneB.remote.heldKeys.size, 0, 'held keys cleared on focus loss');
+  assert.equal(paneB.remote.heldButtons.size, 0, 'held buttons cleared on focus loss');
+  const released = sentB.flatMap(m => m.events || m);
+  assert.ok(released.some(e => e.type === 'key_up' && e.key === 'Shift'),
+    'key_up release sent for held Shift');
+  assert.ok(released.some(e => e.type === 'up' && e.button === 'left'),
+    'mouse up release sent for held button');
+  assert.ok(released.some(e => e.type === 'key_up' && e.key === 'a'),
+    'queued release event preserved');
+  assert.ok(!released.some(e => e.type === 'key_down'),
+    'queued normal input dropped on focus loss');
+  assert.equal(paneB.remoteGain.gain.value, 0, 'audio gain muted on focus loss');
+  assert.equal(b.els.remoteVideo.muted, true, 'video muted on focus loss');
+
+  // 7. Non-focused pane pointer input never reaches remote; first
+  //    pointer-down only takes focus (click consumed), later input flows.
+  const qB0 = queuedB.length;
+  b.els.remoteVideo.dispatch('mousemove', {clientX: 100, clientY: 100});
+  b.els.remoteVideo.dispatch('wheel', {clientX: 100, clientY: 100, deltaY: 120, deltaX: 0, deltaMode: 0});
+  assert.equal(queuedB.length, qB0, 'unfocused mouse/wheel not sent');
+  assert.equal(manager.focused().id, 'A', 'hover/wheel does not steal focus');
+  b.els.remoteVideo.dispatch('mousedown', {clientX: 100, clientY: 100, button: 0});
+  assert.equal(manager.focused().id, 'B', 'first pointer-down focuses B');
+  assert.equal(queuedB.length, qB0, 'focus-claim click not sent to remote');
+  h.dispatchWindow('mouseup', {clientX: 100, clientY: 100, button: 0});
+  assert.equal(queuedB.length, qB0, 'paired mouseup of focus click not sent');
+  b.els.remoteVideo.dispatch('mousedown', {clientX: 100, clientY: 100, button: 0});
+  assert.equal(queuedB.at(-1).type, 'down', 'focused pane mousedown sent');
+  h.dispatchWindow('mouseup', {clientX: 100, clientY: 100, button: 0});
+  assert.equal(queuedB.at(-1).type, 'up', 'focused pane mouseup sent');
+  b.els.remoteVideo.dispatch('wheel', {clientX: 100, clientY: 100, deltaY: 120, deltaX: 0, deltaMode: 0});
+  assert.equal(queuedB.at(-1).type, 'wheel', 'focused pane wheel sent');
+  h.advance(50);
+  b.els.remoteVideo.dispatch('mousemove', {clientX: 120, clientY: 100});
+  assert.equal(queuedB.at(-1).type, 'move', 'focused pane mousemove sent');
+
+  // Touch: first touch on unfocused A only focuses; whole gesture swallowed.
+  const qA0 = queuedA.length;
+  const touch = (x, y) => ({clientX: x, clientY: y});
+  a.els.remoteVideo.dispatch('touchstart', {touches: [touch(100, 100)]});
+  assert.equal(manager.focused().id, 'A', 'first touch focuses A');
+  a.els.remoteVideo.dispatch('touchmove', {touches: [touch(140, 100)]});
+  a.els.remoteVideo.dispatch('touchend', {touches: []});
+  assert.equal(queuedA.length, qA0, 'focus-claim touch gesture not sent');
+  a.els.remoteVideo.dispatch('touchstart', {touches: [touch(100, 100)]});
+  a.els.remoteVideo.dispatch('touchend', {touches: []});
+  assert.ok(queuedA.slice(qA0).some(e => e.type === 'down') &&
+            queuedA.slice(qA0).some(e => e.type === 'up'),
+    'focused pane tap sent after focus');
+
+  // 8. Destroying B leaves A fully functional; destroy cleans up
+  //    element listeners, MutationObserver and media tracks, and the
+  //    pane cannot be revived by connect/reconnect.
+  let tracksStopped = 0;
+  const fakeTrack = () => ({stop() { tracksStopped++; }});
+  b.els.remoteVideo.srcObject = {getTracks: () => [fakeTrack(), fakeTrack()]};
+  paneB.remote.p2pStream = {getTracks: () => [fakeTrack()]};
+  assert.ok((b.els.remoteVideo.listeners.mousedown || []).length > 0,
+    'B video has element listeners before destroy');
+  assert.equal(h.observers.length, 2, 'one MutationObserver per pane');
   await paneB.destroy();
   assert.equal(paneB.remote, null, 'B session stopped on destroy');
   assert.ok(paneA.remote, 'A session survives B destroy');
+  assert.equal(tracksStopped, 3, 'all media tracks stopped on destroy');
+  assert.equal(h.observers[1].disconnected, true, 'B observer disconnected');
+  assert.equal(h.observers[0].disconnected, false, 'A observer untouched');
+  for (const type of ['mousedown', 'mousemove', 'wheel', 'touchstart', 'touchend'])
+    assert.equal((b.els.remoteVideo.listeners[type] || []).length, 0,
+      'B ' + type + ' listener removed on destroy');
+  const qB1 = queuedB.length;
+  b.els.remoteVideo.dispatch('mousedown', {clientX: 1, clientY: 1, button: 0});
+  assert.equal(queuedB.length, qB1, 'destroyed pane sends nothing');
+  await assert.rejects(paneB.connect('macbook'), /destroyed/,
+    'connect after destroy rejects');
+  await paneB.remoteStart('control', {host: 'macbook'});
+  assert.equal(paneB.remote, null, 'remoteStart after destroy does not revive');
+  paneB.remoteScheduleP2pReconnect(fakeSession('macbook', 'control'), 'test');
+  h.flushTimers();
+  assert.equal(paneB.remote, null, 'reconnect after destroy does not revive');
   manager.focus('A');
+  const qA1 = queuedA.length;
   h.keydown('KeyC', 'c');
-  assert.equal(queuedA.length, 2, 'A still receives keys after B destroy');
-  assert.equal(queuedB.length, 1, 'destroyed B receives nothing more');
+  assert.equal(queuedA.length, qA1 + 1, 'A still receives keys after B destroy');
+  assert.equal(queuedB.length, qB1, 'destroyed B receives nothing more');
 
-  // 7. Legacy default pane still exposed as globals (single-pane compat).
+  // 9. Legacy default pane still exposed as globals (single-pane compat).
   assert.equal(typeof h.ctx.remoteStart, 'function');
   assert.equal(typeof h.ctx.createRemotePane, 'function');
   assert.equal(h.ctx.defaultRemotePane.id, 'default');
+
+  // 10. Manager rejects duplicate host by default; explicit opt-in allows.
+  {
+    const h3 = makeHarness();
+    const m3 = h3.ctx.createRemotePaneManager();
+    const r1 = makeRoot('lenovo'), r2 = makeRoot('lenovo'), r3 = makeRoot('lenovo');
+    m3.add(h3.ctx.createRemotePane({id: 'P1', root: r1.root, host: 'lenovo', focused: true}));
+    assert.throws(
+      () => m3.add(h3.ctx.createRemotePane({id: 'P2', root: r2.root, host: 'lenovo', focused: false})),
+      /duplicate host pane: lenovo/, 'same host rejected by default');
+    const p3 = h3.ctx.createRemotePane({id: 'P3', root: r3.root, host: 'lenovo', focused: false});
+    m3.add(p3, {allowDuplicateHost: true});
+    assert.equal(m3.list().length, 2, 'per-add opt-in allows duplicate host');
+    const m4 = h3.ctx.createRemotePaneManager({allowDuplicateHost: true});
+    const r4 = makeRoot('lenovo'), r5 = makeRoot('lenovo');
+    m4.add(h3.ctx.createRemotePane({id: 'Q1', root: r4.root, host: 'lenovo', focused: true}));
+    m4.add(h3.ctx.createRemotePane({id: 'Q2', root: r5.root, host: 'lenovo', focused: false}));
+    assert.equal(m4.list().length, 2, 'manager-level opt-in allows duplicate host');
+  }
+
+  // 11. Resize syncs each pane's own mobile UI, not the default pane's.
+  {
+    const h2 = makeHarness();
+    const ra = makeRoot('lenovo'), rb = makeRoot('macbook');
+    const pa = h2.ctx.createRemotePane({id: 'RA', root: ra.root, focused: true});
+    const pb = h2.ctx.createRemotePane({id: 'RB', root: rb.root, focused: false});
+    const m2 = h2.ctx.createRemotePaneManager();
+    m2.add(pa); m2.add(pb);
+    const beforeA = ra.els.remoteWrap.children.length;
+    const beforeB = rb.els.remoteWrap.children.length;
+    h2.dispatchWindow('resize', {});
+    assert.ok(ra.els.remoteWrap.children.length > beforeA,
+      'resize syncs pane A own UI');
+    assert.ok(rb.els.remoteWrap.children.length > beforeB,
+      'resize syncs pane B own UI (not default pane)');
+  }
+
+  // 12. setMode with unchanged intent but unconfirmed mode resends the
+  //     server confirmation request; once confirmed it does not resend.
+  {
+    const h4 = makeHarness();
+    const r = makeRoot('lenovo');
+    const calls = [];
+    const pane = h4.ctx.createRemotePane({id: 'M', root: r.root, focused: true,
+      api: async (url, body) => {
+        calls.push([url, body]);
+        return {mode: 'control', mode_version: 5, capability: 'control'};
+      }});
+    pane.remote = fakeSession('lenovo', 'control');
+    pane.remote.modeConfirmed = false;
+    pane.remote.modeVersion = -1;
+    assert.equal(pane.isInputBlocked(), true, 'unconfirmed control fail-closed');
+    pane.setMode('control'); // prev === next, but unconfirmed
+    assert.equal(calls.length, 1, 'confirmation request resent');
+    assert.equal(calls[0][0], '/admin/api/remote/mode');
+    assert.equal(calls[0][1].mode, 'control');
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    assert.equal(pane.isInputBlocked(), false, 'confirmed after resend');
+    pane.setMode('control');
+    assert.equal(calls.length, 1, 'no resend once confirmed');
+  }
 
   console.log('test_remote_multi_pane: all checks passed');
 }
