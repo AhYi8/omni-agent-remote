@@ -697,6 +697,7 @@ function remoteToggleCc(){
   remoteSyncCcUi();
   remoteUpdateLockBadge();
   if(!cc.classList.contains('hidden')){
+    remoteRenderDiagUi();
     if(typeof remotePositionCcPanel === 'function') remotePositionCcPanel();
   }else{
     remoteFocusVideo();
@@ -1152,6 +1153,7 @@ function remoteToggleAudio(){
   if(remote && remote.p2pDc && remote.p2pDc.readyState === 'open'){
     remote.p2pDc.send(JSON.stringify({type:'audio', enabled:remoteAudioOn}));
   }
+  remoteRenderDiagUi();
 }
 function remotePlayAdpcm(msg){
   if(!remoteAudioCtx || !remoteGain) return;
@@ -1518,6 +1520,7 @@ function remoteHudUpdate(){
   if(typeof remotePositionOverlay === 'function' && typeof remoteHudLayout !== 'undefined'){
     remotePositionOverlay(hud, remoteHudLayout);
   }
+  remoteRenderDiagUi();
 }
 function remoteTierTxt(t){
   return '画质档位 '+(t.tier??0)+'：'+(t.stream_w||'?')+'×'+
@@ -1842,10 +1845,14 @@ function remoteCounterDelta(next, prev, key){
   const a = next?.[key], b = prev?.[key];
   return Number.isFinite(a) && Number.isFinite(b) && a >= b && b >= 0 ? a-b : null;
 }
-function remoteVideoSample(m, report, now){
+function remoteVideoSample(m, report, now, codec){
   const curr = report ? { id:report.id, ssrc:report.ssrc,
     at:Number.isFinite(report.timestamp) ? report.timestamp : now,
     bytesReceived:report.bytesReceived, framesDecoded:report.framesDecoded,
+    framesDropped:report.framesDropped,
+    packetsLost:report.packetsLost, packetsReceived:report.packetsReceived,
+    jitter:report.jitter,
+    frameWidth:report.frameWidth, frameHeight:report.frameHeight,
     jitterBufferDelay:report.jitterBufferDelay, jitterBufferEmittedCount:report.jitterBufferEmittedCount,
     freezeCount:report.freezeCount, totalFreezesDuration:report.totalFreezesDuration } : null;
   const prev = m.rtp;
@@ -1855,7 +1862,15 @@ function remoteVideoSample(m, report, now){
   m.renderBaseline = render ? {at:now, presented:render.presented} : null;
   const shown = remoteCounterDelta(render, renderPrev, 'presented');
   const renderFps = shown != null && now > renderPrev.at ? shown*1000/(now-renderPrev.at) : null;
-  const sample = {renderFps};
+  const sample = {
+    renderFps,
+    jitterMs: curr && Number.isFinite(curr.jitter) && curr.jitter >= 0 ? curr.jitter * 1000 : null,
+    packetsLostTotal: curr && Number.isFinite(curr.packetsLost) && curr.packetsLost >= 0 ? curr.packetsLost : null,
+    packetsReceivedTotal: curr && Number.isFinite(curr.packetsReceived) && curr.packetsReceived >= 0 ? curr.packetsReceived : null,
+    frameWidth: curr && Number.isFinite(curr.frameWidth) && curr.frameWidth > 0 ? curr.frameWidth : null,
+    frameHeight: curr && Number.isFinite(curr.frameHeight) && curr.frameHeight > 0 ? curr.frameHeight : null,
+    codec: typeof codec === 'string' && codec ? codec : null,
+  };
   if(!curr || !prev || curr.id !== prev.id || curr.ssrc !== prev.ssrc || curr.at <= prev.at) return sample;
   const delta = key=>remoteCounterDelta(curr, prev, key);
   // A reset in any supported cumulative counter invalidates this whole RTP window.
@@ -1870,6 +1885,15 @@ function remoteVideoSample(m, report, now){
   sample.lagMs = delay != null && emitted > 0 ? delay*1000/emitted : null;
   sample.freezes = delta('freezeCount');
   sample.freezeMs = freezeDuration != null ? freezeDuration*1000 : null;
+  sample.framesDropped = delta('framesDropped');
+  const dLost = (Number.isFinite(curr.packetsLost) && Number.isFinite(prev.packetsLost) &&
+                 curr.packetsLost >= prev.packetsLost && prev.packetsLost >= 0)
+    ? (curr.packetsLost - prev.packetsLost) : null;
+  const dRecv = delta('packetsReceived');
+  sample.packetsLostDelta = dLost;
+  sample.packetsReceivedDelta = dRecv;
+  sample.lossPct = (dLost != null && dRecv != null && (dLost + dRecv) > 0)
+    ? (dLost * 100 / (dLost + dRecv)) : null;
   return sample;
 }
 async function remoteFeedback(action, lagMs, m=remote?.videoMetrics){
@@ -1905,7 +1929,12 @@ async function remoteCheckLag(){
     const stats = await (receiverScoped ? receiver.getStats() : m.peer.getStats());
     if(remote !== cur || remoteVideoMetrics(cur) !== m || m.poll !== poll) return;
     const report = remoteInboundVideo(stats, m.track, receiverScoped);
-    const sample = remoteVideoSample(m, report, performance.now());
+    let codec = null;
+    if(report && report.codecId && typeof stats?.get === 'function'){
+      const codecRow = stats.get(report.codecId);
+      if(codecRow && typeof codecRow.mimeType === 'string') codec = codecRow.mimeType;
+    }
+    const sample = remoteVideoSample(m, report, performance.now(), codec);
     m.sample = sample;
     remoteHudUpdate();
     const lagMs = sample.lagMs;
@@ -1925,6 +1954,7 @@ async function remoteCheckLag(){
         if(m.manualLagBad >= 3){
           if(!cur.manualCongested){
             cur.manualCongested = true;
+            remoteRecordDiagEvent(cur, 'manual_congested', '手动锁档下网络吃紧（缓冲 '+Math.round(lagMs)+' ms，未自动降档）');
             remoteHudUpdate();
           }
           const tNow = Date.now();
@@ -1946,6 +1976,7 @@ async function remoteCheckLag(){
       m.lagBad++;
       if(lagMs > 120 || m.lagBad >= 2){
         m.lagBad = 0;
+        remoteRecordDiagEvent(cur, 'auto_qos_lag', '播放缓冲偏高（'+Math.round(lagMs)+' ms），已请求自动降档');
         remoteFeedback('downgrade', lagMs, m);
       }
     }else{
@@ -2071,6 +2102,8 @@ async function remoteStart(mode = 'control', opts = {}){
                real_w:s.real_w, real_h:s.real_h, tier:s.tier,
                fps:s.fps, bitrate_kbps:s.bitrate_kbps,
                stream_w:s.stream_w, stream_h:s.stream_h,
+               channel:s.channel || null, encoder:s.encoder || null,
+               diagEvents:[], lastClipSync:null,
                whep_url:s.whep_url, view_user:s.view_user,
                view_key:s.view_key, chanTxt, gen:attempt,
                reconnecting:false, lastReconnect:0, autoQos:true,
@@ -2129,6 +2162,9 @@ async function remoteStart(mode = 'control', opts = {}){
         (t.stream_w && t.stream_w !== remote.stream_w) ||
         (t.stream_h && t.stream_h !== remote.stream_h);
       if(changed){
+        if(t.tier !== remote.tier){
+          remoteRecordDiagEvent(remote, 'tier_changed', '画质档位变化：'+(remote.tier??0)+' → '+(t.tier??0));
+        }
         remote.tier = t.tier;
         remote.fps = t.fps; remote.bitrate_kbps = t.bitrate_kbps;
         remote.stream_w = t.stream_w; remote.stream_h = t.stream_h;
@@ -2356,6 +2392,7 @@ async function remoteTryP2p(){
             if(v) v.style.cursor = msg.shape;
           }
         } else if(msg && msg.type === 'clipboard' && typeof msg.text === 'string'){
+          cur.lastClipSync = {at:Date.now(), dir:'in', kind:'text', len:msg.text.length};
           const ta = $('ccClipText');
           if(ta) ta.value = msg.text;
           if(navigator.clipboard && navigator.clipboard.writeText){
@@ -2369,6 +2406,7 @@ async function remoteTryP2p(){
         } else if(msg && msg.type === 'clip_img_chunk' && !binary && cur._clipImg && !cur._clipImg.binary && cur._clipImg.id === msg.id){
           cur._clipImg.chunks.push(msg.data || '');
         } else if(msg && msg.type === 'clip_img_end' && cur._clipImg && cur._clipImg.binary === binary && cur._clipImg.id === msg.id){
+          cur.lastClipSync = {at:Date.now(), dir:'in', kind:'image'};
           const img = cur._clipImg;
           cur._clipImg = null;
           if(!binary) remoteShowSyncedImg(img.chunks.join(''));
@@ -2444,7 +2482,11 @@ async function remoteTryP2p(){
           if(msg.bitrate_kbps) cur.bitrate_kbps = msg.bitrate_kbps;
           cur.capture_ms = msg.capture_ms;
           cur.encode_ms = msg.encode_ms;
+          const prevIdle = !!cur.idle;
           cur.idle = !!msg.idle;
+          if(cur.idle && !prevIdle){
+            remoteRecordDiagEvent(cur, 'power_save_idle', '画面静止节能，已自动降到 2 fps');
+          }
           if(typeof msg.power_save === 'boolean') remoteSyncPowerUi(msg.power_save);
           if((cur.noticeCode === 'secure_desktop' ||
               cur.noticeCode === 'display_asleep') &&
@@ -2462,8 +2504,10 @@ async function remoteTryP2p(){
       if(stale()) return;
       cur.sessionSnapshot = remoteSnapshotSession(cur);
       remoteCancelUpload('disconnect');
+      if(cur.p2pActive) remoteRecordDiagEvent(cur, 'route_fallback', '直连数据通道已断开，已回退到中继播放');
       clearInterval(cur.pingTimer); cur.pingTimer = null;
       cur.p2pActive = false; cur.p2pDc = null; cur.rttMs = null;
+      cur.capture_ms = null; cur.encode_ms = null; cur.actual_fps = null; cur.idle = false;
       cur.splitReady = false; cur._downFile = cur._clipImg = null;
       if(cur.whepStream){
         const v = $('remoteVideo');
@@ -2488,7 +2532,9 @@ async function remoteTryP2p(){
       clearInterval(cur.pingTimer); cur.pingTimer = null;
       clearTimeout(cur.p2pConnectTimer);
       const wasActive = cur.p2pActive;
+      if(wasActive) remoteRecordDiagEvent(cur, 'route_fallback', '直连已断开（'+why+'），已回退到中继播放');
       cur.p2pActive = false; cur.rttMs = null;
+      cur.capture_ms = null; cur.encode_ms = null; cur.actual_fps = null; cur.idle = false;
       if(cur.whepStream){
         const v = $('remoteVideo');
         if(v && v.srcObject !== cur.whepStream) v.srcObject = cur.whepStream;
@@ -2659,6 +2705,7 @@ async function remoteStop(notify=true, opts = {}){
   if(remote.videoFrameCallback != null) video.cancelVideoFrameCallback?.(remote.videoFrameCallback);
   video.srcObject = null;
   $('remoteHud').classList.add('hidden');
+  remoteRenderDiagUi();
   remote = null;
   remoteMode = 'control';
   remoteSyncCcUi();
@@ -3824,6 +3871,328 @@ function remoteResetOverlayPositions(){
   remotePositionOverlays();
   if(typeof toast === 'function') toast('已恢复状态框和控制中心到默认位置');
 }
+
+// ---- Connection Diagnostics Panel (read-only telemetry + sanitized export) ----
+const DIAG_MAX_EVENTS = 20;
+function remoteRecordDiagEvent(cur, reason, text){
+  if(!cur) return;
+  if(!Array.isArray(cur.diagEvents)) cur.diagEvents = [];
+  cur.diagEvents.push({at: Date.now(), reason: String(reason || 'unknown'), text: String(text || '')});
+  if(cur.diagEvents.length > DIAG_MAX_EVENTS){
+    cur.diagEvents.splice(0, cur.diagEvents.length - DIAG_MAX_EVENTS);
+  }
+}
+function remoteEvalDiagHealth(cur, sample){
+  if(!cur) return {level:'off', label:'未连接', summary:'连接一台电脑后，这里会自动诊断链路和画质。'};
+  const route = cur.videoMetrics?.route || null;
+  if(!route){
+    return {level:'warn', label:'等待画面', summary:'正在建立画面连接，暂未收到实时视频数据。'};
+  }
+  const issues = [];
+  let level = 'ok';
+  const bump = (lvl, msg)=>{
+    if(lvl === 'err') level = 'err';
+    else if(lvl === 'warn' && level === 'ok') level = 'warn';
+    if(msg) issues.push(msg);
+  };
+  const lag = sample?.lagMs;
+  if(Number.isFinite(lag)){
+    if(lag > 120) bump('err', '缓冲偏高（'+Math.round(lag)+' ms）');
+    else if(lag > 60) bump('warn', '缓冲略有升高（'+Math.round(lag)+' ms）');
+  }
+  const rtt = route === 'p2p' ? cur.rttMs : null;
+  if(Number.isFinite(rtt)){
+    if(rtt > 150) bump('err', '延迟偏高（'+Math.round(rtt)+' ms）');
+    else if(rtt > 80) bump('warn', '延迟一般（'+Math.round(rtt)+' ms）');
+  }
+  const jitter = sample?.jitterMs;
+  if(Number.isFinite(jitter)){
+    if(jitter >= 30) bump('err', '抖动偏大（'+jitter.toFixed(1)+' ms）');
+    else if(jitter >= 15) bump('warn', '抖动略有波动（'+jitter.toFixed(1)+' ms）');
+  }
+  const loss = sample?.lossPct;
+  if(Number.isFinite(loss)){
+    if(loss >= 5) bump('err', '丢包严重（'+loss.toFixed(1)+'%）');
+    else if(loss >= 1) bump('warn', '出现少量丢包（'+loss.toFixed(1)+'%）');
+  }
+  const freezes = sample?.freezes;
+  if(Number.isFinite(freezes)){
+    if(freezes >= 2) bump('err', '画面频繁卡顿（本窗 '+freezes+' 次）');
+    else if(freezes === 1) bump('warn', '画面轻微卡顿（本窗 1 次）');
+  }
+  if(cur.autoQos === false && cur.manualCongested){
+    bump('warn', '手动锁档下网络吃紧');
+  }
+  const target = cur.manualTarget || cur;
+  if(!cur.idle && Number.isFinite(sample?.mbps) && Number.isFinite(target?.bitrate_kbps) && target.bitrate_kbps > 0){
+    const targetMbps = target.bitrate_kbps / 1000;
+    const actualFps = Number.isFinite(sample?.renderFps) ? sample.renderFps : sample?.decodeFps;
+    if(sample.mbps < targetMbps * 0.5 && Number.isFinite(actualFps) && Number.isFinite(target?.fps) && actualFps < target.fps * 0.65){
+      bump('warn', '实收码率/帧率低于目标');
+    }
+  }
+  const routeTxt = route === 'p2p' ? 'P2P 直连' : (cur.channel === 'relay443' ? '443 中继播放' : '中继播放（WHEP）');
+  if(level === 'ok'){
+    const note = route === 'p2p' ? '，延迟和缓冲正常，画面顺畅。' : '，当前画面稳定（走中继延迟通常会比直连略高）。';
+    return {level:'ok', label:'连接顺畅', summary:'当前'+routeTxt+note};
+  }
+  const advice = route === 'whep'
+    ? '建议检查双方网络或切到「流畅」档。'
+    : (cur.autoQos === false ? '建议降低画质或点「恢复自动画质」。' : '系统会自动适配画质，若持续卡顿可切到「流畅」档。');
+  return {
+    level,
+    label: level === 'err' ? '连接偏卡' : '略有波动',
+    summary: '当前'+routeTxt+'，'+issues.join('、')+'。'+advice,
+  };
+}
+function remoteDiagChannelStates(cur){
+  const dcState = cur?.p2pDc?.readyState || 'unavailable';
+  const dcOpen = !!(cur && cur.p2pDc && dcState === 'open');
+  const watch = cur ? (cur.mode === 'watch') : remoteIsWatchMode();
+  const audioOn = typeof remoteAudioOn !== 'undefined' ? !!remoteAudioOn : false;
+  const audioCtxState = (typeof remoteAudioCtx !== 'undefined' && remoteAudioCtx && remoteAudioCtx.state)
+    ? String(remoteAudioCtx.state) : 'uninitialized';
+  const audioReady = dcOpen && audioOn;
+  const audioLabel = !cur ? '未连接'
+    : (!dcOpen ? '未就绪（需直连）'
+    : (audioOn ? '传输中' : '已静音（就绪）'));
+  const clipLabel = !cur ? '未连接'
+    : (!dcOpen ? '未就绪（需直连）'
+    : (watch ? '只读接收（观看模式）' : '双向就绪'));
+  const fileLabel = !cur ? '未连接'
+    : (!dcOpen ? '未就绪（需直连）'
+    : (watch ? '仅下载（观看模式）' : '双向就绪'));
+  return {
+    dcState, dcOpen, watch,
+    audio: { enabled: audioOn, state: audioCtxState, ready: audioReady, label: audioLabel },
+    clipboard: {
+      ready: dcOpen,
+      mode: watch ? 'receive_only' : 'bidirectional',
+      label: clipLabel,
+      last_sync_dir: cur?.lastClipSync?.dir || null,
+      last_sync_kind: cur?.lastClipSync?.kind || null,
+    },
+    file: {
+      ready: dcOpen,
+      mode: watch ? 'download_only' : 'bidirectional',
+      label: fileLabel,
+    },
+  };
+}
+function remoteBuildDiagSummary(cur = remote){
+  const m = cur?.videoMetrics || null;
+  const sample = m?.sample || null;
+  const route = m?.route || null;
+  const target = cur ? (cur.manualTarget || cur) : null;
+  const video = $('remoteVideo');
+  const ch = remoteDiagChannelStates(cur);
+  const health = remoteEvalDiagHealth(cur, sample);
+  const events = Array.isArray(cur?.diagEvents)
+    ? cur.diagEvents.slice(-10).map(e=>({
+        at: Number.isFinite(e.at) ? new Date(e.at).toISOString() : null,
+        reason: e.reason,
+        text: e.text,
+      }))
+    : [];
+  const lastEvent = events.length ? events[events.length - 1] : null;
+  const numOrNull = (v, d=null)=>Number.isFinite(v) ? (d != null ? Number(v.toFixed(d)) : v) : null;
+  const missing = [];
+  if(cur){
+    if(route === 'p2p' && !Number.isFinite(cur.rttMs)) missing.push('rtt_ms');
+    if(route !== 'p2p') missing.push('rtt_ms(仅P2P提供)', 'capture_ms(仅P2P提供)', 'encode_ms(仅P2P提供)');
+    if(!Number.isFinite(sample?.jitterMs)) missing.push('jitter_ms');
+    if(!Number.isFinite(sample?.lossPct)) missing.push('packet_loss_pct');
+    if(!Number.isFinite(sample?.decodeFps)) missing.push('decode_fps');
+    if(!Number.isFinite(sample?.renderFps)) missing.push('render_fps');
+    if(!Number.isFinite(sample?.mbps)) missing.push('mbps_received');
+    if(!cur.encoder) missing.push('encoder');
+    if(!sample?.codec) missing.push('codec');
+    missing.push('server_downgrade_reason(协议未透传，由前端事件推断)');
+  }
+  const platform = cur ? (remoteIsMacHost() ? 'mac' : 'win') : 'unknown';
+  const channel = cur ? (cur.channel === 'relay443' ? 'relay443' : (cur.channel ? String(cur.channel) : 'direct')) : 'unknown';
+  return {
+    schema_version: 1,
+    generated_at: new Date().toISOString(),
+    connected: !!cur,
+    platform,
+    mode: cur ? (cur.mode === 'watch' ? 'watch' : 'control') : null,
+    route,
+    channel,
+    health: {
+      level: health.level,
+      label: health.label,
+      summary: health.summary,
+    },
+    network: {
+      rtt_ms: route === 'p2p' ? numOrNull(cur?.rttMs, 1) : null,
+      jitter_ms: numOrNull(sample?.jitterMs, 2),
+      packet_loss_pct: numOrNull(sample?.lossPct, 2),
+      packets_lost_window: numOrNull(sample?.packetsLostDelta, 0),
+      packets_received_window: numOrNull(sample?.packetsReceivedDelta, 0),
+      packets_lost_total: numOrNull(sample?.packetsLostTotal, 0),
+      packets_received_total: numOrNull(sample?.packetsReceivedTotal, 0),
+      lag_ms: numOrNull(sample?.lagMs, 1),
+    },
+    video: {
+      actual_fps_remote: route === 'p2p' ? numOrNull(cur?.actual_fps, 1) : null,
+      decode_fps: numOrNull(sample?.decodeFps, 1),
+      render_fps: numOrNull(sample?.renderFps, 1),
+      target_fps: numOrNull(target?.fps, 0),
+      mbps_received: numOrNull(sample?.mbps, 2),
+      target_bitrate_kbps: numOrNull(target?.bitrate_kbps, 0),
+      stream_w: numOrNull(cur?.stream_w, 0),
+      stream_h: numOrNull(cur?.stream_h, 0),
+      video_w: numOrNull(sample?.frameWidth || video?.videoWidth, 0),
+      video_h: numOrNull(sample?.frameHeight || video?.videoHeight, 0),
+      screen_w: numOrNull(cur?.real_w, 0),
+      screen_h: numOrNull(cur?.real_h, 0),
+      freezes_window: numOrNull(sample?.freezes, 0),
+      freeze_ms_window: numOrNull(sample?.freezeMs, 0),
+      frames_dropped_window: numOrNull(sample?.framesDropped, 0),
+      capture_ms: route === 'p2p' ? numOrNull(cur?.capture_ms, 1) : null,
+      encode_ms: route === 'p2p' ? numOrNull(cur?.encode_ms, 1) : null,
+      encoder_raw: cur?.encoder || null,
+      encoder_label: cur?.encoder ? remoteEncoderTxt(cur.encoder) : null,
+      codec: sample?.codec || null,
+      idle: route === 'p2p' ? !!cur?.idle : false,
+    },
+    channels: {
+      datachannel_state: ch.dcState,
+      audio: { enabled: ch.audio.enabled, state: ch.audio.state, ready: ch.audio.ready },
+      clipboard: {
+        ready: ch.clipboard.ready,
+        mode: ch.clipboard.mode,
+        last_sync_dir: ch.clipboard.last_sync_dir,
+        last_sync_kind: ch.clipboard.last_sync_kind,
+      },
+      file: { ready: ch.file.ready, mode: ch.file.mode },
+    },
+    qos: {
+      auto_qos: cur ? (cur.autoQos !== false) : null,
+      manual_congested: cur ? !!cur.manualCongested : false,
+      tier: numOrNull(cur?.tier, 0),
+      downgrade_reason: lastEvent ? lastEvent.reason : null,
+      recent_events: events,
+    },
+    missing_fields: missing,
+  };
+}
+function remoteEscHtml(s){
+  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+function remoteEnsureDiagUi(){
+  const cc = $('remoteCc');
+  if(!cc || typeof cc.appendChild !== 'function') return null;
+  let sec = $('ccDiagSec');
+  if(sec) return sec;
+  sec = document.createElement('div');
+  sec.id = 'ccDiagSec';
+  sec.className = 'cc-sec';
+  sec.innerHTML =
+    '<div class="cc-title"><span>连接诊断</span><span class="cc-badge off" id="ccDiagBadge">未连接</span></div>'+
+    '<div class="diag-summary-box"><div class="diag-summary-text" id="ccDiagSummary">连接一台电脑后，这里会自动诊断链路和画质。</div></div>'+
+    '<details class="diag-details" id="ccDiagDetails">'+
+      '<summary>技术细节（默认折叠）</summary>'+
+      '<div class="diag-rows" id="ccDiagBody"></div>'+
+    '</details>'+
+    '<div class="cc-grid diag-actions">'+
+      '<button type="button" class="cc-btn" id="ccDiagCopyBtn" onclick="remoteCopyDiagSummary()">复制诊断摘要</button>'+
+      '<button type="button" class="cc-btn" id="ccDiagExportBtn" onclick="remoteExportDiagSummary()">导出 JSON</button>'+
+    '</div>';
+  cc.appendChild(sec);
+  return sec;
+}
+function remoteRenderDiagUi(){
+  const sec = remoteEnsureDiagUi();
+  if(!sec) return;
+  const s = remoteBuildDiagSummary(remote);
+  const badge = $('ccDiagBadge');
+  if(badge){
+    badge.textContent = s.health.label;
+    badge.className = 'cc-badge' + (s.health.level === 'ok' ? '' : (s.health.level === 'warn' ? ' warn' : (s.health.level === 'err' ? ' err' : ' off')));
+  }
+  const sum = $('ccDiagSummary');
+  if(sum) sum.textContent = s.health.summary;
+  const body = $('ccDiagBody');
+  if(!body) return;
+  const fmt = (v, unit='', digits=0)=>Number.isFinite(v) ? v.toFixed(digits)+unit : '未知';
+  const row = (k, v, cls)=>'<div class="diag-row"><span class="diag-k">'+remoteEscHtml(k)+'</span><span class="diag-v'+(cls?' '+cls:'')+'">'+remoteEscHtml(v)+'</span></div>';
+  const routeTxt = s.route === 'p2p' ? 'P2P 直连' : (s.route === 'whep' ? '中继播放（WHEP）' : '等待画面');
+  const sigTxt = s.channel === 'relay443' ? '443 中继' : (s.channel === 'direct' ? '直连' : '未知');
+  const ch = remoteDiagChannelStates(remote);
+  const lagCls = !Number.isFinite(s.network.lag_ms) ? '' : (s.network.lag_ms < 60 ? 'ok' : (s.network.lag_ms < 120 ? 'warn' : 'err'));
+  const lossCls = !Number.isFinite(s.network.packet_loss_pct) ? '' : (s.network.packet_loss_pct < 1 ? 'ok' : (s.network.packet_loss_pct < 5 ? 'warn' : 'err'));
+  const jitCls = !Number.isFinite(s.network.jitter_ms) ? '' : (s.network.jitter_ms < 15 ? 'ok' : (s.network.jitter_ms < 30 ? 'warn' : 'err'));
+  const rttCls = !Number.isFinite(s.network.rtt_ms) ? '' : (s.network.rtt_ms < 80 ? 'ok' : (s.network.rtt_ms < 150 ? 'warn' : 'err'));
+  const resTxt = (s.video.stream_w && s.video.stream_h)
+    ? s.video.stream_w+'×'+s.video.stream_h
+    : ((s.video.video_w && s.video.video_h) ? s.video.video_w+'×'+s.video.video_h : '未知');
+  const encTxt = s.video.encoder_label
+    ? (s.video.codec ? s.video.encoder_label+' ('+s.video.codec+')' : s.video.encoder_label)
+    : (s.video.codec || '未知');
+  const fpsTxt = fmt(s.video.render_fps, '', 1)+' / '+fmt(s.video.decode_fps, '', 1)+' / '+fmt(s.video.actual_fps_remote, '', 1);
+  const bwTxt = fmt(s.video.mbps_received, ' Mbps', 2)+' / '+fmt(Number.isFinite(s.video.target_bitrate_kbps)?s.video.target_bitrate_kbps/1000:null, ' Mbps', 2);
+  let eventsHtml = '';
+  if(s.qos.recent_events.length){
+    eventsHtml = '<div class="diag-subhead">画质/降档记录</div><ul class="diag-events">' +
+      s.qos.recent_events.slice(-5).reverse().map(e=>'<li>'+remoteEscHtml(e.text)+'</li>').join('') +
+      '</ul>';
+  }else{
+    eventsHtml = '<div class="diag-subhead">画质/降档记录</div><div class="diag-row"><span class="diag-k">原因</span><span class="diag-v">暂无降档或异常事件</span></div>';
+  }
+  body.innerHTML =
+    row('画面路径', routeTxt) +
+    row('信令通道', sigTxt) +
+    row('往返延迟', fmt(s.network.rtt_ms, ' ms', 0), rttCls) +
+    row('播放缓冲', fmt(s.network.lag_ms, ' ms', 0), lagCls) +
+    row('网络抖动', fmt(s.network.jitter_ms, ' ms', 1), jitCls) +
+    row('丢包率（本窗）', fmt(s.network.packet_loss_pct, '%', 2), lossCls) +
+    row('帧率 呈现/解码/编码', fpsTxt) +
+    row('码率 实收/目标', bwTxt) +
+    row('分辨率', resTxt) +
+    row('编码器', encTxt) +
+    row('卡顿（本窗）', fmt(s.video.freezes_window, ' 次', 0)+' / '+fmt(s.video.freeze_ms_window, ' ms', 0)) +
+    row('丢帧（本窗）', fmt(s.video.frames_dropped_window, ' 帧', 0)) +
+    row('采/编耗时', fmt(s.video.capture_ms, ' ms', 0)+' / '+fmt(s.video.encode_ms, ' ms', 0)) +
+    '<div class="diag-subhead">通道状态</div>' +
+    row('数据通道', ch.dcState) +
+    row('音频通道', ch.audio.label) +
+    row('剪贴板通道', ch.clipboard.label) +
+    row('文件通道', ch.file.label) +
+    eventsHtml;
+}
+async function remoteCopyDiagSummary(){
+  const json = JSON.stringify(remoteBuildDiagSummary(remote), null, 2);
+  try{
+    if(navigator.clipboard && typeof navigator.clipboard.writeText === 'function'){
+      await navigator.clipboard.writeText(json);
+      toast('已复制脱敏诊断摘要');
+      return true;
+    }
+  }catch(_){}
+  return remoteExportDiagSummary();
+}
+function remoteExportDiagSummary(){
+  const json = JSON.stringify(remoteBuildDiagSummary(remote), null, 2);
+  const ts = new Date().toISOString().replace(/[:.]/g,'-').slice(0,19);
+  const filename = 'remote-diagnostics-'+ts+'.json';
+  try{
+    if(typeof Blob === 'function' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'){
+      const blob = new Blob([json], {type:'application/json'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = filename;
+      a.click();
+      setTimeout(()=>{ try{ URL.revokeObjectURL(url); }catch(_){} }, 1000);
+      toast('已导出脱敏诊断摘要：'+filename);
+      return true;
+    }
+  }catch(_){}
+  toast('当前浏览器不支持自动导出');
+  return false;
+}
+
 function remoteInitOverlays(){
   const hud = $('remoteHud');
   const ccBtn = $('remoteCcBtn');
@@ -3838,6 +4207,7 @@ function remoteInitOverlays(){
     remoteBindDraggableOverlay(ccBtn, ()=>remoteCcLayout, OVERLAY_CC_KEY, remoteToggleCc, remotePositionCcPanel);
   }
   remotePositionOverlays();
+  remoteRenderDiagUi();
 }
 
 (function(){

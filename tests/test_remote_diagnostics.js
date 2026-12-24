@@ -1,0 +1,362 @@
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+
+const js = fs.readFileSync(path.join(__dirname, '..', 'remote.js'), 'utf8');
+
+function makeClassList(initial = []) {
+  const set = new Set(initial);
+  return {
+    add: (c) => set.add(c),
+    remove: (c) => set.delete(c),
+    toggle: (c, force) => (force === undefined ? (set.has(c) ? set.delete(c) : set.add(c)) : (force ? set.add(c) : set.delete(c))),
+    contains: (c) => set.has(c),
+  };
+}
+
+function createHarness() {
+  const toasts = [];
+  const copied = [];
+  const downloaded = [];
+  const nodes = {};
+  const makeNode = (id = '') => ({
+    id,
+    className: '',
+    innerHTML: '',
+    textContent: '',
+    style: {},
+    classList: makeClassList(),
+    children: [],
+    addEventListener() {},
+    appendChild(child) {
+      this.children.push(child);
+      if (child.id) nodes[child.id] = child;
+      return child;
+    },
+    click() {
+      if (this.download) downloaded.push({ download: this.download, href: this.href });
+    },
+    querySelector: () => null,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+  });
+
+  nodes.remoteWrap = Object.assign(makeNode('remoteWrap'), { clientWidth: 1280, clientHeight: 720 });
+  nodes.remoteVideo = Object.assign(makeNode('remoteVideo'), { videoWidth: 1920, videoHeight: 1080, srcObject: null, paused: false, ended: false, focus() {} });
+  nodes.remoteHud = makeNode('remoteHud');
+  nodes.remoteHud.classList.add('hidden');
+  nodes.remoteHudToggle = { checked: true };
+  nodes.remoteInfo = makeNode('remoteInfo');
+  nodes.remoteHost = { value: 'win-box', addEventListener() {} };
+  nodes.remoteCc = makeNode('remoteCc');
+  nodes.ccDiagBadge = makeNode('ccDiagBadge');
+  nodes.ccDiagSummary = makeNode('ccDiagSummary');
+  nodes.ccDiagBody = makeNode('ccDiagBody');
+
+  const blobs = [];
+  const ctx = vm.createContext({
+    $: (id) => nodes[id] || null,
+    localStorage: { getItem: () => null, setItem() {} },
+    document: {
+      hidden: false,
+      getElementById: (id) => nodes[id] || null,
+      querySelectorAll: () => [],
+      createElement: (tag) => makeNode(tag),
+      addEventListener() {},
+    },
+    window: {
+      devicePixelRatio: 1,
+      addEventListener() {},
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+    },
+    navigator: {
+      clipboard: {
+        writeText: async (text) => { copied.push(text); },
+      },
+    },
+    Blob: function FakeBlob(parts, opts) {
+      this.parts = parts;
+      this.type = opts && opts.type;
+      blobs.push(this);
+    },
+    URL: {
+      createObjectURL: () => 'blob:mock-diag',
+      revokeObjectURL() {},
+    },
+    performance: { now: () => 10000 },
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    JSON,
+    Map,
+    Set,
+    console,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    toast: (msg) => toasts.push(msg),
+    api: async () => ({}),
+    status: { hosts: [{ name: 'win-box', os: 'windows' }] },
+  });
+
+  vm.runInContext(js, ctx);
+  return { ctx, nodes, toasts, copied, downloaded, blobs };
+}
+
+test('diagnostics defaults to disconnected summary with collapsed details', () => {
+  const { ctx, nodes } = createHarness();
+  const sec = nodes.remoteCc.children.find((c) => c.id === 'ccDiagSec');
+  assert.ok(sec, 'diagnostics section should be created inside #remoteCc');
+  assert.match(sec.innerHTML, /<details class="diag-details" id="ccDiagDetails">/);
+  assert.doesNotMatch(sec.innerHTML, /<details[^>]*\bopen\b/);
+
+  const summary = ctx.remoteBuildDiagSummary(null);
+  assert.equal(summary.connected, false);
+  assert.equal(summary.health.level, 'off');
+  assert.equal(summary.health.label, '未连接');
+});
+
+test('direct P2P healthy session computes jitter, loss, codec, encoder, and channel states', () => {
+  const { ctx } = createHarness();
+  const m = { rtp: null, render: { presented: 100 }, renderBaseline: { at: 9000, presented: 70 }, route: 'p2p' };
+
+  // Seed baseline window
+  ctx.remoteVideoSample(m, {
+    id: 'inbound-1',
+    ssrc: 1234,
+    timestamp: 9000,
+    bytesReceived: 100000,
+    framesDecoded: 100,
+    framesDropped: 2,
+    packetsLost: 1,
+    packetsReceived: 1000,
+    jitter: 0.006,
+    frameWidth: 1920,
+    frameHeight: 1080,
+    jitterBufferDelay: 2.0,
+    jitterBufferEmittedCount: 100,
+    freezeCount: 0,
+    totalFreezesDuration: 0,
+  }, 9000, 'video/H264');
+
+  // Advance 1s window
+  m.render = { presented: 130 };
+  m.renderBaseline = { at: 9000, presented: 100 };
+  const sample = ctx.remoteVideoSample(m, {
+    id: 'inbound-1',
+    ssrc: 1234,
+    timestamp: 10000,
+    bytesReceived: 600000, // 4.0 Mbps
+    framesDecoded: 130,
+    framesDropped: 2,
+    packetsLost: 1,
+    packetsReceived: 1500,
+    jitter: 0.005, // 5 ms
+    frameWidth: 1920,
+    frameHeight: 1080,
+    jitterBufferDelay: 2.6,
+    jitterBufferEmittedCount: 130, // 20 ms lag
+    freezeCount: 0,
+    totalFreezesDuration: 0,
+  }, 10000, 'video/H264');
+  m.sample = sample;
+
+  assert.equal(sample.jitterMs, 5);
+  assert.equal(sample.lossPct, 0);
+  assert.equal(sample.framesDropped, 0);
+  assert.equal(sample.codec, 'video/H264');
+  assert.ok(Math.abs(sample.mbps - 4.0) < 0.01);
+  assert.ok(Math.abs(sample.lagMs - 20) < 0.01);
+
+  const cur = {
+    mode: 'control',
+    channel: 'direct',
+    encoder: 'native:vram:h264',
+    rttMs: 18,
+    actual_fps: 30,
+    fps: 30,
+    bitrate_kbps: 4000,
+    stream_w: 1920,
+    stream_h: 1080,
+    real_w: 2560,
+    real_h: 1600,
+    capture_ms: 4,
+    encode_ms: 5,
+    autoQos: true,
+    tier: 1,
+    idle: false,
+    p2pDc: { readyState: 'open' },
+    videoMetrics: m,
+    diagEvents: [],
+  };
+  const s = ctx.remoteBuildDiagSummary(cur);
+  assert.equal(s.health.level, 'ok');
+  assert.equal(s.health.label, '连接顺畅');
+  assert.equal(s.route, 'p2p');
+  assert.equal(s.network.rtt_ms, 18);
+  assert.equal(s.network.jitter_ms, 5);
+  assert.equal(s.network.packet_loss_pct, 0);
+  assert.equal(s.video.codec, 'video/H264');
+  assert.equal(s.video.encoder_label, '原生硬编（显卡零拷贝）');
+  assert.equal(s.channels.clipboard.mode, 'bidirectional');
+  assert.equal(s.channels.file.mode, 'bidirectional');
+  assert.equal(s.channels.datachannel_state, 'open');
+});
+
+test('forced relay (WHEP + relay443) nulls P2P-only fields and marks channels unavailable', () => {
+  const { ctx } = createHarness();
+  const cur = {
+    mode: 'control',
+    channel: 'relay443',
+    encoder: 'libx264',
+    rttMs: 999, // must be ignored when route is whep
+    capture_ms: 12,
+    encode_ms: 18,
+    actual_fps: 25,
+    fps: 30,
+    bitrate_kbps: 2000,
+    stream_w: 1280,
+    stream_h: 720,
+    p2pDc: null,
+    videoMetrics: {
+      route: 'whep',
+      sample: { lagMs: 45, jitterMs: 9, lossPct: 0.2, decodeFps: 25, renderFps: 25, mbps: 1.8, freezes: 0, freezeMs: 0 },
+    },
+    diagEvents: [],
+  };
+  const s = ctx.remoteBuildDiagSummary(cur);
+  assert.equal(s.route, 'whep');
+  assert.equal(s.channel, 'relay443');
+  assert.match(s.health.summary, /443 中继播放/);
+  assert.equal(s.network.rtt_ms, null);
+  assert.equal(s.video.capture_ms, null);
+  assert.equal(s.video.encode_ms, null);
+  assert.equal(s.video.actual_fps_remote, null);
+  assert.equal(s.channels.datachannel_state, 'unavailable');
+  assert.equal(s.channels.clipboard.ready, false);
+  assert.equal(s.channels.file.ready, false);
+  assert.equal(s.channels.audio.ready, false);
+  assert.ok(s.missing_fields.some((f) => f.includes('rtt_ms')));
+});
+
+test('rate-limited congestion reports honest symptoms, downgrade reason, and watch-mode channel limits', () => {
+  const { ctx } = createHarness();
+  const cur = {
+    mode: 'watch',
+    channel: 'direct',
+    encoder: 'native:hwram:h264',
+    rttMs: 210,
+    fps: 60,
+    bitrate_kbps: 10000,
+    autoQos: false,
+    manualCongested: true,
+    idle: false,
+    tier: 2,
+    p2pDc: { readyState: 'open' },
+    videoMetrics: {
+      route: 'p2p',
+      sample: {
+        lagMs: 185,
+        jitterMs: 36.4,
+        lossPct: 6.5,
+        decodeFps: 18,
+        renderFps: 18,
+        mbps: 1.5,
+        freezes: 2,
+        freezeMs: 640,
+      },
+    },
+    diagEvents: [],
+  };
+  ctx.remoteRecordDiagEvent(cur, 'manual_congested', '手动锁档下网络吃紧（缓冲 185 ms，未自动降档）');
+  const s = ctx.remoteBuildDiagSummary(cur);
+  assert.equal(s.health.level, 'err');
+  assert.equal(s.health.label, '连接偏卡');
+  assert.match(s.health.summary, /缓冲偏高/);
+  assert.match(s.health.summary, /延迟偏高/);
+  assert.match(s.health.summary, /抖动偏大/);
+  assert.match(s.health.summary, /丢包严重/);
+  assert.match(s.health.summary, /频繁卡顿/);
+  assert.equal(s.qos.downgrade_reason, 'manual_congested');
+  assert.equal(s.channels.clipboard.mode, 'receive_only');
+  assert.equal(s.channels.file.mode, 'download_only');
+});
+
+test('counter reset yields null packet loss instead of negative percentage', () => {
+  const { ctx } = createHarness();
+  const m = { rtp: null, render: null, renderBaseline: null };
+  ctx.remoteVideoSample(m, {
+    id: 'v1', ssrc: 1, timestamp: 1000,
+    bytesReceived: 50000, framesDecoded: 50,
+    packetsLost: 20, packetsReceived: 500,
+    jitterBufferDelay: 1, jitterBufferEmittedCount: 50,
+    freezeCount: 0, totalFreezesDuration: 0,
+  }, 1000);
+  const sample = ctx.remoteVideoSample(m, {
+    id: 'v1', ssrc: 1, timestamp: 2000,
+    bytesReceived: 80000, framesDecoded: 80,
+    packetsLost: 5, packetsReceived: 600, // reset in packetsLost
+    jitterBufferDelay: 2, jitterBufferEmittedCount: 80,
+    freezeCount: 0, totalFreezesDuration: 0,
+  }, 2000);
+  assert.equal(sample.lossPct, null);
+  assert.equal(sample.packetsLostDelta, null);
+});
+
+test('exported diagnostic summary strips all tokens, SDP, host identifiers, frames, and clipboard contents', async () => {
+  const { ctx, copied, blobs } = createHarness();
+  const secretCur = {
+    session_id: 'SECRET_SESSION_ID',
+    host: 'SECRET_HOST_NAME',
+    view_user: 'SECRET_VIEW_USER',
+    view_key: 'SECRET_VIEW_KEY',
+    whep_url: 'https://example.invalid/SECRET_WHEP_PATH',
+    token: 'SECRET_BEARER_TOKEN',
+    sdp: 'v=0 SECRET_SDP_DATA',
+    clipboardText: 'SECRET_CLIPBOARD_BODY',
+    lastClipSync: { at: Date.now(), dir: 'in', kind: 'text', len: 21 },
+    mode: 'control',
+    channel: 'direct',
+    encoder: 'native:vram:h264',
+    rttMs: 22,
+    p2pDc: { readyState: 'open' },
+    videoMetrics: { route: 'p2p', sample: { lagMs: 25, jitterMs: 4, lossPct: 0, mbps: 3.2, decodeFps: 30, renderFps: 30 } },
+    diagEvents: [],
+  };
+  vm.runInContext('remote = ' + JSON.stringify(secretCur) + ';', ctx);
+  const summary = ctx.remoteBuildDiagSummary();
+  const raw = JSON.stringify(summary);
+
+  for (const needle of [
+    'SECRET_SESSION_ID',
+    'SECRET_HOST_NAME',
+    'SECRET_VIEW_USER',
+    'SECRET_VIEW_KEY',
+    'SECRET_WHEP_PATH',
+    'SECRET_BEARER_TOKEN',
+    'SECRET_SDP_DATA',
+    'SECRET_CLIPBOARD_BODY',
+    'session_id',
+    'view_user',
+    'view_key',
+    'whep_url',
+  ]) {
+    assert.equal(raw.includes(needle), false, `diagnostic summary leaked ${needle}`);
+  }
+
+  const okCopy = await ctx.remoteCopyDiagSummary();
+  assert.equal(okCopy, true);
+  assert.equal(copied.length, 1);
+  assert.equal(copied[0].includes('SECRET_'), false);
+
+  const okExport = ctx.remoteExportDiagSummary();
+  assert.equal(okExport, true);
+  assert.equal(blobs.length, 1);
+  assert.equal(blobs[0].parts.join('').includes('SECRET_'), false);
+});

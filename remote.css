@@ -150,3 +150,26 @@ border-bottom:1px solid rgba(255,255,255,.1)}
 @media (pointer: coarse){
   #ccModeControlBtn,#ccModeWatchBtn{min-height:42px}
 }
+/* remote-diagnostics */
+#ccDiagSec .diag-summary-box{padding:8px 9px;border-radius:9px;background:rgba(255,255,255,.05);
+border:1px solid rgba(255,255,255,.1);margin-bottom:6px;line-height:1.45}
+#ccDiagSec .diag-summary-text{font-size:11.5px;color:#dce3f2}
+#ccDiagSec .diag-details{margin-top:6px;border:1px solid rgba(255,255,255,.09);
+border-radius:8px;background:rgba(0,0,0,.18);padding:5px 8px}
+#ccDiagSec .diag-details>summary{cursor:pointer;font-size:11px;color:#9aa6be;
+user-select:none;list-style:none;display:flex;align-items:center;justify-content:space-between}
+#ccDiagSec .diag-details>summary::-webkit-details-marker{display:none}
+#ccDiagSec .diag-details>summary::after{content:'展开 ▾';font-size:10px;opacity:.85}
+#ccDiagSec .diag-details[open]>summary::after{content:'收起 ▴'}
+#ccDiagSec .diag-rows{margin-top:6px;display:flex;flex-direction:column;gap:3px;
+font:11px/1.45 ui-monospace,Consolas,monospace;color:#e4eaf6}
+#ccDiagSec .diag-row{display:flex;justify-content:space-between;gap:10px}
+#ccDiagSec .diag-k{color:#9aa6be;flex:0 0 auto}
+#ccDiagSec .diag-v{text-align:right;overflow-wrap:anywhere}
+#ccDiagSec .diag-v.ok{color:#5ee39a}
+#ccDiagSec .diag-v.warn{color:#ffc45e}
+#ccDiagSec .diag-v.err{color:#ff7a72}
+#ccDiagSec .diag-subhead{margin-top:7px;padding-top:5px;border-top:1px solid rgba(255,255,255,.08);
+font-size:10.5px;font-weight:650;color:#aeb8cc}
+#ccDiagSec .diag-events{margin:4px 0 0;padding-left:14px;font-size:10.5px;line-height:1.45;color:#aeb8cc}
+#ccDiagSec .diag-actions{margin-top:6px}
