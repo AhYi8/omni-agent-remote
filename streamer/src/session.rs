@@ -246,11 +246,12 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
     let mut last_frames: u64 = 0;
     let mut repeat_counter: u32 = 0;
     let mut still_polish = StillPolish::new(Instant::now());
-    let mut last_idr_nudge = Instant::now() - Duration::from_secs(1);
+    let mut last_idr_nudge = Instant::now() - Duration::from_secs(5);
     let mut stall_wd = StallWatchdog::new(Instant::now());
     let mut wd_prev_frames: u64 = 0;
     let mut wd_captured_at_emit: u64 = 0;
     let mut last_still_keepalive = Instant::now();
+    let mut rtsp_h264 = rtsp::H264StreamState::default();
 
     loop {
         // Drain control commands without blocking capture.
@@ -304,18 +305,32 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         if !encoder.input_texture() {
                             let (nw, nh) = compute_enc_dims(real_w, real_h, cur_max_width);
                             if nw != w || nh != h {
-                                let nb = base_bitrate(nw as u32, nh as u32).max(1);
-                                let ratio = s.bitrate_kbps as f32 / nb as f32;
-                                if let Ok((new_enc, new_name)) = make_hwram_encoder(nw, nh, ratio) {
-                                    encoder = new_enc;
-                                    encoder_name = new_name;
-                                    w = nw;
-                                    h = nh;
-                                    base = nb;
-                                    scaled_yuv.clear();
-                                    repeat_counter = 0;
-                                    still_polish.reset(Instant::now());
-                                    eprintln!("encoder resized to {w}x{h} ({encoder_name})");
+                                let want_downscale = nw < real_w || nh < real_h;
+                                let mut wgc_ok = wgc.is_some();
+                                if want_downscale && !wgc_ok {
+                                    if let Ok(wc) = wgc::WgcCapturer::new_primary() {
+                                        real_w = wc.width;
+                                        real_h = wc.height;
+                                        wgc = Some(wc);
+                                        capture_mode = "wgc";
+                                        wgc_ok = true;
+                                    }
+                                }
+                                if !want_downscale || wgc_ok {
+                                    let (nw, nh) = compute_enc_dims(real_w, real_h, cur_max_width);
+                                    let nb = base_bitrate(nw as u32, nh as u32).max(1);
+                                    let ratio = s.bitrate_kbps as f32 / nb as f32;
+                                    if let Ok((new_enc, new_name)) = make_hwram_encoder(nw, nh, ratio) {
+                                        encoder = new_enc;
+                                        encoder_name = new_name;
+                                        w = nw;
+                                        h = nh;
+                                        base = nb;
+                                        scaled_yuv.clear();
+                                        repeat_counter = 0;
+                                        still_polish.reset(Instant::now());
+                                        eprintln!("encoder resized to {w}x{h} ({encoder_name}, capture={capture_mode})");
+                                    }
                                 }
                             }
                         }
@@ -381,18 +396,32 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         if !encoder.input_texture() {
                             let (nw, nh) = compute_enc_dims(real_w, real_h, cur_max_width);
                             if nw != w || nh != h {
-                                let nb = base_bitrate(nw as u32, nh as u32).max(1);
-                                let ratio = s.bitrate_kbps as f32 / nb as f32;
-                                if let Ok((new_enc, new_name)) = make_hwram_encoder(nw, nh, ratio) {
-                                    encoder = new_enc;
-                                    encoder_name = new_name;
-                                    w = nw;
-                                    h = nh;
-                                    base = nb;
-                                    scaled_yuv.clear();
-                                    repeat_counter = 0;
-                                    still_polish.reset(Instant::now());
-                                    eprintln!("encoder resized to {w}x{h} ({encoder_name})");
+                                let want_downscale = nw < real_w || nh < real_h;
+                                let mut wgc_ok = wgc.is_some();
+                                if want_downscale && !wgc_ok {
+                                    if let Ok(wc) = wgc::WgcCapturer::new_primary() {
+                                        real_w = wc.width;
+                                        real_h = wc.height;
+                                        wgc = Some(wc);
+                                        capture_mode = "wgc";
+                                        wgc_ok = true;
+                                    }
+                                }
+                                if !want_downscale || wgc_ok {
+                                    let (nw, nh) = compute_enc_dims(real_w, real_h, cur_max_width);
+                                    let nb = base_bitrate(nw as u32, nh as u32).max(1);
+                                    let ratio = s.bitrate_kbps as f32 / nb as f32;
+                                    if let Ok((new_enc, new_name)) = make_hwram_encoder(nw, nh, ratio) {
+                                        encoder = new_enc;
+                                        encoder_name = new_name;
+                                        w = nw;
+                                        h = nh;
+                                        base = nb;
+                                        scaled_yuv.clear();
+                                        repeat_counter = 0;
+                                        still_polish.reset(Instant::now());
+                                        eprintln!("encoder resized to {w}x{h} ({encoder_name}, capture={capture_mode})");
+                                    }
                                 }
                             }
                         }
@@ -468,8 +497,28 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                                 .spawn();
                         }
                         "force_idr" => {
-                            let ratio = qos.state.bitrate_kbps as f32 / base.max(1) as f32;
-                            let _ = encoder.set_quality(ratio);
+                            if force_idr_now(
+                                &mut encoder,
+                                &mut encoder_name,
+                                w,
+                                h,
+                                base,
+                                qos.state.bitrate_kbps,
+                                &scaled_yuv,
+                                &yuv,
+                                &mut publisher,
+                                &p2p,
+                                args,
+                                &start,
+                                &mut next_reconnect,
+                                &mut send_err,
+                                &mut frames,
+                                &mut rtsp_h264,
+                            ) {
+                                last_idr_nudge = Instant::now();
+                                repeat_counter = 0;
+                                still_polish.reset(Instant::now());
+                            }
                         }
                         _ => {}
                     }
@@ -493,12 +542,40 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                 "enabled": false,
             }));
         }
-        // Honor PLI/FIR or viewer-requested keyframe nudge (QSV emits IDR on set_quality).
-        // Cooldown prevents PLI bursts from spamming keyframes and spiking bandwidth.
-        if p2p.take_keyframe_request(last_idr_nudge.elapsed() >= Duration::from_millis(250)) {
+        // Honor initial P2P connect (urgent, 0ms cooldown) and PLI/FIR / force_idr.
+        // AMD AMF (h264_amf) ignores set_quality for keyframe generation and only
+        // emits SPS+PPS on encoder frame #0; rebuilding HwRamEncoder (~125ms) and
+        // immediately re-encoding the cached YUV frame guarantees an instant
+        // [SPS, PPS, IDR] even on a static desktop.
+        let idr_cooldown = if encoder.input_texture() {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(1500)
+        };
+        let urgent_kf = p2p.take_urgent_keyframe();
+        if urgent_kf || p2p.take_keyframe_request(last_idr_nudge.elapsed() >= idr_cooldown) {
             last_idr_nudge = Instant::now();
-            let ratio = qos.state.bitrate_kbps as f32 / base.max(1) as f32;
-            let _ = encoder.set_quality(ratio);
+            if force_idr_now(
+                &mut encoder,
+                &mut encoder_name,
+                w,
+                h,
+                base,
+                qos.state.bitrate_kbps,
+                &scaled_yuv,
+                &yuv,
+                &mut publisher,
+                &p2p,
+                args,
+                &start,
+                &mut next_reconnect,
+                &mut send_err,
+                &mut frames,
+                &mut rtsp_h264,
+            ) {
+                repeat_counter = 0;
+                still_polish.reset(Instant::now());
+            }
         }
 
         let now_ms = start_epoch.elapsed().as_millis() as u64;
@@ -550,7 +627,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         Ok(vf) => {
                             let mut emitted = false;
                             for f in vf.h264s().frames.iter() {
-                                send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &mut next_reconnect, &mut send_err);
+                                send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &mut next_reconnect, &mut send_err, &mut rtsp_h264);
                                 frames += 1;
                                 emitted = true;
                             }
@@ -581,7 +658,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         let ms = start.elapsed().as_millis() as i64;
                         if let Ok(vf) = encoder.encode_to_message(scrap::EncodeInput::YUV(&scaled_yuv), ms) {
                             for f in vf.h264s().frames.iter() {
-                                send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &mut next_reconnect, &mut send_err);
+                                send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &mut next_reconnect, &mut send_err, &mut rtsp_h264);
                                 frames += 1;
                             }
                         }
@@ -669,7 +746,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                             Ok(vf) => {
                                 let mut emitted = false;
                                 for f in vf.h264s().frames.iter() {
-                                    send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &mut next_reconnect, &mut send_err);
+                                    send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &mut next_reconnect, &mut send_err, &mut rtsp_h264);
                                     frames += 1;
                                     emitted = true;
                                 }
@@ -710,7 +787,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         };
                         if let Ok(vf) = encoder.encode_to_message(input, ms) {
                             for f in vf.h264s().frames.iter() {
-                                send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &mut next_reconnect, &mut send_err);
+                                send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &mut next_reconnect, &mut send_err, &mut rtsp_h264);
                                 frames += 1;
                             }
                         }
@@ -1066,7 +1143,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                 };
                 if let Ok(vf) = encoder.encode_to_message(input, ms) {
                     for f in vf.h264s().frames.iter() {
-                        send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &mut next_reconnect, &mut send_err);
+                        send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &mut next_reconnect, &mut send_err, &mut rtsp_h264);
                         frames += 1;
                     }
                 }
@@ -1123,6 +1200,116 @@ fn ensure_connected(
     }
 }
 
+/// Trigger an immediate IDR keyframe (with SPS+PPS) and emit it right away if
+/// a cached frame is available so even a static desktop renders immediately.
+#[allow(clippy::too_many_arguments)]
+fn force_idr_now(
+    encoder: &mut scrap::codec::Encoder,
+    encoder_name: &mut String,
+    w: usize,
+    h: usize,
+    base: u32,
+    bitrate_kbps: u32,
+    scaled_yuv: &[u8],
+    yuv: &[u8],
+    publisher: &mut Option<rtsp::Publisher>,
+    p2p: &p2p::P2pHandle,
+    args: &Args,
+    start: &Instant,
+    next_reconnect: &mut Instant,
+    send_err: &mut u64,
+    frames: &mut u64,
+    rtsp_h264: &mut rtsp::H264StreamState,
+) -> bool {
+    let ratio = bitrate_kbps as f32 / base.max(1) as f32;
+    if !encoder.input_texture() {
+        match make_hwram_encoder(w, h, ratio) {
+            Ok((new_enc, new_name)) => {
+                *encoder = new_enc;
+                *encoder_name = new_name;
+                eprintln!("idr: rebuilt {encoder_name} ({w}x{h}) for immediate keyframe");
+                // Immediately emit frame #0 ([SPS, PPS, IDR]) from cached YUV
+                // if available and compatible with the new encoder's buffer size.
+                let yf = encoder.yuvfmt();
+                let need_bytes = expected_yuv_bytes(&yf, w, h);
+                let cached = if scaled_yuv.len() >= need_bytes && need_bytes > 0 {
+                    Some(scaled_yuv)
+                } else if yuv.len() >= need_bytes && need_bytes > 0 {
+                    Some(yuv)
+                } else {
+                    None
+                };
+                if let Some(buf) = cached {
+                    let ms = start.elapsed().as_millis() as i64;
+                    if let Ok(vf) = encoder.encode_to_message(scrap::EncodeInput::YUV(buf), ms) {
+                        for f in vf.h264s().frames.iter() {
+                            send_resilient(
+                                publisher,
+                                p2p,
+                                args,
+                                &f.data,
+                                f.pts,
+                                next_reconnect,
+                                send_err,
+                                rtsp_h264,
+                            );
+                            *frames += 1;
+                        }
+                    }
+                }
+                return true;
+            }
+            Err(e) => {
+                log::warn!("idr rebuild failed ({e:#}); falling back to set_quality");
+                let _ = encoder.set_quality(ratio);
+                return false;
+            }
+        }
+    }
+    let _ = encoder.set_quality(ratio);
+    let ms = start.elapsed().as_millis() as i64;
+    if let Ok(vf) = encoder.encode_to_message(scrap::EncodeInput::Repeat, ms) {
+        for f in vf.h264s().frames.iter() {
+            send_resilient(
+                publisher,
+                p2p,
+                args,
+                &f.data,
+                f.pts,
+                next_reconnect,
+                send_err,
+                rtsp_h264,
+            );
+            *frames += 1;
+        }
+    }
+    true
+}
+
+fn expected_yuv_bytes(yf: &scrap::EncodeYuvFormat, w: usize, h: usize) -> usize {
+    match yf.pixfmt {
+        scrap::Pixfmt::NV12 => {
+            let ys = yf.stride.first().copied().unwrap_or(w).max(w);
+            let uvs = yf.stride.get(1).copied().unwrap_or(w).max(w);
+            let u_off = if yf.u >= ys * h { yf.u } else { ys * h };
+            u_off + uvs * (h / 2)
+        }
+        scrap::Pixfmt::I420 => {
+            let ys = yf.stride.first().copied().unwrap_or(w).max(w);
+            let us = yf.stride.get(1).copied().unwrap_or(w / 2).max(w / 2);
+            let vs = yf.stride.get(2).copied().unwrap_or(w / 2).max(w / 2);
+            let u_off = if yf.u >= ys * h { yf.u } else { ys * h };
+            let v_off = if yf.v >= u_off + us * (h / 2) {
+                yf.v
+            } else {
+                u_off + us * (h / 2)
+            };
+            v_off + vs * (h / 2)
+        }
+        _ => 0,
+    }
+}
+
 /// Send one frame, surviving transport failures. On error
 /// (e.g. Windows UDP WSAECONNRESET when the server UDP port is
 /// unreachable) DROP the old publisher first and reconnect over
@@ -1131,6 +1318,7 @@ fn ensure_connected(
 /// the new session just claimed (publishing -> EOF after ~1s).
 /// Failures never kill the loop: capture/status keep running
 /// and reconnect retries with backoff until it succeeds.
+#[allow(clippy::too_many_arguments)]
 fn send_resilient(
     publisher: &mut Option<rtsp::Publisher>,
     p2p: &p2p::P2pHandle,
@@ -1139,8 +1327,11 @@ fn send_resilient(
     pts: i64,
     next_reconnect: &mut Instant,
     send_err: &mut u64,
+    rtsp_h264: &mut rtsp::H264StreamState,
 ) {
-    p2p.send_frame(data, (pts.max(0) as u64) * 90);
+    let (prepared, _is_idr) = rtsp_h264.prepare_frame(data);
+    let wire_data = prepared.as_deref().unwrap_or(data);
+    p2p.send_frame(wire_data, (pts.max(0) as u64) * 90);
     // Save ~50% uplink bandwidth while direct WebRTC P2P is active;
     // resume RTSP automatically if P2P disconnects.
     if p2p.is_connected() {
@@ -1148,7 +1339,7 @@ fn send_resilient(
     }
     ensure_connected(publisher, args, p2p, next_reconnect);
     if let Some(pub_) = publisher.as_mut() {
-        if let Err(e) = pub_.send_frame(data, pts) {
+        if let Err(e) = pub_.send_frame(wire_data, pts) {
             *send_err += 1;
             eprintln!("rtsp send failed ({e:#}), dropping session, will reconnect over TCP");
             *publisher = None;

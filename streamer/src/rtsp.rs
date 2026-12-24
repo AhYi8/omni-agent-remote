@@ -91,6 +91,104 @@ pub fn split_nals(data: &[u8]) -> Vec<&[u8]> {
     nals
 }
 
+/// Tracks the latest H.264 SPS (NAL 7) and PPS (NAL 8) across an Annex-B stream
+/// and guarantees every IDR (NAL 5) carries inline SPS+PPS.
+///
+/// AMD AMF (`h264_amf` via hwcodec) only emits SPS+PPS on encoder frame #0,
+/// omitting them on subsequent periodic IDRs (`[AUD, IDR]`). When P2P connects
+/// or RTSP reconnects after frame #0 was discarded, receivers never receive
+/// SPS/PPS and stay permanently black (`non-existing PPS 0 referenced`).
+#[derive(Default, Debug, Clone)]
+pub struct H264StreamState {
+    sps: Option<Vec<u8>>,
+    pps: Option<Vec<u8>>,
+}
+
+impl H264StreamState {
+    /// Sniff SPS/PPS from an Annex-B frame without allocating a rewritten frame.
+    /// Returns `(has_sps, has_pps, has_idr)`.
+    pub fn observe(&mut self, data: &[u8]) -> (bool, bool, bool) {
+        let mut has_sps = false;
+        let mut has_pps = false;
+        let mut has_idr = false;
+        for nal in split_nals(data) {
+            if nal.is_empty() {
+                continue;
+            }
+            match nal[0] & 0x1f {
+                7 => {
+                    self.sps = Some(nal.to_vec());
+                    has_sps = true;
+                }
+                8 => {
+                    self.pps = Some(nal.to_vec());
+                    has_pps = true;
+                }
+                5 => has_idr = true,
+                _ => {}
+            }
+        }
+        (has_sps, has_pps, has_idr)
+    }
+
+    /// Extract `profile_idc` (e.g. `0x64` High, `0x4d` Main, `0x42` Baseline)
+    /// from the most recently observed SPS NAL unit.
+    #[cfg_attr(not(any(test, target_os = "windows", target_os = "macos")), allow(dead_code))]
+    pub fn profile_idc(&self) -> Option<u8> {
+        self.sps.as_ref().and_then(|s| s.get(1).copied())
+    }
+
+    /// Observe SPS/PPS and, if this frame contains an IDR (NAL 5) lacking SPS or PPS,
+    /// return an owned Annex-B frame with cached `[SPS, PPS]` prepended before the
+    /// remaining non-AUD NAL units. Returns `(rewritten, is_idr)`.
+    pub fn prepare_frame(&mut self, data: &[u8]) -> (Option<Vec<u8>>, bool) {
+        let nals = split_nals(data);
+        let mut has_sps = false;
+        let mut has_pps = false;
+        let mut has_idr = false;
+        for nal in &nals {
+            if nal.is_empty() {
+                continue;
+            }
+            match nal[0] & 0x1f {
+                7 => {
+                    self.sps = Some(nal.to_vec());
+                    has_sps = true;
+                }
+                8 => {
+                    self.pps = Some(nal.to_vec());
+                    has_pps = true;
+                }
+                5 => has_idr = true,
+                _ => {}
+            }
+        }
+        if has_idr && (!has_sps || !has_pps) {
+            if let (Some(sps), Some(pps)) = (&self.sps, &self.pps) {
+                let mut out = Vec::with_capacity(data.len() + sps.len() + pps.len() + 16);
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(sps);
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(pps);
+                for nal in nals {
+                    if nal.is_empty() {
+                        continue;
+                    }
+                    let t = nal[0] & 0x1f;
+                    // Skip redundant SPS/PPS (already prepended) and AUD (NAL 9).
+                    if t == 7 || t == 8 || t == 9 {
+                        continue;
+                    }
+                    out.extend_from_slice(&[0, 0, 0, 1]);
+                    out.extend_from_slice(nal);
+                }
+                return (Some(out), true);
+            }
+        }
+        (None, has_idr)
+    }
+}
+
 fn md5_hex(s: &str) -> String {
     format!("{:x}", md5::compute(s.as_bytes()))
 }
@@ -427,15 +525,36 @@ impl Publisher {
     pub fn send_frame(&mut self, data: &[u8], pts_ms: i64) -> Result<()> {
         let nals = split_nals(data);
         let ts = ((pts_ms.max(0) as u64) * 90) as u32;
-        let total = nals.len();
-        for (i, nal) in nals.iter().enumerate() {
+        let mut has_sps = false;
+        let mut has_pps = false;
+        let mut has_idr = false;
+        for nal in &nals {
             if nal.is_empty() {
                 continue;
             }
             match nal[0] & 0x1f {
-                7 => self.sps = Some(nal.to_vec()),
-                8 => self.pps = Some(nal.to_vec()),
+                7 => {
+                    self.sps = Some(nal.to_vec());
+                    has_sps = true;
+                }
+                8 => {
+                    self.pps = Some(nal.to_vec());
+                    has_pps = true;
+                }
+                5 => has_idr = true,
                 _ => {}
+            }
+        }
+        if has_idr && (!has_sps || !has_pps) {
+            if let (Some(sps), Some(pps)) = (self.sps.clone(), self.pps.clone()) {
+                self.send_nal(&sps, ts, false)?;
+                self.send_nal(&pps, ts, false)?;
+            }
+        }
+        let total = nals.len();
+        for (i, nal) in nals.iter().enumerate() {
+            if nal.is_empty() {
+                continue;
             }
             let marker = i + 1 == total;
             self.send_nal(nal, ts, marker)?;
@@ -626,5 +745,49 @@ mod tests {
         let h2 = st.header(&url, "SETUP", "rtsp://127.0.0.1:8554/desktop-1/trackID=0", 3);
         assert!(h2.contains("nc=00000002"));
         assert_ne!(h1, h2);
+    }
+
+    #[test]
+    fn h264_stream_state_injects_cached_sps_pps_into_bare_idr() {
+        let mut st = H264StreamState::default();
+        // Encoder frame #0: AUD(9), SPS(7, High profile 0x64), PPS(8), IDR(5).
+        let frame0 = [
+            0, 0, 0, 1, 0x09, 0x10,
+            0, 0, 0, 1, 0x67, 0x64, 0x04, 0x32, 0xaa,
+            0, 0, 0, 1, 0x68, 0xee, 0x3c,
+            0, 0, 0, 1, 0x65, 0x88, 0x84,
+        ];
+        // Observed before peer connects (frame0 itself not sent).
+        let (has_sps, has_pps, has_idr) = st.observe(&frame0);
+        assert!(has_sps && has_pps && has_idr);
+        assert_eq!(st.profile_idc(), Some(0x64));
+
+        // Regular P-frame passes through untouched.
+        let p_frame = [0, 0, 0, 1, 0x09, 0x30, 0, 0, 0, 1, 0x41, 0x9a, 0x01];
+        let (rewritten, is_idr) = st.prepare_frame(&p_frame);
+        assert!(rewritten.is_none());
+        assert!(!is_idr);
+
+        // AMF periodic frame #90: [AUD(9), IDR(5)] with NO SPS/PPS.
+        let bare_idr = [0, 0, 0, 1, 0x09, 0x10, 0, 0, 0, 1, 0x65, 0x99, 0x77];
+        let (rewritten, is_idr) = st.prepare_frame(&bare_idr);
+        assert!(is_idr);
+        let out = rewritten.expect("bare IDR must get cached SPS+PPS prepended");
+        let out_nals = split_nals(&out);
+        assert_eq!(out_nals.len(), 3);
+        assert_eq!(out_nals[0], &[0x67, 0x64, 0x04, 0x32, 0xaa]);
+        assert_eq!(out_nals[1], &[0x68, 0xee, 0x3c]);
+        assert_eq!(out_nals[2], &[0x65, 0x99, 0x77]);
+
+        // Self-contained IDR updates cached SPS/PPS and passes through without extra copy.
+        let new_frame0 = [
+            0, 0, 0, 1, 0x67, 0x4d, 0x00, 0x28,
+            0, 0, 0, 1, 0x68, 0xce, 0x06,
+            0, 0, 0, 1, 0x65, 0x11,
+        ];
+        let (rewritten2, is_idr2) = st.prepare_frame(&new_frame0);
+        assert!(rewritten2.is_none());
+        assert!(is_idr2);
+        assert_eq!(st.profile_idc(), Some(0x4d));
     }
 }
