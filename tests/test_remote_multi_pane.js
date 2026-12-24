@@ -1160,6 +1160,153 @@ async function main() {
     }
   }
 
+
+  // 20. Integration: real gateway 409 bodies through the REAL admin
+  //     api() error shape. The gateway error text is human Chinese
+  //     without the code; code/existing_*/session_limit are separate
+  //     fields. admin api() must attach them to the thrown error
+  //     (message unchanged) or paneStartConflictInfo sees null and
+  //     focus/orphan/limit/host-restore never trigger in production.
+  {
+    const adminHtml = fs.readFileSync(
+      path.join(__dirname, '..', 'admin.html'), 'utf8');
+    const apiMatch = adminHtml.match(
+      /async function api\(path, body\)\{[\s\S]*?\n\}\nfunction showLogin/);
+    assert.ok(apiMatch, 'admin api() extracted from admin.html');
+    const apiSrc = apiMatch[0].replace(/\nfunction showLogin$/, '');
+    const makeAdminApi = fetchImpl => new Function(
+      'fetch', 'csrf', 'showLogin',
+      apiSrc + '\nreturn api;')(fetchImpl, 'csrf-test', () => {});
+    // Real gateway 409 bodies (gateway_http_admin.py remote/start).
+    const conflictBody = existingPaneId => ({
+      error: '设备「lenovo」已在另一个分屏中打开，同一台设备只能开' +
+        '一个分屏；请先关闭那个分屏，或直接在原分屏里操作。',
+      code: 'device_conflict', host: 'lenovo', device: 'lenovo',
+      existing_session_id: 'sid-orig',
+      existing_pane_id: existingPaneId,
+    });
+    const limitBody = {
+      error: '同时打开的远程分屏已达上限 16 个，请先关闭不用的分屏。',
+      code: 'session_limit', host: 'lenovo', device: 'lenovo',
+      active_sessions: 16, session_limit: 16,
+    };
+    const fetch409 = (body, sent) => async (url, opts) => {
+      if (sent) sent.push([url, opts]);
+      return {status: 409, ok: false, json: async () => body};
+    };
+
+    // 20a. api() itself: message unchanged, fields attached.
+    {
+      const body = conflictBody('pane-1');
+      const api = makeAdminApi(fetch409(body));
+      const err = await api('/admin/api/remote/start',
+        {host: 'lenovo', mode: 'control', pane_id: 'pane-2'})
+        .then(() => null, e => e);
+      assert.ok(err instanceof Error, 'admin api() still throws Error');
+      assert.equal(err.message, body.error,
+        'error.message unchanged for existing callers');
+      assert.equal(err.status, 409, 'status attached');
+      assert.equal(err.code, 'device_conflict', 'code attached');
+      assert.equal(err.existing_pane_id, 'pane-1',
+        'existing_pane_id attached');
+      assert.equal(err.existing_session_id, 'sid-orig',
+        'existing_session_id attached');
+      assert.deepEqual(err.data, body, 'parsed body attached as data');
+      const limitErr = await makeAdminApi(fetch409(limitBody))(
+        '/admin/api/remote/start', {host: 'lenovo'})
+        .then(() => null, e => e);
+      assert.equal(limitErr.code, 'session_limit');
+      assert.equal(limitErr.session_limit, 16, 'session_limit attached');
+      assert.equal(limitErr.message, limitBody.error);
+    }
+
+    // 20b. device_conflict through admin api(): original pane focused,
+    //      no session created, host intent/selector restored.
+    {
+      const h = makeHarness();
+      const sent = [];
+      const toasts = [];
+      const manager = h.ctx.createRemotePaneManager();
+      const orig = h.ctx.createRemotePane({id: 'pane-1',
+        root: makeRoot('').root, focused: true});
+      const rNew = makeRoot('');
+      const pNew = h.ctx.createRemotePane({id: 'pane-2', root: rNew.root,
+        focused: false, toast: m => toasts.push(m),
+        api: makeAdminApi(fetch409(conflictBody(orig.getPaneId()), sent))});
+      manager.add(orig);
+      manager.add(pNew);
+      manager.focus('pane-2');
+      const result = await pNew.connect('lenovo');
+      assert.equal(result.ok, false, 'conflict connect reports failure');
+      assert.equal(result.code, 'device_conflict',
+        'real 409 body parsed through admin api() shape');
+      assert.equal(result.existing_pane_id, 'pane-1');
+      assert.equal(result.focusedExisting, true, 'original pane located');
+      assert.equal(manager.focused().id, 'pane-1',
+        'focus moved to the original pane');
+      assert.equal(pNew.remote, null, 'conflicting pane created no session');
+      assert.equal(pNew.getHost(), '', 'host intent restored after 409');
+      assert.equal(rNew.els.remoteHost.value, '',
+        'host selector restored after 409');
+      assert.ok(toasts.some(m => m.includes('已为你切到原窗格')),
+        'focus toast shown: ' + toasts.join(' | '));
+      const startBody = JSON.parse(sent[0][1].body);
+      assert.equal(startBody.pane_id, 'pane-2',
+        'start carried this cell pane_id');
+      assert.ok(!('replace' in startBody), 'never auto-replaces');
+    }
+
+    // 20c. Orphan device_conflict: plain-language prompt, previous
+    //      host intent/selector restored.
+    {
+      const h = makeHarness();
+      const toasts = [];
+      const r = makeRoot('macbook');
+      const pane = h.ctx.createRemotePane({id: 'pane-3', root: r.root,
+        host: 'macbook', focused: true, toast: m => toasts.push(m),
+        api: makeAdminApi(fetch409(conflictBody('ghost-9')))});
+      const result = await pane.connect('lenovo');
+      assert.equal(result.code, 'device_conflict');
+      assert.equal(result.existing_pane_id, 'ghost-9');
+      assert.equal(result.focusedExisting, false,
+        'orphan existing pane cannot be focused locally');
+      assert.equal(pane.remote, null, 'orphan conflict creates no session');
+      assert.equal(pane.getHost(), 'macbook',
+        'previous host intent restored after orphan 409');
+      assert.equal(r.els.remoteHost.value, 'macbook',
+        'previous selector restored after orphan 409');
+      assert.ok(toasts.some(m => m.includes('已在另一个窗格打开')),
+        'orphan toast shown: ' + toasts.join(' | '));
+      assert.ok(r.els.remoteInfo.textContent.includes('已被另一个窗格占用'),
+        'orphan status explains the occupying pane: ' +
+        r.els.remoteInfo.textContent);
+    }
+
+    // 20d. session_limit through admin api(): limit prompt, host restored.
+    {
+      const h = makeHarness();
+      const toasts = [];
+      const r = makeRoot('macbook');
+      const pane = h.ctx.createRemotePane({id: 'pane-4', root: r.root,
+        host: 'macbook', focused: true, toast: m => toasts.push(m),
+        api: makeAdminApi(fetch409(limitBody))});
+      const result = await pane.connect('lenovo');
+      assert.equal(result.ok, false);
+      assert.equal(result.code, 'session_limit',
+        'real session_limit body parsed through admin api() shape');
+      assert.equal(Number(result.session_limit), 16);
+      assert.ok(toasts.some(m => m.includes('16') && m.includes('上限')),
+        'session_limit toast mentions the limit: ' + toasts.join(' | '));
+      assert.ok(r.els.remoteInfo.textContent.includes('16'),
+        'session_limit status mentions the limit');
+      assert.equal(pane.remote, null, 'session_limit creates no session');
+      assert.equal(pane.getHost(), 'macbook',
+        'previous host intent restored after session_limit');
+      assert.equal(r.els.remoteHost.value, 'macbook',
+        'previous selector restored after session_limit');
+    }
+  }
+
   console.log('test_remote_multi_pane: all checks passed');
 }
 

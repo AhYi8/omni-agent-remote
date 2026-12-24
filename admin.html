@@ -785,7 +785,23 @@ async function api(path, body){
   const r = await fetch(path, opt);
   const data = await r.json().catch(()=>({}));
   if(r.status===401 && path!=='/admin/api/login'){ showLogin(); }
-  if(!r.ok) throw new Error(data.error || ('HTTP '+r.status));
+  if(!r.ok){
+    // Keep error.message exactly as before for existing callers, but
+    // attach the parsed body: gateway 409s carry code/existing_*/
+    // session_limit as separate fields next to the human-readable
+    // error text, and remote.js needs them to focus the original
+    // pane / prompt the session limit instead of a generic failure.
+    const err = new Error(data.error || ('HTTP '+r.status));
+    err.status = r.status;
+    err.data = data;
+    if(data && typeof data === 'object'){
+      for(const k of ['code','host','device','existing_session_id',
+          'existing_pane_id','session_limit','active_sessions']){
+        if(data[k] !== undefined) err[k] = data[k];
+      }
+    }
+    throw err;
+  }
   return data;
 }
 function showLogin(){ $('app').classList.add('hidden'); $('login').classList.remove('hidden'); }

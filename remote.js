@@ -25,8 +25,16 @@
 //         reopening replaces its own old session, another pane's device
 //         yields 409 device_conflict). Defaults to a stable mapping of
 //         options.id (see remoteStablePaneId); the default pane is
-//         'default'. Reconnect/reopen of the same cell must reuse it, or
-//         an orphaned session from a crashed tab blocks the new start.
+//         'pane-0' (the layout layer's first cell). Reconnect/reopen
+//         of the same cell must reuse it, or an orphaned session from
+//         a crashed tab blocks the new start.
+//         INTEGRATION PREREQUISITE: the layout layer must give the
+//         same cell the same id across reconnect, page refresh and
+//         reopen (persist the layout; never mint a random id per
+//         mount). pane_id is derived from that id, so an unstable
+//         layout id makes the gateway see a different pane: the
+//         cell's own orphaned session then blocks it with
+//         device_conflict instead of being replaced.
 //   onDeviceConflict(existingPaneId, detail) -> bool: standalone hook for
 //         a 409 device_conflict; return true if the original pane was
 //         located/focused. The manager installs its own focuser (by
@@ -96,9 +104,10 @@ function paneFocusConflictPane(existingPaneId, detail){
   try{ return !!fn(existingPaneId, detail || {}); }catch(_){ return false; }
 }
 // Parse a gateway 409 from whatever shape the api layer threw: an error
-// object carrying code/existing_* fields (injected api), a JSON body in
-// the message, or the legacy admin api() which throws Error(data.error)
-// and may only leave the code text in the message. Returns
+// object carrying code/existing_* fields (admin api() attaches the
+// parsed body as err.data plus err.code/existing_*/session_limit; an
+// injected api may do the same), or a JSON body in the message.
+// Returns
 // {code, existing_session_id, existing_pane_id, session_limit} or null.
 function paneStartConflictInfo(e){
   const msg = String((e && e.message) || e || '');
