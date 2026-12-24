@@ -60,6 +60,41 @@ impl StillPolish {
     }
 }
 
+/// Frame-stall watchdog (shared logic, unit-tested off Windows).
+/// Static screens legitimately emit nothing (DXGI/WGC report no new
+/// frame, polish passes exhaust), so silence alone is not a stall:
+/// only escalate when the viewer is connected AND (input arrived
+/// recently OR capture keeps producing frames the encoder swallows).
+/// Stage 1: repeat last frame + IDR nudge. Stage 2: rebuild encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StallAction { None, Nudge, Rebuild }
+
+#[derive(Debug, Clone)]
+pub struct StallWatchdog {
+    last_emit: Instant,
+    nudged_at: Option<Instant>,
+    rebuilds: u32,
+}
+impl StallWatchdog {
+    pub fn new(now: Instant) -> Self { Self { last_emit: now, nudged_at: None, rebuilds: 0 } }
+    pub fn on_emit(&mut self, now: Instant) { self.last_emit = now; self.nudged_at = None; self.rebuilds = 0; }
+    pub fn reset(&mut self, now: Instant) { self.last_emit = now; self.nudged_at = None; }
+    pub fn check(&mut self, now: Instant, connected: bool, expect_motion: bool) -> StallAction {
+        if !connected || !expect_motion { return StallAction::None; }
+        let silent = now.saturating_duration_since(self.last_emit);
+        if silent < Duration::from_secs(3) { return StallAction::None; }
+        match self.nudged_at {
+            None => { self.nudged_at = Some(now); StallAction::Nudge }
+            Some(t) if now.saturating_duration_since(t) >= Duration::from_secs(4)
+                && self.rebuilds < 3 => {
+                self.rebuilds += 1; self.nudged_at = Some(now);
+                self.last_emit = now; StallAction::Rebuild
+            }
+            _ => StallAction::None,
+        }
+    }
+}
+
 #[inline(always)]
 fn rgb_to_y(r: i32, g: i32, b: i32) -> u8 {
     (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8
@@ -539,5 +574,22 @@ mod tests {
         assert_eq!(sample_frame_hash(&a), sample_frame_hash(&b));
         a[2048] = 42;
         assert_ne!(sample_frame_hash(&a), sample_frame_hash(&b));
+    }
+
+    #[test]
+    fn stall_watchdog_escalates_only_when_motion_expected() {
+        let t0 = Instant::now();
+        let mut wd = StallWatchdog::new(t0);
+        // static screen, no input: silence is normal, never escalate
+        assert_eq!(wd.check(t0 + Duration::from_secs(60), true, false), StallAction::None);
+        // disconnected: never escalate
+        assert_eq!(wd.check(t0 + Duration::from_secs(60), false, true), StallAction::None);
+        // input recent but no frames for 3s: nudge, then rebuild after 4s more
+        assert_eq!(wd.check(t0 + Duration::from_secs(3), true, true), StallAction::Nudge);
+        assert_eq!(wd.check(t0 + Duration::from_secs(5), true, true), StallAction::None);
+        assert_eq!(wd.check(t0 + Duration::from_secs(7), true, true), StallAction::Rebuild);
+        // emit clears escalation
+        wd.on_emit(t0 + Duration::from_secs(8));
+        assert_eq!(wd.check(t0 + Duration::from_secs(9), true, true), StallAction::None);
     }
 }

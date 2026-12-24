@@ -360,3 +360,9 @@ test('exported diagnostic summary strips all tokens, SDP, host identifiers, fram
   assert.equal(blobs.length, 1);
   assert.equal(blobs[0].parts.join('').includes('SECRET_'), false);
 });
+
+test('HUD labels static screen instead of alarming 0fps', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'remote.js'), 'utf8');
+  assert.match(src, /stillScreen = m\?\.route === 'p2p' && remote\.idle/);
+  assert.match(src, /stillScreen \? '静止'/);
+});

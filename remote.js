@@ -1813,9 +1813,15 @@ function remoteHudUpdate(){
     : '';
   const shortChan = m?.route === 'p2p' ? 'P2P' :
     (m?.route === 'whep' ? '中继' : '等待');
-  const shortFps = Number.isFinite(sample?.renderFps) ? format(sample.renderFps, 0)+'fps' :
+  // Static screens legitimately emit ~0 fps (streamer stops sending
+  // unchanged frames); label that 静止 instead of alarming 0fps.
+  // 0fps without idle means frames stopped while motion was expected.
+  const stillScreen = m?.route === 'p2p' && remote.idle &&
+    !(sample?.renderFps > 0.5);
+  const shortFps = stillScreen ? '静止' :
+    (Number.isFinite(sample?.renderFps) ? format(sample.renderFps, 0)+'fps' :
     (Number.isFinite(sample?.decodeFps) ? format(sample.decodeFps, 0)+'fps' :
-    (Number.isFinite(target.fps) ? format(target.fps, 0)+'fps' : '--'));
+    (Number.isFinite(target.fps) ? format(target.fps, 0)+'fps' : '--')));
   const shortRtt = m?.route === 'p2p' && Number.isFinite(remote.rttMs)
     ? ' · '+format(remote.rttMs, 0)+'ms' : '';
   hud.innerHTML =

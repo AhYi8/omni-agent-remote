@@ -7,7 +7,7 @@ use crate::capture::{
 };
 use crate::control::{status, Command};
 use crate::input::InputEvent;
-use crate::scale::{compute_enc_dims, sample_frame_hash, scale_i420, scale_nv12, StillPolish};
+use crate::scale::{compute_enc_dims, sample_frame_hash, scale_i420, scale_nv12, StallAction, StallWatchdog, StillPolish};
 use crate::win_display;
 use crate::win_logic::{self, DisplayBlockKind};
 use crate::permission::{filter_input_events, Mode, Permission};
@@ -226,6 +226,10 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
     let mut repeat_counter: u32 = 0;
     let mut still_polish = StillPolish::new(Instant::now());
     let mut last_idr_nudge = Instant::now() - Duration::from_secs(1);
+    let mut stall_wd = StallWatchdog::new(Instant::now());
+    let mut wd_prev_frames: u64 = 0;
+    let mut wd_captured_at_emit: u64 = 0;
+    let mut last_still_keepalive = Instant::now();
 
     loop {
         // Drain control commands without blocking capture.
@@ -595,6 +599,11 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     captured += 1;
                     capture_ms_total += t0.elapsed().as_millis() as u64;
                     if frame.valid() {
+                        // DXGI only returns changed frames; without this
+                        // idle_throttled stuck on (last_frame_change was
+                        // only updated in the WGC branch) and capped the
+                        // session at 2fps whenever no input was recent.
+                        last_frame_change = Instant::now();
                         rebuilds_without_frame = 0;
                         repeat_counter = 0;
                         let ms = start.elapsed().as_millis() as i64;
@@ -985,6 +994,62 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                 } else { 0 },
                 "bitrate_kbps": qos.state.bitrate_kbps,
             }));
+        }
+        // Frame-stall watchdog + still keepalive. Static screens emit
+        // nothing by design; escalate only when motion is expected
+        // (recent input, or capture produces frames encoder swallows).
+        if frames != wd_prev_frames {
+            wd_prev_frames = frames;
+            wd_captured_at_emit = captured;
+            stall_wd.on_emit(Instant::now());
+        } else {
+            let expect_motion = input_recent || captured > wd_captured_at_emit;
+            let action = stall_wd.check(Instant::now(), p2p.is_connected(), expect_motion);
+            let keepalive = idle_throttled
+                && last_still_keepalive.elapsed() >= Duration::from_secs(2)
+                && (!scaled_yuv.is_empty() || !yuv.is_empty() || encoder.input_texture());
+            if action == StallAction::Rebuild {
+                eprintln!("stall watchdog: no emitted frame despite motion; rebuilding encoder ({encoder_name})");
+                let ratio = qos.state.bitrate_kbps as f32 / base.max(1) as f32;
+                if wgc.is_some() || use_gdi {
+                    if let Ok((enc, name)) = make_hwram_encoder(w, h, ratio) {
+                        encoder = enc; encoder_name = name;
+                        repeat_counter = 0; still_polish.reset(Instant::now());
+                    }
+                } else if let Ok((c, enc, name, _dn, rw, rh, nw, nh, nb)) =
+                    build_capture(args, None, use_gdi)
+                {
+                    capturer = c; encoder = enc; encoder_name = name;
+                    real_w = rw; real_h = rh; w = nw; h = nh; base = nb;
+                    yuv.clear(); scaled_yuv.clear(); mid.clear();
+                    repeat_counter = 0; still_polish.reset(Instant::now());
+                }
+                p2p.send_dc_json(serde_json::json!({
+                    "type": "notice", "code": "stall_recovered",
+                    "message": "画面卡住，已自动恢复",
+                }).to_string());
+            } else if action == StallAction::Nudge || keepalive {
+                if action == StallAction::Nudge {
+                    eprintln!("stall watchdog: nudging encoder (repeat + IDR)");
+                    let ratio = qos.state.bitrate_kbps as f32 / base.max(1) as f32;
+                    let _ = encoder.set_quality(ratio);
+                }
+                last_still_keepalive = Instant::now();
+                let ms = start.elapsed().as_millis() as i64;
+                let input = if !scaled_yuv.is_empty() && !encoder.input_texture() {
+                    scrap::EncodeInput::YUV(&scaled_yuv)
+                } else if yuv.is_empty() || encoder.input_texture() {
+                    scrap::EncodeInput::Repeat
+                } else {
+                    scrap::EncodeInput::YUV(&yuv)
+                };
+                if let Ok(vf) = encoder.encode_to_message(input, ms) {
+                    for f in vf.h264s().frames.iter() {
+                        send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &mut next_reconnect, &mut send_err);
+                        frames += 1;
+                    }
+                }
+            }
         }
         let spent = t0.elapsed();
         if spent < frame_deadline {
