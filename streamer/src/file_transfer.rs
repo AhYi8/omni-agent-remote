@@ -273,6 +273,8 @@ pub struct ActiveUpload {
     hasher: Option<Sha256>,
     last_activity: Instant,
     committed: bool,
+    #[cfg(test)]
+    test_write_failure: Option<(usize, i32)>,
 }
 
 impl ActiveUpload {
@@ -333,6 +335,8 @@ impl ActiveUpload {
             hasher: expected_sha.map(|_| Sha256::new()),
             last_activity: Instant::now(),
             committed: false,
+            #[cfg(test)]
+            test_write_failure: None,
         })
     }
 
@@ -355,6 +359,19 @@ impl ActiveUpload {
             .file
             .as_mut()
             .ok_or_else(|| "上传文件已关闭".to_string())?;
+        #[cfg(test)]
+        if let Some((partial_bytes, error_code)) = self.test_write_failure.take() {
+            // 模拟已写入部分分片后磁盘写满：真实路径会由 write_all 返回同样错误并保留半成品待清理。
+            let partial = partial_bytes.min(bytes.len());
+            if partial > 0 {
+                file.write_all(&bytes[..partial])
+                    .map_err(|e| io_error_message("写入文件", e))?;
+            }
+            return Err(io_error_message(
+                "写入文件",
+                io::Error::from_raw_os_error(error_code),
+            ));
+        }
         file.write_all(&bytes)
             .map_err(|e| io_error_message("写入文件", e))?;
         self.written = next_written;
@@ -659,6 +676,16 @@ mod tests {
     fn size_and_hash_failures_clean_partial_file() {
         let dir = test_dir("verify");
 
+        let err = match ActiveUpload::start_in(&dir, 0, "too-large.bin", MAX_FILE_BYTES + 1, None) {
+            Err(e) => e,
+            Ok(up) => {
+                drop(up);
+                panic!("超过上限的文件不应启动上传");
+            }
+        };
+        assert!(err.contains("文件过大"), "{err}");
+        assert!(file_names(&dir).is_empty());
+
         let mut short = ActiveUpload::start_in(&dir, 1, "short.bin", 4, None).unwrap();
         short.write_b64(&b64(b"abc")).unwrap();
         let err = short.finish().unwrap_err();
@@ -686,6 +713,18 @@ mod tests {
                 panic!("非法哈希格式不应启动上传");
             }
         };
+        assert!(err.contains("哈希格式不正确"), "{err}");
+        assert!(file_names(&dir).is_empty());
+
+        let invalid_hex = "g".repeat(64);
+        let err =
+            match ActiveUpload::start_in(&dir, 4, "bad-hex.bin", 3, Some(&invalid_hex)) {
+                Err(e) => e,
+                Ok(up) => {
+                    drop(up);
+                    panic!("非法十六进制哈希不应启动上传");
+                }
+            };
         assert!(err.contains("哈希格式不正确"), "{err}");
         assert!(file_names(&dir).is_empty());
 
@@ -762,5 +801,22 @@ mod tests {
         assert!(is_conflict_error(&io::Error::from_raw_os_error(80)));
         assert!(is_conflict_error(&io::Error::from_raw_os_error(183)));
         assert!(!is_conflict_error(&io::Error::from_raw_os_error(112)));
+    }
+
+    #[test]
+    fn disk_full_after_partial_write_cleans_temp_file_and_keeps_final_absent() {
+        let dir = test_dir("disk_full");
+        let mut up = ActiveUpload::start_in(&dir, 6, "full.bin", 8, None).unwrap();
+        let temp = up.temp_path.clone();
+        // 模拟底层已落盘 3 字节后返回 Windows ERROR_DISK_FULL(112)。
+        up.test_write_failure = Some((3, 112));
+        let err = up.write_b64(&b64(b"abcdefgh")).unwrap_err();
+        assert!(err.contains("磁盘空间不足"), "{err}");
+        assert!(temp.exists(), "失败瞬间临时文件应仍存在，由析构负责清理");
+        drop(up);
+        assert!(!temp.exists(), "磁盘写满失败后应清理临时文件");
+        assert!(!dir.join("full.bin").exists());
+        assert!(file_names(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

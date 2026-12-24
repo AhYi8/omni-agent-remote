@@ -962,4 +962,68 @@ mod tests {
         handle.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn file_worker_chunk_failure_cleans_partial_and_reports_error() {
+        let dir = test_dir("chunk_error");
+        let (out_tx, out_rx) = mpsc::sync_channel(32);
+        let (tx, handle) =
+            spawn_file_worker_with(out_tx, Duration::from_secs(5), Some(dir.clone()));
+        tx.send(FileJob::UpStart {
+            id: 11,
+            name: "broken.bin".into(),
+            size: 4,
+            sha256: None,
+        })
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(2), || partial_count(&dir) == 1));
+        tx.send(FileJob::UpChunk {
+            id: 11,
+            data: "%%% not-base64 %%%".into(),
+        })
+        .unwrap();
+
+        let msg = recv_json(&out_rx, Duration::from_secs(2)).expect("应收到分片失败回执");
+        assert_eq!(msg["type"], "file_up_err");
+        assert_eq!(msg["id"], 11);
+        assert!(msg["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("base64 解码失败"));
+        assert!(wait_until(Duration::from_secs(2), || partial_count(&dir) == 0));
+        assert!(!dir.join("broken.bin").exists());
+
+        drop(tx);
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_worker_sender_disconnect_cleans_active_partial() {
+        let dir = test_dir("sender_disconnect");
+        let (out_tx, _out_rx) = mpsc::sync_channel(32);
+        let (tx, handle) =
+            spawn_file_worker_with(out_tx, Duration::from_secs(5), Some(dir.clone()));
+        tx.send(FileJob::UpStart {
+            id: 12,
+            name: "dropped.bin".into(),
+            size: 4,
+            sha256: None,
+        })
+        .unwrap();
+        let payload = base64::engine::general_purpose::STANDARD.encode(b"ab");
+        tx.send(FileJob::UpChunk {
+            id: 12,
+            data: payload,
+        })
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(2), || partial_count(&dir) == 1));
+
+        // 模拟 P2P/worker 通道断开：接收端析构必须清理尚未完成的临时文件。
+        drop(tx);
+        handle.join().unwrap();
+        assert_eq!(partial_count(&dir), 0);
+        assert!(!dir.join("dropped.bin").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
