@@ -45,49 +45,32 @@ if url:
     pathlib.Path("/app/vendor/ffmpeg-version.txt").write_text(ver or "pinned")
 PYEOF
 # Optional native streamer.exe (built by build-streamer.yml from
-# streamer/; scrap/hwcodec reused from RustDesk). Supply a pinned
-# release asset at image build; without it clients use ffmpeg.
-ARG STREAMER_EXE_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-v0.2.0/streamer-0.2.0.exe"
-ARG STREAMER_EXE_SHA256="5600d0bb2f314301f189559c6ac43f43437b9639ee00393e3714b9b7f6115d54"
-ARG STREAMER_VERSION="0.2.0"
-ENV STREAMER_EXE_URL=$STREAMER_EXE_URL STREAMER_EXE_SHA256=$STREAMER_EXE_SHA256 STREAMER_VERSION=$STREAMER_VERSION
+# streamer/; scrap/hwcodec reused from RustDesk). It also contains the
+# SYSTEM lock-screen mode; the pinned Ed25519 signature protects its
+# self-update. Without a URL clients use ffmpeg and skip lock-screen mode.
+ARG STREAMER_EXE_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-v0.2.3/streamer-0.2.3.exe"
+ARG STREAMER_EXE_SHA256="62d4105a9bd72306cbcef68c790a98044cf6cadd3286544ba891ab0de8fb4a4d"
+ARG STREAMER_VERSION="0.2.3"
+ARG STREAMER_EXE_SIGNATURE="yfLtAb1U5fX3YIh/0GKP/2Umblp1P7hrGJLic9juzD5xaXcPKmqwfyLsbXVFb/6FCkgwIAJDz9BX7QpK13tbDg=="
+ARG STREAMER_EXE_PUBLIC_KEY="z98zfAaGh/ZBJDuQenwr1G87hIdiGynuR4h7/40GpE8="
+ENV STREAMER_EXE_URL=$STREAMER_EXE_URL STREAMER_EXE_SHA256=$STREAMER_EXE_SHA256 \
+    STREAMER_VERSION=$STREAMER_VERSION STREAMER_EXE_SIGNATURE=$STREAMER_EXE_SIGNATURE \
+    STREAMER_EXE_PUBLIC_KEY=$STREAMER_EXE_PUBLIC_KEY
 RUN python3 - <<'PYEOF'
 import hashlib, os, pathlib, urllib.request
 url = os.environ.get("STREAMER_EXE_URL", "")
-sha = os.environ.get("STREAMER_EXE_SHA256", "")
-ver = os.environ.get("STREAMER_VERSION", "")
+sha = os.environ.get("STREAMER_EXE_SHA256", "").strip()
+ver = os.environ.get("STREAMER_VERSION", "").strip()
+pub = os.environ.get("STREAMER_EXE_PUBLIC_KEY", "").strip()
+sig = os.environ.get("STREAMER_EXE_SIGNATURE", "").strip()
 if url:
+    assert ver and sha and sig and pub, "streamer version/sha/signature/public_key must all be pinned"
     data = urllib.request.urlopen(url, timeout=600).read()
-    assert sha and hashlib.sha256(data).hexdigest() == sha, "streamer sha mismatch"
+    assert hashlib.sha256(data).hexdigest() == sha, "streamer sha mismatch"
     pathlib.Path("/app/vendor/streamer.exe").write_bytes(data)
-    pathlib.Path("/app/vendor/streamer-version.txt").write_text(ver or "pinned")
-PYEOF
-# Privileged Windows lock-screen helper. Pinned by SHA and optional Ed25519
-# metadata signature; empty URL keeps existing deployments buildable.
-ARG SECURE_HELPER_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-v0.2.0/secure-helper-0.1.0.exe"
-ARG SECURE_HELPER_SHA256="24c0d25e0e6b007802c3366f46c587eb206b3bc56cf13c80aa1712c4fd18f318"
-ARG SECURE_HELPER_VERSION="0.1.0"
-ARG SECURE_HELPER_SIGNATURE=""
-ARG SECURE_HELPER_PUBLIC_KEY=""
-ENV SECURE_HELPER_URL=$SECURE_HELPER_URL SECURE_HELPER_SHA256=$SECURE_HELPER_SHA256 \
-    SECURE_HELPER_VERSION=$SECURE_HELPER_VERSION SECURE_HELPER_SIGNATURE=$SECURE_HELPER_SIGNATURE \
-    SECURE_HELPER_PUBLIC_KEY=$SECURE_HELPER_PUBLIC_KEY
-RUN python3 - <<'PYEOF'
-import hashlib, os, pathlib, urllib.request
-url = os.environ.get("SECURE_HELPER_URL", "")
-sha = os.environ.get("SECURE_HELPER_SHA256", "")
-ver = os.environ.get("SECURE_HELPER_VERSION", "0.1.0")
-if url:
-    data = urllib.request.urlopen(url, timeout=600).read()
-    assert sha and hashlib.sha256(data).hexdigest() == sha, "secure helper sha mismatch"
-    pathlib.Path("/app/vendor/secure-helper.exe").write_bytes(data)
-    pathlib.Path("/app/vendor/secure-helper-version.txt").write_text(ver)
-    sig = os.environ.get("SECURE_HELPER_SIGNATURE", "").strip()
-    pub = os.environ.get("SECURE_HELPER_PUBLIC_KEY", "").strip()
-    if sig:
-        pathlib.Path("/app/vendor/secure-helper.sig").write_text(sig)
-    if pub:
-        pathlib.Path("/app/vendor/secure-helper.pub").write_text(pub)
+    pathlib.Path("/app/vendor/streamer-version.txt").write_text(ver)
+    pathlib.Path("/app/vendor/streamer.sig").write_text(sig)
+    pathlib.Path("/app/vendor/streamer.pub").write_text(pub)
 PYEOF
 # Optional native macOS streamer binaries (built via manual build-streamer-mac.yml).
 # Leave URLs empty when not yet published so image builds stay unblocked.

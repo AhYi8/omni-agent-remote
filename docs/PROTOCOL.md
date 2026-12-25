@@ -18,9 +18,10 @@
   - `req`：调用请求，`method` 取值：`mcp_call`/`tools_list`（桌面工具）、
     `exec`（命令）、`file_read`/`file_write`、`get_config`/`set_config`、`update`、
     远控类 `start_stream`/`stop_stream`/`stream_set`/`stream_status`/
-    `stream_feedback`/`remote_input`/`webrtc_offer`、锁屏能力 `secure_status`/
+     `stream_feedback`/`remote_input`/`webrtc_offer`、锁屏能力 `secure_status`/
     `enable_secure_helper`、`ping`；客户端以 `res` 回结果。`enable_secure_helper`
-    只在被控机当前会话发起一次本机 UAC 确认，不具备后台静默提权能力。
+    只在被控机当前会话发起一次本机 UAC 确认，不具备后台静默提权能力。锁屏模式与
+    普通推流复用同一个 `streamer.exe`，但由 SYSTEM 任务运行在受保护目录中。
   - `error`：协议错误（如期望 hello/enroll 却收到其它首帧）。
 - RPC 并发与时限（任务 8）：网关 `req` 带 `deadline_ms`（= 网关侧超时）。
   客户端 `ping`/`stream_status` 走快速通道，不排在长命令后面；其余 RPC
@@ -38,19 +39,31 @@
 
 ## 2. manifest.json（GET /downloads/manifest.json）— Muse 维护
 
-客户端自更新与 streamer 热更新的唯一事实源。字段只增不改名：
+客户端自更新与 streamer 热更新的唯一事实源。字段只增不改名（0.8.29 起
+Windows 锁屏助手并入 streamer，旧 `secure_helper_*` 字段停止下发）：
 `gateway_version`、`client_version`/`client_sha256`（agent.ps1）、
 `mac_client_version`/`mac_client_sha256`（agent.py）、
-`streamer_version`/`streamer_sha256`/`streamer_exe`、
-`secure_helper_version`/`secure_helper_sha256`/`secure_helper_exe`/`secure_helper_protocol`/
-`secure_helper_signature`/`secure_helper_public_key`（Windows 锁屏助手；签名与公钥可选，部署时就绪才启用）、
+`streamer_version`/`streamer_sha256`/`streamer_exe`/
+`streamer_signature`/`streamer_public_key`（同一个 Windows streamer 同时承担普通推流和
+SYSTEM 锁屏模式，升级必须携带 Ed25519 签名）、
 `ffmpeg_version`/`ffmpeg_sha256`/`ffmpeg_exe`、
 `windows_mcp_version`/`wheel`/`wheel_sha256`、
 `windows_mcp_exe`/`windows_mcp_exe_version`/`windows_mcp_exe_sha256`、
 `macos_mcp_version`/`macos_mcp_binary`/`macos_mcp_arm64_sha256`/`macos_mcp_x86_64_sha256`。
 sha256 按生产文件字节计算（CRLF），改行尾等于改版本，禁止无谓转换。
-提供 `secure_helper_public_key` 时，`secure_helper_signature` 必须是 Ed25519 对
-`v1|<version>|<sha256>|<protocol>` 的 base64 签名；broker 验签失败会保留旧版本。
+`streamer_signature` 必须是 Ed25519 对
+`v1|<streamer_version>|<streamer_sha256>|1` 的 base64 签名，
+`streamer_public_key` 是 32 字节原始公钥的 base64；streamer 的 SYSTEM broker 在下载前
+强制验签，失败会保留旧版本。发布签名的离线私钥不进入仓库或生产服务器，使用
+`packaging/sign_streamer.py sign` 生成签名与公钥；`streamer.exe` 内置发布公钥，
+SYSTEM broker 只信任内置发布公钥，不从配置覆盖。安装器校验
+`manifest.streamer_public_key` 必须等于安装器内置的发布公钥，再校验 SHA256
+并运行 `streamer.exe --version` 冒烟检查后才安装到受保护目录。轮换发布公钥时
+须同步更新 streamer 内置值、Dockerfile pin 与安装脚本期望值。初始安装仍通过
+OAR HTTPS 获取安装脚本，首次安装的信任仍依赖 OAR HTTPS 与发布 SHA256。
+`streamer.exe` 普通模式接受推流参数，`--broker`/`--worker`/`--dump-state` 进入
+SYSTEM 锁屏链路；SYSTEM 副本必须放在 `Program Files\McpGatewayAgentSecure\versions\`
+且仅管理员可写，用户态副本仍在 `ProgramData\McpGatewayAgent\streamer.exe`。
 
 ## 3. MCP 工具清单 — Muse 维护
 

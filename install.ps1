@@ -266,42 +266,104 @@ Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
     -Settings $settings -Principal $taskPrincipal -Force | Out-Null
 Write-Host "scheduled task '$TaskName' registered (AtLogOn, $CurrentUser, hidden)"
 
-# Lock-screen helper: only an elevated installer may register the SYSTEM task.
+# Lock-screen SYSTEM mode: same streamer.exe, installed into the protected
+# directory and launched by a SYSTEM task.
 $SecureDir = Join-Path $env:ProgramFiles 'McpGatewayAgentSecure'
+$ExpectedStreamerPub = 'z98zfAaGh/ZBJDuQenwr1G87hIdiGynuR4h7/40GpE8='
+$secureFailed = $false
+$secureError = ''
+$secTask = 'McpGatewaySecureDesktop'
+$curPath = Join-Path $SecureDir 'current.json'
+$prevPath = Join-Path $SecureDir 'previous.json'
+$savedOldCurrent = $false
+function Write-SecureAsciiFile {
+    param([string]$Path, [string]$Text)
+    $tmp = "${Path}.tmp"
+    try {
+        Set-Content -LiteralPath $tmp -Value $Text -Encoding ascii -ErrorAction Stop
+        Move-Item -LiteralPath $tmp -Destination $Path -Force -ErrorAction Stop
+    } finally {
+        if (Test-Path -LiteralPath $tmp) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
 try {
     $sm = Invoke-RestMethod "$baseUrl/downloads/manifest.json" -TimeoutSec 20
-    if ($sm.secure_helper_sha256 -and $sm.secure_helper_version) {
-        $sha = "$($sm.secure_helper_sha256)".ToLower()
-        $ver = "$($sm.secure_helper_version)"
+    if ($sm.streamer_sha256) {
+        $sha = "$($sm.streamer_sha256)".Trim().ToLower()
+        $ver = "$($sm.streamer_version)".Trim()
+        if ($sha -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'streamer manifest has invalid sha256'
+        }
+        if ($ver -cnotmatch '^[0-9A-Za-z._-]+$') {
+            throw 'streamer manifest has invalid version'
+        }
+        $streamerPub = "$($sm.streamer_public_key)".Trim()
+        $streamerSig = "$($sm.streamer_signature)".Trim()
+        if (-not $streamerPub -or -not $streamerSig) {
+            throw 'streamer manifest is missing Ed25519 public key or signature'
+        }
+        if ($streamerPub -cne $ExpectedStreamerPub) {
+            throw 'streamer manifest public key does not match installer pinned key'
+        }
+        try {
+            if ([Convert]::FromBase64String($streamerPub).Length -ne 32 -or
+                [Convert]::FromBase64String($streamerSig).Length -ne 64) {
+                throw 'invalid length'
+            }
+        } catch {
+            throw 'streamer manifest has invalid Ed25519 metadata'
+        }
         New-Item -ItemType Directory -Path (Join-Path $SecureDir "versions\$sha") -Force | Out-Null
-        $dst = Join-Path $SecureDir "versions\$sha\secure-helper.exe"
+        $dst = Join-Path $SecureDir "versions\$sha\streamer.exe"
         $need = -not (Test-Path $dst) -or
             ((Get-FileHash $dst -Algorithm SHA256).Hash.ToLower() -ne $sha)
         if ($need) {
-            $tmpH = Join-Path $env:TEMP ("secure-helper-" + [guid]::NewGuid().ToString('N') + ".exe")
-            Invoke-WebRequest "$baseUrl/downloads/secure-helper.exe" -OutFile $tmpH -UseBasicParsing -TimeoutSec 300
-            if ((Get-FileHash $tmpH -Algorithm SHA256).Hash.ToLower() -ne $sha) {
-                throw 'secure-helper sha256 mismatch'
+            $tmpH = Join-Path $env:TEMP ("oar-streamer-" + [guid]::NewGuid().ToString('N') + ".exe")
+            try {
+                Invoke-WebRequest "$baseUrl/downloads/streamer.exe" -OutFile $tmpH -UseBasicParsing -TimeoutSec 300
+                if ((Get-FileHash $tmpH -Algorithm SHA256).Hash.ToLower() -ne $sha) {
+                    throw 'streamer sha256 mismatch'
+                }
+                $smokeOut = & $tmpH '--version' 2>&1
+                $smokeCode = $LASTEXITCODE
+                $smokeText = (@($smokeOut) | ForEach-Object { "$_" }) -join "`n"
+                if ($smokeCode -ne 0 -or $smokeText.Trim() -cne "streamer $ver") {
+                    throw "streamer smoke check failed (exit=$smokeCode)"
+                }
+                Move-Item -LiteralPath $tmpH -Destination $dst -Force
+            } finally {
+                if (Test-Path -LiteralPath $tmpH) {
+                    Remove-Item -LiteralPath $tmpH -Force -ErrorAction SilentlyContinue
+                }
             }
-            Move-Item $tmpH $dst -Force
         }
-        $proto = if ($sm.secure_helper_protocol) { [int]$sm.secure_helper_protocol } else { 1 }
-        $curObj = [ordered]@{
-            version = $ver; sha256 = $sha
-            file = "versions\$sha\secure-helper.exe"
-            protocol = $proto
+        # Sync the user-mode copy after verification; failure is non-fatal
+        # because the agent can download it again later.
+        $userStreamer = Join-Path $BaseDir 'streamer.exe'
+        $userSha = ''
+        if (Test-Path -LiteralPath $userStreamer) {
+            try {
+                $userSha = (Get-FileHash -LiteralPath $userStreamer -Algorithm SHA256).Hash.ToLower()
+            } catch {}
         }
-        $curPath = Join-Path $SecureDir 'current.json'
-        $curObj | ConvertTo-Json -Depth 4 | Set-Content $curPath -Encoding ascii
+        if ($userSha -ne $sha) {
+            try {
+                Copy-Item -LiteralPath $dst -Destination $userStreamer -Force -ErrorAction Stop
+                Write-Host 'user-mode streamer synchronized with protected copy'
+            } catch {
+                Write-Host "warning: could not update user-mode streamer: $($_.Exception.Message)" -ForegroundColor Yellow
+            }
+        }
         $upd = [ordered]@{
             base_url = $baseUrl
             update_enabled = $true
-            update_public_key = "$($sm.secure_helper_public_key)"
-            require_signature = [bool]($sm.secure_helper_public_key)
         }
-        $upd | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $SecureDir 'config.json') -Encoding ascii
+        Write-SecureAsciiFile -Path (Join-Path $SecureDir 'config.json') `
+            -Text ($upd | ConvertTo-Json -Depth 4)
         $launcher = Join-Path $SecureDir 'launcher.ps1'
-        @'
+        $launcherText = @'
 $ErrorActionPreference = 'Continue'
 $root = $PSScriptRoot
 $useFallback = $false
@@ -359,9 +421,34 @@ while ($true) {
     }
     Start-Sleep -Seconds 2
 }
-'@ | Set-Content $launcher -Encoding ascii
-        $secTask = 'McpGatewaySecureDesktop'
+'@
+        Write-SecureAsciiFile -Path $launcher -Text $launcherText
+        $curObj = [ordered]@{
+            version = $ver; sha256 = $sha
+            file = "versions\$sha\streamer.exe"
+        }
+        # Keep the running version as previous.json for launcher fallback
+        # and failed-install rollback.
+        if (Test-Path -LiteralPath $curPath) {
+            Copy-Item -LiteralPath $curPath -Destination $prevPath -Force -ErrorAction Stop
+            $savedOldCurrent = $true
+        }
+        Write-SecureAsciiFile -Path $curPath -Text ($curObj | ConvertTo-Json -Depth 4)
         try { Stop-ScheduledTask -TaskName $secTask -ErrorAction SilentlyContinue } catch {}
+        try {
+            Get-CimInstance Win32_Process | Where-Object {
+                $_.Name -eq 'powershell.exe' -and $_.CommandLine -like "*$launcher*"
+            } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        } catch {}
+        Start-Sleep -Milliseconds 300
+        $securePrefix = $SecureDir.TrimEnd('\') + '\'
+        try {
+            Get-CimInstance Win32_Process | Where-Object {
+                $_.Name -in @('streamer.exe', 'secure-helper.exe') -and
+                ($_.ExecutablePath -like "$securePrefix*" -or $_.CommandLine -like "*$securePrefix*")
+            } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        } catch {}
+        Start-Sleep -Milliseconds 300
         $secAction = New-ScheduledTaskAction -Execute 'powershell.exe' `
             -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$launcher`""
         $secTrigger = New-ScheduledTaskTrigger -AtStartup
@@ -374,12 +461,23 @@ while ($true) {
         Register-ScheduledTask -TaskName $secTask -Action $secAction -Trigger $secTrigger `
             -Settings $secSettings -Principal $secPrincipal -Force | Out-Null
         Start-ScheduledTask -TaskName $secTask
-        Write-Host "lock-screen helper installed (SYSTEM task '$secTask', version $ver)"
+        Write-Host "lock-screen mode installed (SYSTEM streamer task '$secTask', version $ver)"
     } else {
-        Write-Host 'server manifest has no lock-screen helper yet; skipped'
+        Write-Host 'server manifest has no streamer build yet; lock-screen mode skipped'
     }
 } catch {
-    Write-Host "lock-screen helper setup failed: $($_.Exception.Message)" -ForegroundColor Yellow
+    $secureFailed = $true
+    $secureError = $_.Exception.Message
+    if ($savedOldCurrent -and (Test-Path -LiteralPath $prevPath)) {
+        try {
+            Copy-Item -LiteralPath $prevPath -Destination $curPath -Force -ErrorAction Stop
+            Write-Host 'lock-screen streamer mode rolled back to previous current.json' -ForegroundColor Yellow
+        } catch {
+            $secureError += "; rollback failed: $($_.Exception.Message)"
+        }
+    }
+    try { Start-ScheduledTask -TaskName $secTask -ErrorAction SilentlyContinue } catch {}
+    Write-Host "lock-screen streamer mode setup failed: $secureError" -ForegroundColor Yellow
 }
 
 # --- start now and wait up to 30s for hello_ok / enrolled in the log ---
@@ -405,11 +503,18 @@ while ((Get-Date) -lt $deadline) {
     }
 }
 
-if ($ok) {
+if ($ok -and -not $secureFailed) {
     Write-Host 'McpGatewayAgent connected successfully (hello_ok/enrolled in log).' -ForegroundColor Green
     exit 0
 } else {
+    if ($ok) {
+        Write-Host 'McpGatewayAgent connected, but lock-screen streamer mode setup failed; see warning above.' -ForegroundColor Yellow
+        exit 1
+    }
     Write-Host "Agent started but no hello_ok/enrolled within 30s. Check log: $LogPath" -ForegroundColor Yellow
+    if ($secureFailed) {
+        Write-Host 'lock-screen streamer mode setup also failed; see warning above.' -ForegroundColor Yellow
+    }
     if (Test-Path $LogPath) { Get-Content $LogPath -Tail 10 }
     exit 1
 }

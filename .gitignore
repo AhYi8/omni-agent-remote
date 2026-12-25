@@ -8,3 +8,5 @@ data/
 
 streamer/target/
 secure-helper/target/
+dist/*
+!dist/secure-rollout.txt

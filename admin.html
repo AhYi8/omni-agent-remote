@@ -78,7 +78,7 @@ background-clip:content-box}
 ::-webkit-scrollbar-button{display:none!important;width:0!important;height:0!important}
 ::-webkit-scrollbar-button:vertical:start:increment,::-webkit-scrollbar-button:vertical:end:decrement,::-webkit-scrollbar-button:horizontal:start:increment,::-webkit-scrollbar-button:horizontal:end:decrement{display:none!important}
 </style>
-<link rel="stylesheet" href="/static/remote.css?v=0.8.28">
+<link rel="stylesheet" href="/static/remote.css?v=0.8.29">
 <link rel="stylesheet" href="/static/xterm.css?v=0.8.21">
 </head>
 <body>
@@ -976,7 +976,7 @@ function renderHostSelects(){
 function renderHosts(){
   const hosts = status.hosts||[];
   if(!hosts.length){ $('hostList').innerHTML='<span class="muted">暂无注册电脑</span>'; return; }
-  const secTxt = s => ({ready:'已启用',absent:'未启用',starting:'启动中',pending_confirm:'等待 UAC 确认',denied:'已取消确认',locked:'设备已锁屏，解锁后再启用',unknown:'未知',unsupported:'不支持'}[s]||s||'检测中');
+  const secTxt = s => ({ready:'已启用',absent:'未启用',starting:'启动中',pending_confirm:'等待 UAC 确认',denied:'已取消确认',locked:'设备已锁屏，解锁后再启用',legacy:'需升级锁屏组件',unknown:'未知',unsupported:'不支持'}[s]||s||'检测中');
   $('hostList').innerHTML = '<table><tr><th>名字</th><th>状态</th><th>主机 / 用户</th><th>锁屏控制</th><th>注册时间</th><th></th></tr>'+
     hosts.map(h=>{
       const sec = (typeof secureStatusMap!=='undefined') && secureStatusMap[h.name];
@@ -985,7 +985,7 @@ function renderHosts(){
         `<span class="dot ${st==='ready'?'ok':'bad'}"></span>${esc(secTxt(st))}${sec&&sec.version?'<br><span class="muted">v'+esc(sec.version)+'</span>':''}`;
       const busy = st==='pending_confirm' || st==='starting';
       const btn = h.os==='windows' && h.online && st!=='ready' ?
-        ` <button class="ghost" ${busy?'disabled':''} onclick="enableSecure(${esc(JSON.stringify(h.name))})">${busy?'处理中…':'启用锁屏控制'}</button>` : '';
+        ` <button class="ghost" ${busy?'disabled':''} onclick="enableSecure(${esc(JSON.stringify(h.name))})">${busy?'处理中…':(st==='legacy'?'升级锁屏组件':'启用锁屏控制')}</button>` : '';
       return `<tr><td>${esc(h.name)}</td>
       <td>${h.disabled?'<span class="dot bad"></span>已停用':(h.online?'<span class="dot ok"></span>在线':'<span class="dot bad"></span>离线')}</td>
       <td>${esc(h.hostname)}<br><span class="muted">${esc(h.username)}</span></td>
@@ -1306,7 +1306,7 @@ $('pwChange').onclick = async ()=>{
 <script src="/static/xterm.js?v=0.8.21"></script>
 <script src="/static/xterm-addon-fit.js?v=0.8.21"></script>
 <script src="/static/terminal.js?v=0.8.21"></script>
-<script src="/static/remote.js?v=0.8.28"></script>
+<script src="/static/remote.js?v=0.8.29"></script>
 <script>
 // 多屏中控整合：与单屏「远程桌面」完全独立的视图与实例。
 // 每格克隆远控画面 DOM + 独立 createRemotePane 实例（mpane-N），

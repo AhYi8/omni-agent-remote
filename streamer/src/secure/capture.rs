@@ -1,12 +1,12 @@
 //! Winlogon 桌面原始帧采集。编码仍在普通权限 streamer 中进行。
 
-use crate::protocol::{
+use super::protocol::{
     FrameHeader, FrameMeta, FRAME_HEADER_SIZE, FRAME_MAGIC, FRAME_MAP_PREFIX, FRAME_MAP_SIZE,
     FRAME_META_SIZE, FRAME_SLOTS, FRAME_SLOT_BASE, FRAME_SLOT_SIZE, FRAME_SLOT_WRITING,
     FRAME_VERSION,
     MAX_FRAME_HEIGHT, MAX_FRAME_WIDTH,
 };
-use crate::win::{self, Handle};
+use super::win::{self, Handle};
 use anyhow::{anyhow, Context};
 use std::ffi::c_void;
 use std::ptr;
@@ -189,7 +189,24 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-pub(crate) fn bind_current_input_desktop() -> anyhow::Result<()> {
+/// 绑定到调用线程的输入桌面；句柄随守卫析构自动关闭，避免长期运行的
+/// worker 按锁屏次数累积桌面句柄，同时保证 SendInput 期间桌面权限有效。
+pub(crate) struct BoundInputDesktop {
+    handle: Handle,
+}
+
+impl Drop for BoundInputDesktop {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                win::CloseDesktop(self.handle);
+            }
+            self.handle = ptr::null_mut();
+        }
+    }
+}
+
+pub(crate) fn bind_current_input_desktop() -> anyhow::Result<BoundInputDesktop> {
     unsafe {
         // SendInput requires DESKTOP_JOURNALPLAYBACK (0x0020) in addition to
         // normal desktop rights on current Windows builds; requesting only
@@ -208,10 +225,9 @@ pub(crate) fn bind_current_input_desktop() -> anyhow::Result<()> {
             win::CloseDesktop(desk);
             return Err(anyhow!("SetThreadDesktop failed err={err}"));
         }
-        // Keep the handle alive for the lifetime of this dedicated thread.
-        // Closing it immediately can drop the desktop access state used by
-        // SendInput on some builds; one handle per lock transition is cheap.
-        Ok(())
+        // 由调用线程持有守卫，线程函数退出时自动关闭；不能在这里立即关闭，
+        // 否则会丢失 SendInput 所需的桌面访问状态。
+        Ok(BoundInputDesktop { handle: desk })
     }
 }
 
@@ -220,7 +236,7 @@ pub fn capture_loop(
     stop: Arc<AtomicBool>,
     generation: u32,
 ) -> anyhow::Result<()> {
-    bind_current_input_desktop().context("绑定 Winlogon 输入桌面")?;
+    let _desktop = bind_current_input_desktop().context("绑定 Winlogon 输入桌面")?;
     unsafe {
         win::SetProcessDPIAware();
     }
@@ -230,7 +246,7 @@ pub fn capture_loop(
             if stop.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            crate::win::append_log(
+            super::win::append_log(
                 &install_log_path(),
                 &format!("dxgi secure capture failed: {e:#}; fallback GDI"),
             );
@@ -512,7 +528,7 @@ mod tests {
 
     #[test]
     fn shared_frame_layout_is_readable_by_streamer() {
-        let session = crate::win::current_session().max(99_000);
+        let session = super::win::current_session().max(99_000);
         let sink = FrameSink::create(session, "BA").expect("create frame section");
         let data = vec![0x5Au8; 4 * 3 * 4];
         sink.publish(&data, 4, 3, 16, 10, 20, 7).unwrap();
@@ -548,9 +564,46 @@ mod tests {
 
     #[test]
     fn existing_frame_section_is_not_hijacked() {
-        let session = crate::win::current_session().max(99_001);
+        let session = super::win::current_session().max(99_001);
         let _first = FrameSink::create(session, "BA").expect("first mapping");
         let second = FrameSink::create(session, "BA");
         assert!(second.is_err(), "existing section must be rejected");
+    }
+
+    #[test]
+    fn bound_input_desktop_closes_handle_on_drop() {
+        #[link(name = "user32")]
+        extern "system" {
+            fn CreateDesktopW(
+                name: *const u16,
+                device: *const c_void,
+                devmode: *const c_void,
+                flags: u32,
+                access: u32,
+                attrs: *mut c_void,
+            ) -> Handle;
+        }
+        let name = format!(
+            "OarTestDesktop-{}-{}",
+            std::process::id(),
+            now_ms()
+        );
+        let name_w = win::wide(&name);
+        let desk = unsafe {
+            CreateDesktopW(
+                name_w.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                0x01FF,
+                ptr::null_mut(),
+            )
+        };
+        assert!(!desk.is_null(), "CreateDesktopW failed");
+        {
+            let _guard = BoundInputDesktop { handle: desk };
+        }
+        let close_again = unsafe { win::CloseDesktop(desk) };
+        assert_eq!(close_again, 0, "Drop should already have closed the desktop handle");
     }
 }

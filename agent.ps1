@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.6.28'
+$script:ClientVersion = '0.6.29'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -1640,8 +1640,13 @@ function Get-SecureCapability {
     $task = $null
     try { $task = Get-ScheduledTask -TaskName 'McpGatewaySecureDesktop' -ErrorAction SilentlyContinue } catch {}
     $version = ''
+    $curFile = ''
     if (Test-Path $curPath) {
-        try { $version = "$((Get-Content $curPath -Raw -Encoding UTF8 | ConvertFrom-Json).version)" } catch {}
+        try {
+            $cur = Get-Content $curPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $version = "$($cur.version)"
+            $curFile = "$($cur.file)"
+        } catch {}
     }
     $sessionId = (Get-Process -Id $PID).SessionId
     $names = @()
@@ -1664,6 +1669,9 @@ function Get-SecureCapability {
     } elseif (@(Get-Process -Name LogonUI -ErrorAction SilentlyContinue |
             Where-Object { $_.SessionId -eq $sessionId }).Count -gt 0) {
         $state = 'locked'
+    }
+    if ($state -eq 'ready' -and $curFile -notmatch '\\streamer\.exe$') {
+        $state = 'legacy'
     }
     return [ordered]@{
         state = $state

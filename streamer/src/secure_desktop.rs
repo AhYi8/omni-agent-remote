@@ -1,4 +1,4 @@
-//! 普通权限 streamer 与 SYSTEM 锁屏助手之间的桥。
+//! 普通权限 streamer 与 SYSTEM 锁屏模式之间的桥（同一 EXE 的两种运行上下文）。
 //! 这里只读共享帧和写本机会话管道，不执行任何高权限操作。
 
 use crate::input::InputEvent;
@@ -469,7 +469,12 @@ fn verify_helper_server(pipe: *mut c_void) -> bool {
             "{}\\mcpgatewayagentsecure\\versions\\",
             program_files.trim_end_matches('\\')
         );
-        path_ok && system_ok && full.starts_with(&prefix) && full.ends_with("\\secure-helper.exe")
+        // 合并后 SYSTEM 副本为 streamer.exe；迁移窗口内继续接受旧版文件名，
+        // 两者都必须位于管理员保护目录的 versions 子目录中。
+        path_ok
+            && system_ok
+            && full.starts_with(&prefix)
+            && (full.ends_with("\\streamer.exe") || full.ends_with("\\secure-helper.exe"))
     }
 }
 

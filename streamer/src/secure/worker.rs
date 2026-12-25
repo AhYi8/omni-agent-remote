@@ -1,11 +1,11 @@
 //! 以 SYSTEM 运行在目标交互会话中的锁屏工作者。
 //! 只暴露本机会话管道，不打开网络端口。
 
-use crate::capture::{self, FrameSink};
-use crate::protocol::{
+use super::capture::{self, FrameSink};
+use super::protocol::{
     InputEvent, StateMessage, PIPE_PREFIX, PROTOCOL_VERSION,
 };
-use crate::win::{self, Handle};
+use super::win::{self, Handle};
 use anyhow::{bail, Context};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -39,6 +39,30 @@ struct Shared {
     input_tx: Mutex<Option<Sender<InputBatch>>>,
 }
 
+/// 非阻塞管道上的 WriteFile 可能只写入一部分，按实际写入长度循环直到整行写完。
+fn write_all_pipe(handle: Handle, bytes: &[u8]) -> bool {
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let remaining = bytes.len() - offset;
+        let chunk = remaining.min(u32::MAX as usize) as u32;
+        let mut written = 0u32;
+        let ok = unsafe {
+            win::WriteFile(
+                handle,
+                bytes[offset..].as_ptr() as *const c_void,
+                chunk,
+                &mut written,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 || written == 0 || written as usize > remaining {
+            return false;
+        }
+        offset += written as usize;
+    }
+    true
+}
+
 impl Shared {
     fn send_json(&self, value: Value) {
         let Ok(mut line) = serde_json::to_string(&value) else {
@@ -50,16 +74,7 @@ impl Shared {
             return;
         };
         let handle = raw as Handle;
-        let mut written = 0u32;
-        unsafe {
-            win::WriteFile(
-                handle,
-                line.as_ptr() as *const c_void,
-                line.len() as u32,
-                &mut written,
-                ptr::null_mut(),
-            );
-        }
+        let _ = write_all_pipe(handle, line.as_bytes());
     }
 
     fn send_state(&self) {
@@ -144,6 +159,18 @@ pub fn run(session: u32, sid: &str, parent_pid: u32) -> anyhow::Result<()> {
     loop {
         if !win::process_alive(parent_pid) {
             win::append_log(&log, "parent broker exited; worker stopping");
+            // 与正常解锁走同一收尾顺序：先阻止新输入并断开通道，再等待
+            // input_thread 执行 release_all，避免 worker 退出时遗留卡住的键鼠。
+            if let Some(s) = stop.take() {
+                s.store(true, Ordering::Release);
+            }
+            *shared.input_tx.lock().unwrap() = None;
+            if let Some(h) = input_handle.take() {
+                let _ = h.join();
+            }
+            if let Some(h) = capture_handle.take() {
+                let _ = h.join();
+            }
             return Ok(());
         }
         let mut secure = session_is_lock_screen(session);
@@ -478,13 +505,16 @@ fn handle_client_line(shared: &Arc<Shared>, line: &str) {
 }
 
 fn input_thread(rx: Receiver<InputBatch>, stop: Arc<AtomicBool>, log: std::path::PathBuf) {
-    if let Err(e) = capture::bind_current_input_desktop() {
-        win::append_log(&log, &format!("input bind desktop failed: {e:#}"));
-        for batch in rx {
-            let _ = batch.respond.send(Err(format!("bind desktop failed: {e}")));
+    let _desktop = match capture::bind_current_input_desktop() {
+        Ok(desktop) => desktop,
+        Err(e) => {
+            win::append_log(&log, &format!("input bind desktop failed: {e:#}"));
+            for batch in rx {
+                let _ = batch.respond.send(Err(format!("bind desktop failed: {e}")));
+            }
+            return;
         }
-        return;
-    }
+    };
     let mut pressed_keys = HashSet::<u16>::new();
     let mut pressed_mouse = HashSet::<u32>::new();
     let mut batches = 0u64;

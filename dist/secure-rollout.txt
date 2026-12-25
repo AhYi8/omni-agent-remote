@@ -1,25 +1,56 @@
-OAR lock-screen online test deployment (updated 2026-12-25)
+OAR unified streamer + lock-screen rollout (updated 2026-12-25)
 
-Status: deployed to production and confirmed working on Dell via online test.
-Production gateway: 0.8.28
-Windows client: 0.6.28
-Streamer: 0.2.1
-Streamer SHA256: e181c8bd2224b823cc1e9ad5acbb663faab4f3235ff34dea0abf64eba74ad2ae
-Secure helper: 0.1.2
-Secure helper SHA256: 2d23b0de645f0a32d257bd051c57569e874d00160728d4c1d7c81096e8bd113d
+Status: deployed to production; Dell auto-updated to 0.2.3 through the signed
+update path. Code review/optimization fixes are included in this build.
+Production gateway: 0.8.29
+Windows client: 0.6.29
+Streamer (single artifact, including SYSTEM lock-screen mode): 0.2.3
+Streamer SHA256: 62d4105a9bd72306cbcef68c790a98044cf6cadd3286544ba891ab0de8fb4a4d
+Streamer Ed25519 public key: z98zfAaGh/ZBJDuQenwr1G87hIdiGynuR4h7/40GpE8=
+Streamer Ed25519 signature (v1|0.2.3|<sha256>|1):
+yfLtAb1U5fX3YIh/0GKP/2Umblp1P7hrGJLic9juzD5xaXcPKmqwfyLsbXVFb/6FCkgwIAJDz9BX7QpK13tbDg==
 
-Verified behavior:
-- Dell enters Winlogon lock screen, helper captures live frames and streamer reports capture="secure".
-- Old helper 0.1.1 received input but SendInput returned ERROR_ACCESS_DENIED (5).
-- Helper 0.1.2 requests full desktop access (0x01FF, including DESKTOP_JOURNALPLAYBACK); live log shows input batches applied without error after upgrading.
-- User confirmed mouse and keyboard work on the Dell lock screen, then unlocked normally.
+Architecture:
+- secure-helper crate removed; broker/capture/worker/protocol/win live under streamer/src/secure.
+- streamer.exe default mode is the normal user-session streamer; --broker/--worker/--dump-state enter the protected SYSTEM lock-screen mode.
+- One release binary, one version, one SHA256, one Ed25519 signature. Manifest fields are streamer_*; secure_helper_* fields are no longer emitted.
+- Protected SYSTEM copy: Program Files\McpGatewayAgentSecure\versions\<sha>\streamer.exe.
+  User-mode copy: ProgramData\McpGatewayAgent\streamer.exe.
 
-Rollback material on production server:
-- code snapshot: /opt/mcp-gateway-docker/.backup-20261225-lock
-- previous pre-feature gateway image: mcp-gateway:backup-0.8.27-20261225
-- docker-compose.yml and mediamtx.yml were not overwritten
+Optimization changes in 0.2.3:
+- SYSTEM broker trusts only the compiled-in Ed25519 public key; config.json can no longer override it.
+- Manifest streamer_version must be strictly newer than the running version; downgrade replay is rejected.
+- Version smoke test has a 5s timeout, checks exact stdout line `streamer <version>`, and WinHTTP read failures are no longer treated as EOF.
+- previous.json is promoted atomically only when current.json matches the running SHA; fallback runs do not overwrite the last good pointer.
+- Worker exits gracefully and releases pressed keys when its parent broker disappears; non-blocking pipe writes handle partial writes.
+- win_display uses the shared secure Win32 input definitions (duplicate SendInput declaration warning removed); unused ed25519 pkcs8 feature removed.
+- install.ps1 pins the expected public key, validates sha/version before paths, verifies exact --version smoke, writes JSON/launcher atomically, keeps previous.json/rollback, syncs the user-mode copy, and reports lock-screen setup failure non-zero.
+- uninstall.ps1 stops the SYSTEM launcher and waits/checks residual processes and directory; sign_streamer.py defaults to DPAPI on Windows and has a verify subcommand; Dockerfile requires complete signed metadata when downloading.
+
+Verified:
+- Streamer 0.2.3 release built; public manifest returns 0.2.3 with signature and public key; downloaded file SHA256 matches and signature verifies; no secure_helper_* keys.
+- Dell auto-updated from 0.2.2 to 0.2.3 via the signed update path; current.json points to versions\62d4105a9bd72306cbcef68c790a98044cf6cadd3286544ba891ab0de8fb4a4d\streamer.exe.
+- Dell previous.json correctly points to 0.2.2 (1ea0e857...); broker pid 25948 and worker pid 28728 run the protected 0.2.3 streamer; no secure-helper processes remain.
+- Dell ProgramData\McpGatewayAgent\streamer.exe SHA256 is also 62d4105a...b4a4d; secure pipes are present.
+- Python tests: 15 passed; remote unit_tests passed; py_compile and build_agent --check passed.
+- Rust secure module tests: 15 passed; cargo release build passed.
+- Windows PowerShell 5.1 parsing of install.ps1/uninstall.ps1/agent.ps1 passed.
+- No private key material is in the repository or production server. The private signing key remains DPAPI-protected on the release machine at
+  %LOCALAPPDATA%\OAR\Signing\secure-helper-ed25519.dpapi (current user/SYSTEM only).
+
+Rollback material:
+- Production code/config/vendor snapshot: /opt/mcp-gateway-docker/.backup-20261225-review
+- Previous image: mcp-gateway:backup-before-review-20261225
+- Earlier unified-merge backup: /opt/mcp-gateway-docker/.backup-20261225-unify
+- Earlier images: mcp-gateway:backup-before-unify-20261225, backup-0.8.28-20261225, backup-0.8.27-20261225
+- Dell old helper snapshot: C:\Program Files\McpGatewayAgentSecure-backup-20261225-unify
+- docker-compose.yml and mediamtx.yml were not overwritten.
+- Old secure-helper artifacts exist only in backup/version directories for rollback; active production image and manifest contain only streamer.
 
 Remaining notes:
-- No Ed25519 signing key is configured; privileged updates rely on pinned HTTPS + SHA-256.
-- Worker intentionally keeps desktop handles for its thread lifetime; small per-lock-cycle handle retention until worker restart.
-- macOS was not changed by this deployment.
+- Dockerfile streamer URL points to the planned streamer-v0.2.3 release asset; no GitHub Release was created and no push/commit was performed. Production built with STREAMER_EXE_URL= using server vendor files.
+- Initial installation still trusts OAR HTTPS + manifest SHA256; installer pins the public key value and validates exact version/smoke, while cryptographic Ed25519 verification protects subsequent SYSTEM self-updates. A truly offline initial bootstrap verifier is not embedded in install.ps1.
+- Worker client identity remains the installed user-mode streamer path + same-session SYSTEM worker check (existing trust model; same local user is trusted for lock-screen input). Stronger client attestation remains future hardening.
+- No live lock/unlock test was performed in this review/deploy round; operator can verify lock-screen interaction.
+- Baseline was committed as ea3bd09; all merge + review/optimization changes remain uncommitted pending an explicit commit request.
+- macOS was not changed.

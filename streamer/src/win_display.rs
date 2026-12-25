@@ -5,15 +5,13 @@
 
 #[cfg(target_os = "windows")]
 mod imp {
+    use crate::secure::win;
     use std::ffi::c_void;
 
     // 注意：绝不传 ES_CONTINUOUS（0x8000_0000），否则会永久阻止系统进入睡眠；
     // 单次脉冲只重置显示/系统空闲计时器，推流结束即恢复系统默认电源策略。
     const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
     const ES_SYSTEM_REQUIRED: u32 = 0x0000_0004;
-
-    const MOUSEEVENTF_MOVE: u32 = 0x0000_0001;
-    const INPUT_MOUSE: u32 = 0;
 
     const DESKTOP_READOBJECTS: u32 = 0x0000_0001;
     const UOI_NAME: i32 = 2;
@@ -33,7 +31,6 @@ mod imp {
     extern "system" {
         fn GetSystemMetrics(n_index: i32) -> i32;
         fn SetProcessDPIAware() -> i32;
-        fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
         fn OpenInputDesktop(
             dw_flags: u32,
             f_inherit: i32,
@@ -49,24 +46,6 @@ mod imp {
         ) -> i32;
     }
 
-    // 对应 Win32 INPUT 结构（此处只用到 INPUT_MOUSE 分支）；repr(C) 布局与
-    // x64 INPUT 完全一致：u32 类型 + 4 字节对齐填充 + MOUSEINPUT（32 字节）。
-    #[repr(C)]
-    struct MouseInput {
-        dx: i32,
-        dy: i32,
-        mouse_data: u32,
-        dw_flags: u32,
-        time: u32,
-        extra_info: usize,
-    }
-
-    #[repr(C)]
-    struct Input {
-        r#type: u32,
-        mi: MouseInput,
-    }
-
     /// 唤醒显示器：SetThreadExecutionState 单次脉冲（不传 ES_CONTINUOUS，
     /// 不永久阻止睡眠）+ 一次零位移鼠标移动（MOUSEEVENTF_MOVE dx=0 dy=0，
     /// 不改变指针位置，促使显示驱动/桌面合成器退出 DPMS 休眠）。
@@ -78,20 +57,10 @@ mod imp {
             let prev = SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
             let pulse_ok = true;
             let _ = prev;
-            let inp = Input {
-                r#type: INPUT_MOUSE,
-                mi: MouseInput {
-                    dx: 0,
-                    dy: 0,
-                    mouse_data: 0,
-                    dw_flags: MOUSEEVENTF_MOVE,
-                    time: 0,
-                    extra_info: 0,
-                },
-            };
-            let sent = SendInput(1, &inp, std::mem::size_of::<Input>() as i32);
-            if sent != 1 {
-                eprintln!("wake_display: send_input sent={sent}");
+            match win::send_inputs(&[win::mouse_input(0, 0, 0, win::MOUSEEVENTF_MOVE)]) {
+                Ok(1) => {}
+                Ok(sent) => eprintln!("wake_display: send_input sent={sent}"),
+                Err(err) => eprintln!("wake_display: send_input err={err}"),
             }
             pulse_ok
         }

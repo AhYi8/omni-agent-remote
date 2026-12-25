@@ -31,6 +31,8 @@ mod video_queue;
 mod rtsp;
 mod scale;
 mod secure_desktop;
+#[cfg(target_os = "windows")]
+mod secure;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 mod p2p;
 mod mac_input;
@@ -136,6 +138,13 @@ fn parse_args() -> anyhow::Result<Args> {
 }
 
 fn main() {
+    #[cfg(target_os = "windows")]
+    if let Some(code) = secure::run_mode() {
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
     env_logger::init();
     // RustDesk probes hardware codecs in a child process (the probe
     // can crash/hang on broken drivers) and feeds the JSON result

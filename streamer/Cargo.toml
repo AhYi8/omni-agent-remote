@@ -1,6 +1,6 @@
 [package]
 name = "win-agent-streamer"
-version = "0.2.1"
+version = "0.2.3"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "Native remote-desktop streamer for omni-agent-remote (scrap/hwcodec from RustDesk)"
@@ -45,6 +45,8 @@ windows = { version = "0.51", features = [
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
 ] }
+ed25519-dalek = "2"
+hex = "0.4"
 
 # macOS native capture/encode bridge (ScreenCaptureKit + VideoToolbox)
 # is compiled via build.rs using Apple's system frameworks.
