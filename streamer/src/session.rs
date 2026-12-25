@@ -103,11 +103,35 @@ fn startup_build_capture(
 }
 
 pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
+    let secure_bridge = crate::secure_desktop::SecureBridge::start();
+    let mut start_secure = false;
+    if win_display::check_secure_desktop().0 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if secure_bridge.is_secure() {
+                start_secure = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
     // Probe (child process, slow) in parallel with display
     // enumeration; join before encoder creation needs config.
     let probe = std::thread::spawn(probe_hwcodec);
     // 启动唤醒等待期间收到的非 Stop 控制命令先缓冲，构建完成后由主循环回放
     let mut pending_cmds: VecDeque<Command> = VecDeque::new();
+    let initial_setup: Option<CaptureSetup> = if start_secure {
+        // 锁屏启动仍要等硬件编码器探测完成，否则 HwRamEncoder 配置为空会失败。
+        let _ = probe.join();
+        None
+    } else {
+        match startup_build_capture(args, probe, &rx, &mut pending_cmds) {
+            Ok(StartupBuild::Ready(setup)) => Some(setup),
+            // 等待唤醒期间收到 Stop：与主循环 Stop 行为一致，优雅退出
+            Ok(StartupBuild::Stopped) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    };
     let (
         mut capturer,
         mut encoder,
@@ -118,11 +142,28 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
         mut w,
         mut h,
         mut base,
-    ) = match startup_build_capture(args, probe, &rx, &mut pending_cmds) {
-        Ok(StartupBuild::Ready(setup)) => setup,
-        // 等待唤醒期间收到 Stop：与主循环 Stop 行为一致，优雅退出
-        Ok(StartupBuild::Stopped) => return Ok(()),
-        Err(e) => return Err(e),
+    ) = match initial_setup {
+        Some((c, enc, name, display_name, rw, rh, nw, nh, nb)) => (
+            Some(c),
+            enc,
+            name,
+            display_name,
+            rw,
+            rh,
+            nw,
+            nh,
+            nb,
+        ),
+        None => {
+            let rw = (args.width as usize).max(2);
+            let rh = (args.height as usize).max(2);
+            let nw = rw & !1;
+            let nh = rh & !1;
+            let nb = base_bitrate(nw as u32, nh as u32).max(1);
+            let quality = args.bitrate_kbps as f32 / nb as f32;
+            let (enc, name) = make_hwram_encoder(nw, nh, quality)?;
+            (None, enc, name, "secure-desktop".to_string(), rw, rh, nw, nh, nb)
+        }
     };
     let publisher = rtsp::Publisher::connect(&args.rtsp_url, args.prefer_udp)
         .map_err(|e| anyhow::anyhow!("rtsp publish connect: {e:#}"))?;
@@ -134,13 +175,13 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
     let mut rebuilds_without_frame: u32 = 0;
     let mut use_gdi = false;
     let mut wgc: Option<wgc::WgcCapturer> = None;
-    let mut capture_mode: &'static str = "dxgi";
+    let mut capture_mode: &'static str = if start_secure { "secure" } else { "dxgi" };
     // Downscale encode (max-width < native) must capture via WGC:
     // the DXGI frame.to() conversion targets the encoder-sized
     // yuvfmt, so every frame failed conversion/encode and the
     // viewer stayed black at 0fps (0.1.45 first cut, 2026-12-24).
     // WGC BGRA -> scaled NV12 is the proven downscale path.
-    if w < real_w || h < real_h {
+    if !start_secure && (w < real_w || h < real_h) {
         match wgc::WgcCapturer::new_primary() {
             Ok(wc) => {
                 real_w = wc.width;
@@ -155,8 +196,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                 eprintln!("downscale WGC unavailable ({e:#}); staying on DXGI");
             }
         }
-    }
-    let mut cur_max_width: usize = args.max_width as usize;
+    }    let mut cur_max_width: usize = args.max_width as usize;
     let mut privacy = privacy::PrivacyScreen::new();
     let mut privacy_p2p_active = false;
     let mut monitors = wgc::list_monitors();
@@ -171,11 +211,16 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
     let mut asleep_notice_sent = false;
     let mut last_rebuild_wake: Option<Instant> = None;
     let mut last_rebuild_log: Option<Instant> = None;
+    let mut last_local_rebuild_log: Option<Instant> = None;
     let mut power_save = true;
     let mut last_frame_hash: u64 = 0;
     let mut last_frame_change = Instant::now();
     let last_input_at = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let start_epoch = Instant::now();
+    let mut secure_source_active = start_secure;
+    let mut need_local_rebuild = false;
+    let mut secure_unavailable_sent = false;
+    let mut last_secure_unavailable_at: Option<Instant> = None;
     let mut last_dc_stats = Instant::now();
     let mut last_dc_frames: u64 = 0;
     let mut idle_throttled = false;
@@ -201,33 +246,78 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
     struct InputGuard {
         tx: Option<mpsc::Sender<Vec<InputEvent>>>,
         handle: Option<std::thread::JoinHandle<()>>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
     impl Drop for InputGuard {
         fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
             drop(self.tx.take());
             if let Some(h) = self.handle.take() {
                 let _ = h.join();
             }
         }
     }
+    let permission = Permission::new(args.remote_capability, args.remote_mode);
     let (input_tx, input_rx) = mpsc::channel::<Vec<InputEvent>>();
     let inp_ox = std::sync::Arc::clone(&origin_x);
     let inp_oy = std::sync::Arc::clone(&origin_y);
     let inp_ts = std::sync::Arc::clone(&last_input_at);
+    let inp_bridge = secure_bridge.clone();
+    let inp_permission = permission.clone();
+    let input_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let inp_stop = input_stop.clone();
     let input_handle = std::thread::spawn(move || {
         let mut enigo = enigo::Enigo::new();
-        while let Ok(events) = input_rx.recv() {
+        let mut was_secure = false;
+        let mut secure_input_logged = false;
+        loop {
+            if inp_stop.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            let events = match input_rx.recv_timeout(Duration::from_millis(80)) {
+                Ok(ev) => ev,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            if inp_stop.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            // 模式可能在事件排队后才切到观看，因此出队时再按当前权限过滤一次。
+            let events = filter_input_events(events, inp_permission.mode());
+            if events.is_empty() {
+                continue;
+            }
             inp_ts.store(
                 start_epoch.elapsed().as_millis() as u64,
                 std::sync::atomic::Ordering::Relaxed,
             );
+            let is_secure = inp_bridge.is_secure();
+            if is_secure != was_secure {
+                if was_secure {
+                    // worker 在退出安全线程时会释放全部键鼠；普通桌面只需释放修饰键。
+                    input::release_modifiers(&mut enigo);
+                } else {
+                    input::release_modifiers(&mut enigo);
+                }
+                was_secure = is_secure;
+            }
             let ox = inp_ox.load(std::sync::atomic::Ordering::Relaxed);
             let oy = inp_oy.load(std::sync::atomic::Ordering::Relaxed);
-            input::apply_with_offset(&mut enigo, &events, ox, oy);
+            if is_secure {
+                if !secure_input_logged {
+                    secure_input_logged = true;
+                    let kinds: Vec<&str> = events.iter().take(4).map(|e| e.kind.as_str()).collect();
+                    eprintln!("secure input first batch events={} kinds={kinds:?}", events.len());
+                }
+                if !inp_bridge.send_input(&events) {
+                    eprintln!("secure input not delivered (helper unavailable or not locked)");
+                }
+            } else {
+                input::apply_with_offset(&mut enigo, &events, ox, oy);
+            }
         }
         input::release_modifiers(&mut enigo);
     });
-    let permission = Permission::new(args.remote_capability, args.remote_mode);
     let (p2p_ctrl_tx, p2p_ctrl_rx) = mpsc::channel::<p2p::P2pControl>();
     let p2p = p2p::P2pHandle::spawn(
         input_tx.clone(), p2p_ctrl_tx, permission.clone());
@@ -235,6 +325,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
     let input_guard = InputGuard {
         tx: Some(input_tx),
         handle: Some(input_handle),
+        stop: input_stop,
     };
     let mut last_status = Instant::now();
     let mut frames: u64 = 0;
@@ -532,6 +623,10 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
             send_monitors_dc(&p2p, &monitors, active_monitor_idx);
             secure_notice_sent = false;
             asleep_notice_sent = false;
+            if secure_unavailable_sent {
+                secure_unavailable_sent = false;
+                last_secure_unavailable_at = None;
+            }
         }
         // Safety: auto-disable privacy screen if the P2P viewer disconnects.
         if privacy_p2p_active && !p2p.is_connected() {
@@ -588,6 +683,194 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
         let eff_fps = if idle_throttled { 2 } else { qos.state.fps.max(1) };
         let frame_deadline = Duration::from_millis((1000 / eff_fps) as u64);
         let t0 = Instant::now();
+        let mut hold_frames = false;
+        let secure_now = secure_bridge.is_secure();
+        if secure_now {
+            if !secure_source_active {
+                secure_source_active = true;
+                need_local_rebuild = false;
+                wgc = None;
+                capture_mode = "secure";
+                yuv.clear();
+                scaled_yuv.clear();
+                mid.clear();
+                repeat_counter = 0;
+                last_frame_hash = 0;
+                still_polish.reset(Instant::now());
+                consecutive_capture_err = 0;
+                asleep_notice_sent = false;
+                secure_unavailable_sent = false;
+                eprintln!(
+                    "secure desktop source active generation={} helper={}",
+                    secure_bridge.generation(),
+                    secure_bridge.helper_version()
+                );
+            }
+            if let Some(frame) = secure_bridge.latest_frame() {
+                let hval = sample_frame_hash(&frame.data);
+                if hval != last_frame_hash {
+                    last_frame_hash = hval;
+                    last_frame_change = Instant::now();
+                }
+                captured += 1;
+                capture_ms_total += t0.elapsed().as_millis() as u64;
+                let ms = start.elapsed().as_millis() as i64;
+                let yf = encoder.yuvfmt();
+                let ys = yf.stride.first().copied().unwrap_or(w);
+                let us = yf.stride.get(1).copied().unwrap_or(w);
+                let vs = yf.stride.get(2).copied().unwrap_or(w / 2);
+                let ok = match yf.pixfmt {
+                    scrap::Pixfmt::NV12 => scale::bgra_to_nv12_scaled(
+                        &frame.data,
+                        frame.width * 4,
+                        frame.width,
+                        frame.height,
+                        &mut scaled_yuv,
+                        w,
+                        h,
+                        ys,
+                        us,
+                        yf.u,
+                    ),
+                    scrap::Pixfmt::I420 => scale::bgra_to_i420_scaled(
+                        &frame.data,
+                        frame.width * 4,
+                        frame.width,
+                        frame.height,
+                        &mut scaled_yuv,
+                        w,
+                        h,
+                        ys,
+                        us,
+                        vs,
+                        yf.u,
+                        yf.v,
+                    ),
+                    _ => false,
+                };
+                if ok {
+                    let enc_t0 = Instant::now();
+                    let enc_res = encoder.encode_to_message(
+                        scrap::EncodeInput::YUV(&scaled_yuv),
+                        ms,
+                    );
+                    encode_ms_total += enc_t0.elapsed().as_millis() as u64;
+                    if let Ok(vf) = enc_res {
+                        let mut emitted = false;
+                        for f in vf.h264s().frames.iter() {
+                            send_resilient(
+                                &mut publisher,
+                                &p2p,
+                                args,
+                                &f.data,
+                                f.pts,
+                                &mut next_reconnect,
+                                &mut send_err,
+                                &mut rtsp_h264,
+                            );
+                            frames += 1;
+                            emitted = true;
+                        }
+                        if emitted {
+                            still_polish.on_real_frame(Instant::now());
+                        }
+                    } else {
+                        encode_err += 1;
+                    }
+                }
+            } else {
+                would_block += 1;
+                capture_ms_total += t0.elapsed().as_millis() as u64;
+            }
+        } else {
+            let (desktop_secure, _diag) = win_display::check_secure_desktop();
+            if secure_source_active {
+                secure_source_active = false;
+                need_local_rebuild = true;
+                wgc = None;
+                capture_mode = "dxgi";
+                yuv.clear();
+                scaled_yuv.clear();
+                mid.clear();
+                repeat_counter = 0;
+                last_frame_hash = 0;
+                still_polish.reset(Instant::now());
+                if desktop_secure {
+                    eprintln!("secure helper unavailable while still locked; holding last real frame");
+                } else {
+                    eprintln!("secure desktop ended; rebuilding local capture");
+                }
+            }
+            if need_local_rebuild && !desktop_secure {
+                match build_capture(args, None, false) {
+                    Ok((c, enc, name, _dn, rw, rh, nw, nh, nb)) => {
+                        capturer = Some(c);
+                        encoder = enc;
+                        encoder_name = name;
+                        real_w = rw;
+                        real_h = rh;
+                        w = nw;
+                        h = nh;
+                        base = nb;
+                        capture_mode = "dxgi";
+                        need_local_rebuild = false;
+                        consecutive_capture_err = 0;
+                        capture_ms_total += t0.elapsed().as_millis() as u64;
+                        // 解锁恢复本地源时沿用主线的降分辨率策略：编码尺寸
+                        // 小于原生分辨率时改走 WGC 缩放，避免 DXGI+缩放黑屏。
+                        if w < real_w || h < real_h {
+                            match wgc::WgcCapturer::new_primary() {
+                                Ok(wc) => {
+                                    real_w = wc.width;
+                                    real_h = wc.height;
+                                    wgc = Some(wc);
+                                    capture_mode = "wgc";
+                                }
+                                Err(e) => {
+                                    eprintln!("post-unlock downscale WGC unavailable ({e:#}); staying on DXGI");
+                                }
+                            }
+                        }
+                        eprintln!(
+                            "local capture rebuilt after unlock encoder={encoder_name} {real_w}x{real_h} -> {w}x{h}"
+                        );
+                    }
+                    Err(e) => {
+                        would_block += 1;
+                        capture_ms_total += t0.elapsed().as_millis() as u64;
+                        std::thread::sleep(Duration::from_millis(80));
+                        if last_local_rebuild_log.map(|t| t.elapsed() >= Duration::from_secs(2)).unwrap_or(true) {
+                            last_local_rebuild_log = Some(Instant::now());
+                            eprintln!("local capture rebuild after unlock pending: {e:#}");
+                        }
+                    }
+                }
+            }
+            let lock_without_helper = desktop_secure;
+            if lock_without_helper {
+                would_block += 1;
+                capture_ms_total += t0.elapsed().as_millis() as u64;
+                hold_frames = true;
+                let resend = last_secure_unavailable_at
+                    .map(|t| t.elapsed() >= Duration::from_secs(2))
+                    .unwrap_or(true);
+                if p2p.is_connected() && resend {
+                    secure_unavailable_sent = true;
+                    last_secure_unavailable_at = Some(Instant::now());
+                    p2p.send_dc_json(serde_json::json!({
+                        "type": "notice",
+                        "code": "secure_desktop_unavailable",
+                        "message": "当前锁屏无法控制：安全桌面助手不可用或版本不兼容，请先在本机解锁",
+                    }).to_string());
+                }
+            } else {
+                secure_unavailable_sent = false;
+                last_secure_unavailable_at = None;
+            }
+            if need_local_rebuild {
+                hold_frames = true;
+            }
+        if !need_local_rebuild && !lock_without_helper {
         if let Some(wc) = wgc.as_mut() {
             match wc.grab(frame_deadline) {
                 Ok(Some((bgra, sw, sh, stride))) => {
@@ -670,7 +953,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     use_gdi = true;
                     capture_mode = "gdi";
                     if let Ok((c, enc, name, _dn, rw, rh, nw, nh, nb)) = build_capture(args, None, true) {
-                        capturer = c;
+                        capturer = Some(c);
                         encoder = enc;
                         encoder_name = name;
                         real_w = rw;
@@ -689,7 +972,10 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                 }
             }
         } else {
-            match capturer.frame(frame_deadline) {
+            match capturer.as_mut().map(|c| c.frame(frame_deadline)).unwrap_or(Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "local capturer unavailable",
+            ))) {
                 Ok(frame) => {
                     consecutive_capture_err = 0;
                     // 出帧即视为显示器已唤醒，重置睡眠通知标记
@@ -917,7 +1203,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                             std::thread::sleep(backoff);
                             match build_capture(args, None, use_gdi) {
                                 Ok((c, enc, name, _dn, rw, rh, nw, nh, nb)) => {
-                                    capturer = c;
+                                    capturer = Some(c);
                                     encoder = enc;
                                     encoder_name = name;
                                     real_w = rw;
@@ -1004,7 +1290,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                             );
                             match build_capture(args, None, use_gdi) {
                                 Ok((c, enc, name, _dn, rw, rh, nw, nh, nb)) => {
-                                    capturer = c;
+                                    capturer = Some(c);
                                     encoder = enc;
                                     encoder_name = name;
                                     real_w = rw;
@@ -1033,6 +1319,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     std::thread::sleep(Duration::from_millis(100));
                 }
             }
+        }
+        }
         }
         if last_keepalive.elapsed() >= Duration::from_secs(20) {
             last_keepalive = Instant::now();
@@ -1096,12 +1384,13 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
         // Frame-stall watchdog + still keepalive. Static screens emit
         // nothing by design; escalate only when motion is expected
         // (recent input, or capture produces frames encoder swallows).
-        if frames != wd_prev_frames {
+        if !hold_frames && frames != wd_prev_frames {
             wd_prev_frames = frames;
             wd_captured_at_emit = captured;
             stall_wd.on_emit(Instant::now());
-        } else {
-            let expect_motion = input_recent || captured > wd_captured_at_emit;
+        } else if !hold_frames {
+            let expect_motion = !secure_now && !need_local_rebuild
+                && (input_recent || captured > wd_captured_at_emit);
             let action = stall_wd.check(Instant::now(), p2p.is_connected(), expect_motion);
             let keepalive = idle_throttled
                 && last_still_keepalive.elapsed() >= Duration::from_secs(2)
@@ -1117,7 +1406,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                 } else if let Ok((c, enc, name, _dn, rw, rh, nw, nh, nb)) =
                     build_capture(args, None, use_gdi)
                 {
-                    capturer = c; encoder = enc; encoder_name = name;
+                    capturer = Some(c); encoder = enc; encoder_name = name;
                     real_w = rw; real_h = rh; w = nw; h = nh; base = nb;
                     yuv.clear(); scaled_yuv.clear(); mid.clear();
                     repeat_counter = 0; still_polish.reset(Instant::now());

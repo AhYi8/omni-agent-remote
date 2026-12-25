@@ -124,6 +124,17 @@ def unit_tests():
     for frag in ('"streamer_exe"', '"streamer_sha256"',
                  '"streamer_version"'):
         assert frag in gw_src, frag
+    for frag in ('"secure_helper_exe"', '"secure_helper_sha256"',
+                 '"secure_helper_version"', '"secure_helper_protocol"'):
+        assert frag in gw_src, frag
+    install_src = (ROOT / "install.ps1").read_text(encoding="utf-8")
+    for frag in ("-Verb RunAs", "McpGatewaySecureDesktop",
+                 "secure_helper_sha256", "SecureDesktop"):
+        assert frag in install_src, frag
+    agent_src = (ROOT / "agent.ps1").read_text(encoding="ascii")
+    for frag in ("Get-SecureCapability", "enable_secure_helper",
+                 "secure_status", "mcp-gateway-secure-"):
+        assert frag in agent_src, frag
     # coordinate mapping: corners, center, clamping
     assert gw.map_remote_coord(0, 0, 2560, 1600) == (0, 0)
     assert gw.map_remote_coord(1, 1, 2560, 1600) == (2559, 1599)
@@ -641,4 +652,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

@@ -78,7 +78,7 @@ background-clip:content-box}
 ::-webkit-scrollbar-button{display:none!important;width:0!important;height:0!important}
 ::-webkit-scrollbar-button:vertical:start:increment,::-webkit-scrollbar-button:vertical:end:decrement,::-webkit-scrollbar-button:horizontal:start:increment,::-webkit-scrollbar-button:horizontal:end:decrement{display:none!important}
 </style>
-<link rel="stylesheet" href="/static/remote.css?v=0.8.27">
+<link rel="stylesheet" href="/static/remote.css?v=0.8.28">
 <link rel="stylesheet" href="/static/xterm.css?v=0.8.21">
 </head>
 <body>
@@ -136,7 +136,7 @@ background-clip:content-box}
         <button id="hostAdd">生成安装命令</button>
       </div>
       <div id="hostNew" style="margin-top:14px"></div>
-      <p class="muted">在新电脑上以管理员身份运行生成的命令即可：客户端单文件、后台隐藏运行、登录自启，只需能出站访问本站 443，不用开端口、不用装 sshd。安装命令 10 分钟内有效、只能用一次。Windows-MCP 会一并自动安装（无需预装 Python/Node），装好即可用桌面工具。</p>
+      <p class="muted">在新电脑上运行生成的命令即可：系统会自动弹出一次 UAC 请求管理员权限，点“是”后同时装好普通权限客户端和 SYSTEM 锁屏助手，之后 OAR 推送更新不再需要 UAC。安装命令 10 分钟内有效、只能用一次。</p>
     </div>
     <div class="card"><h2>默认设备</h2>
       <div class="row">
@@ -801,6 +801,7 @@ async function loadStatus(){
   $('gwState').textContent = status.disabled ? '已停用' : '运行中';
   $('gwState').style.color = status.disabled ? 'var(--red)' : 'var(--green)';
   renderTokens(); renderHosts(); renderAccess(); renderHostSelects(); renderDevices();
+  loadSecureStatus();
   if(window.termRefreshDevices) termRefreshDevices();
   const ucmd = "powershell -ExecutionPolicy Bypass -Command \"irm '"+
     location.origin+"/uninstall.ps1' | iex\"";
@@ -975,16 +976,50 @@ function renderHostSelects(){
 function renderHosts(){
   const hosts = status.hosts||[];
   if(!hosts.length){ $('hostList').innerHTML='<span class="muted">暂无注册电脑</span>'; return; }
-  $('hostList').innerHTML = '<table><tr><th>名字</th><th>状态</th><th>主机 / 用户</th><th>注册时间</th><th></th></tr>'+
-    hosts.map(h=>`<tr><td>${esc(h.name)}</td>
+  const secTxt = s => ({ready:'已启用',absent:'未启用',starting:'启动中',pending_confirm:'等待 UAC 确认',denied:'已取消确认',locked:'设备已锁屏，解锁后再启用',unknown:'未知',unsupported:'不支持'}[s]||s||'检测中');
+  $('hostList').innerHTML = '<table><tr><th>名字</th><th>状态</th><th>主机 / 用户</th><th>锁屏控制</th><th>注册时间</th><th></th></tr>'+
+    hosts.map(h=>{
+      const sec = (typeof secureStatusMap!=='undefined') && secureStatusMap[h.name];
+      const st = sec ? sec.state : 'unknown';
+      const badge = !h.online || h.os!=='windows' ? '<span class="muted">—</span>' :
+        `<span class="dot ${st==='ready'?'ok':'bad'}"></span>${esc(secTxt(st))}${sec&&sec.version?'<br><span class="muted">v'+esc(sec.version)+'</span>':''}`;
+      const busy = st==='pending_confirm' || st==='starting';
+      const btn = h.os==='windows' && h.online && st!=='ready' ?
+        ` <button class="ghost" ${busy?'disabled':''} onclick="enableSecure(${esc(JSON.stringify(h.name))})">${busy?'处理中…':'启用锁屏控制'}</button>` : '';
+      return `<tr><td>${esc(h.name)}</td>
       <td>${h.disabled?'<span class="dot bad"></span>已停用':(h.online?'<span class="dot ok"></span>在线':'<span class="dot bad"></span>离线')}</td>
       <td>${esc(h.hostname)}<br><span class="muted">${esc(h.username)}</span></td>
+      <td>${badge}${btn}</td>
       <td>${esc(fmtTime(h.created))}</td>
       <td><button class="ghost" onclick="renameHost(${esc(JSON.stringify(h.name))})">改名</button>
       <button class="ghost" onclick="openHostCfg(${esc(JSON.stringify(h.name))})">配置</button>
       <button class="ghost" onclick="updateHost(${esc(JSON.stringify(h.name))})">更新</button>
       <button class="ghost" onclick="toggleHost(${esc(JSON.stringify(h.name))},${h.disabled?'false':'true'})">${h.disabled?'启用':'停用'}</button>
-      <button class="danger" onclick="revokeHost(${esc(JSON.stringify(h.name))})">吊销</button></td></tr>`).join('')+'</table>';
+      <button class="danger" onclick="revokeHost(${esc(JSON.stringify(h.name))})">吊销</button></td></tr>`;}).join('')+'</table>';
+}
+
+let secureStatusMap = {};
+let securePollTimer = null;
+async function loadSecureStatus(){
+  if(securePollTimer){ clearTimeout(securePollTimer); securePollTimer = null; }
+  try{
+    const r = await api('/admin/api/secure/status');
+    secureStatusMap = r.hosts || {};
+    renderHosts();
+    const busy = Object.values(secureStatusMap).some(s=>s && (s.state==='pending_confirm' || s.state==='starting'));
+    if(busy) securePollTimer = setTimeout(loadSecureStatus, 2000);
+  }catch(_){}
+}
+async function enableSecure(name){
+  if(!confirm('启用「'+name+'」的锁屏控制？\n\n本机需要有人点击 UAC 的“是”，后台不能替你确认。')) return;
+  try{
+    const r = await api('/admin/api/secure/enable',{name});
+    const out = r.result || {};
+    toast(out.message || '已请求管理员安装，请在被控机确认 UAC');
+    secureStatusMap[name] = {state: out.state || 'pending_confirm'};
+    renderHosts();
+    securePollTimer = setTimeout(loadSecureStatus, 1500);
+  }catch(e){ toast(e.message); }
 }
 
 let hostCfgName='';
@@ -1271,7 +1306,7 @@ $('pwChange').onclick = async ()=>{
 <script src="/static/xterm.js?v=0.8.21"></script>
 <script src="/static/xterm-addon-fit.js?v=0.8.21"></script>
 <script src="/static/terminal.js?v=0.8.21"></script>
-<script src="/static/remote.js?v=0.8.27"></script>
+<script src="/static/remote.js?v=0.8.28"></script>
 <script>
 // 多屏中控整合：与单屏「远程桌面」完全独立的视图与实例。
 // 每格克隆远控画面 DOM + 独立 createRemotePane 实例（mpane-N），

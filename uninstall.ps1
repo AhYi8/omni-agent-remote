@@ -1,6 +1,14 @@
 # McpGatewayAgent uninstaller. Run as administrator:
 #   irm 'https://<gateway>/uninstall.ps1' | iex
 $ErrorActionPreference = 'Continue'
+try {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $pr = New-Object Security.Principal.WindowsPrincipal($id)
+    if (-not $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        Write-Host 'Please run the uninstaller as administrator.' -ForegroundColor Yellow
+        exit 1
+    }
+} catch {}
 $dir = Join-Path $env:ProgramData 'McpGatewayAgent'
 $cfgPath = Join-Path $dir 'config.json'
 
@@ -24,6 +32,17 @@ try {
 try { Stop-ScheduledTask -TaskName 'McpGatewayAgent' -ErrorAction SilentlyContinue } catch {}
 try { Unregister-ScheduledTask -TaskName 'McpGatewayAgent' -Confirm:$false -ErrorAction SilentlyContinue } catch {}
 Write-Host 'scheduled task removed'
+
+# 2a) Stop and remove the SYSTEM lock-screen helper task.
+try { Stop-ScheduledTask -TaskName 'McpGatewaySecureDesktop' -ErrorAction SilentlyContinue } catch {}
+try { Unregister-ScheduledTask -TaskName 'McpGatewaySecureDesktop' -Confirm:$false -ErrorAction SilentlyContinue } catch {}
+Get-Process secure-helper -ErrorAction SilentlyContinue |
+    ForEach-Object { try { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue } catch {} }
+$secureDir = Join-Path $env:ProgramFiles 'McpGatewayAgentSecure'
+if (Test-Path $secureDir) {
+    try { Remove-Item $secureDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+}
+Write-Host 'lock-screen helper task removed'
 
 # 2b) Remove the Windows-MCP task if our installer created it
 $ourWmcp = Get-ScheduledTask -TaskName 'McpGatewayWindowsMCP' -ErrorAction SilentlyContinue

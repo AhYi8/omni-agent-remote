@@ -256,6 +256,23 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                         (vendor / "streamer-version.txt").read_text().strip()
                         if (vendor / "streamer-version.txt").is_file()
                         else ""),
+                    "secure_helper_exe": (
+                        "secure-helper.exe"
+                        if (vendor / "secure-helper.exe").is_file() else ""),
+                    "secure_helper_sha256": _sha(vendor / "secure-helper.exe"),
+                    "secure_helper_version": (
+                        (vendor / "secure-helper-version.txt").read_text().strip()
+                        if (vendor / "secure-helper-version.txt").is_file()
+                        else ""),
+                    "secure_helper_protocol": 1,
+                    "secure_helper_signature": (
+                        (vendor / "secure-helper.sig").read_text().strip()
+                        if (vendor / "secure-helper.sig").is_file()
+                        else ""),
+                    "secure_helper_public_key": (
+                        (vendor / "secure-helper.pub").read_text().strip()
+                        if (vendor / "secure-helper.pub").is_file()
+                        else ""),
                     "streamer_mac_version": (
                         (vendor / "streamer-mac-version.txt").read_text().strip()
                         if (vendor / "streamer-mac-version.txt").is_file()

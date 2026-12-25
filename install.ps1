@@ -22,12 +22,31 @@ $LogPath    = Join-Path $BaseDir 'agent.log'
 $TaskName   = 'McpGatewayAgent'
 $CurrentUser = "$env:USERDOMAIN\$env:USERNAME"
 
-# --- must run elevated (writes ProgramData, registers the task) ---
+# Default onboarding: request one UAC confirmation, then continue elevated.
 $identity  = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal($identity)
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    Write-Host 'Please re-run this installer as administrator.' -ForegroundColor Red
-    exit 1
+    Write-Host 'Requesting administrator permission for lock-screen support (UAC)...' -ForegroundColor Yellow
+    $serverHttp = ($Server -replace '^wss://', 'https://' -replace '^ws://', 'http://') -replace '/agent$', ''
+    $self = ''
+    if ($PSCommandPath) { $self = $PSCommandPath }
+    if (-not $self -or -not (Test-Path -LiteralPath $self)) {
+        $self = Join-Path $env:TEMP ('mcp-gateway-install-' + [guid]::NewGuid().ToString('N') + '.ps1')
+        $selfUrl = "$serverHttp/install.ps1"
+        if ($Code -and $Code -notlike '__CODE__') {
+            $selfUrl += '?code=' + [uri]::EscapeDataString($Code)
+        }
+        Invoke-WebRequest -Uri $selfUrl -OutFile $self -UseBasicParsing
+    }
+    $quoted = '"' + $self + '"'
+    $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $quoted)
+    try {
+        $p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -ArgumentList $argList
+        exit $p.ExitCode
+    } catch {
+        Write-Host 'UAC was not granted; installation cancelled. Run the command again when administrator approval is available.' -ForegroundColor Yellow
+        exit 1
+    }
 }
 
 New-Item -ItemType Directory -Path $BaseDir -Force | Out-Null
@@ -246,6 +265,122 @@ $taskPrincipal = New-ScheduledTaskPrincipal -UserId $CurrentUser `
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
     -Settings $settings -Principal $taskPrincipal -Force | Out-Null
 Write-Host "scheduled task '$TaskName' registered (AtLogOn, $CurrentUser, hidden)"
+
+# Lock-screen helper: only an elevated installer may register the SYSTEM task.
+$SecureDir = Join-Path $env:ProgramFiles 'McpGatewayAgentSecure'
+try {
+    $sm = Invoke-RestMethod "$baseUrl/downloads/manifest.json" -TimeoutSec 20
+    if ($sm.secure_helper_sha256 -and $sm.secure_helper_version) {
+        $sha = "$($sm.secure_helper_sha256)".ToLower()
+        $ver = "$($sm.secure_helper_version)"
+        New-Item -ItemType Directory -Path (Join-Path $SecureDir "versions\$sha") -Force | Out-Null
+        $dst = Join-Path $SecureDir "versions\$sha\secure-helper.exe"
+        $need = -not (Test-Path $dst) -or
+            ((Get-FileHash $dst -Algorithm SHA256).Hash.ToLower() -ne $sha)
+        if ($need) {
+            $tmpH = Join-Path $env:TEMP ("secure-helper-" + [guid]::NewGuid().ToString('N') + ".exe")
+            Invoke-WebRequest "$baseUrl/downloads/secure-helper.exe" -OutFile $tmpH -UseBasicParsing -TimeoutSec 300
+            if ((Get-FileHash $tmpH -Algorithm SHA256).Hash.ToLower() -ne $sha) {
+                throw 'secure-helper sha256 mismatch'
+            }
+            Move-Item $tmpH $dst -Force
+        }
+        $proto = if ($sm.secure_helper_protocol) { [int]$sm.secure_helper_protocol } else { 1 }
+        $curObj = [ordered]@{
+            version = $ver; sha256 = $sha
+            file = "versions\$sha\secure-helper.exe"
+            protocol = $proto
+        }
+        $curPath = Join-Path $SecureDir 'current.json'
+        $curObj | ConvertTo-Json -Depth 4 | Set-Content $curPath -Encoding ascii
+        $upd = [ordered]@{
+            base_url = $baseUrl
+            update_enabled = $true
+            update_public_key = "$($sm.secure_helper_public_key)"
+            require_signature = [bool]($sm.secure_helper_public_key)
+        }
+        $upd | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $SecureDir 'config.json') -Encoding ascii
+        $launcher = Join-Path $SecureDir 'launcher.ps1'
+        @'
+$ErrorActionPreference = 'Continue'
+$root = $PSScriptRoot
+$useFallback = $false
+$lastBadKey = ''
+$badCount = 0
+function Read-Current([string]$name) {
+    $path = Join-Path $root $name
+    if (-not (Test-Path $path)) { return $null }
+    try { return Get-Content $path -Raw | ConvertFrom-Json } catch { return $null }
+}
+function Resolve-Helper($cur) {
+    if (-not $cur -or -not $cur.file) { return $null }
+    $exe = Join-Path $root "$($cur.file)"
+    if (-not (Test-Path $exe)) { return $null }
+    $want = "$($cur.sha256)".ToLower()
+    if ($want -and (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower() -ne $want) { return $null }
+    return $exe
+}
+while ($true) {
+    $cur = if ($useFallback) { Read-Current 'previous.json' } else { Read-Current 'current.json' }
+    $exe = Resolve-Helper $cur
+    if (-not $exe) {
+        if (-not $useFallback -and (Resolve-Helper (Read-Current 'previous.json'))) {
+            $bad = Read-Current 'current.json'
+            if ($bad -and $bad.sha256) {
+                Set-Content (Join-Path $root 'bad.sha') "$($bad.sha256)" -Encoding ascii -NoNewline
+            }
+            $useFallback = $true
+            $badCount = 0
+            continue
+        }
+        Start-Sleep -Seconds 2
+        continue
+    }
+    try {
+        $p = Start-Process -FilePath $exe -ArgumentList '--broker' -WindowStyle Hidden -PassThru
+        $p.WaitForExit()
+        $code = $p.ExitCode
+    } catch { $code = 1 }
+    if ($code -eq 0) {
+        $useFallback = $false
+        $badCount = 0
+        $lastBadKey = ''
+        continue
+    }
+    $key = if ($cur -and $cur.sha256) { "$($cur.sha256)" } else { $exe }
+    if ($key -eq $lastBadKey) { $badCount++ } else { $lastBadKey = $key; $badCount = 1 }
+    if ($badCount -ge 3 -and -not $useFallback -and (Resolve-Helper (Read-Current 'previous.json'))) {
+        if ($cur -and $cur.sha256) {
+            Set-Content (Join-Path $root 'bad.sha') "$($cur.sha256)" -Encoding ascii -NoNewline
+        }
+        $useFallback = $true
+        $badCount = 0
+        continue
+    }
+    Start-Sleep -Seconds 2
+}
+'@ | Set-Content $launcher -Encoding ascii
+        $secTask = 'McpGatewaySecureDesktop'
+        try { Stop-ScheduledTask -TaskName $secTask -ErrorAction SilentlyContinue } catch {}
+        $secAction = New-ScheduledTaskAction -Execute 'powershell.exe' `
+            -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$launcher`""
+        $secTrigger = New-ScheduledTaskTrigger -AtStartup
+        $secSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries `
+            -DontStopIfGoingOnBatteries -RestartCount 999 `
+            -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) `
+            -MultipleInstances IgnoreNew -StartWhenAvailable
+        $secPrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' `
+            -LogonType ServiceAccount -RunLevel Highest
+        Register-ScheduledTask -TaskName $secTask -Action $secAction -Trigger $secTrigger `
+            -Settings $secSettings -Principal $secPrincipal -Force | Out-Null
+        Start-ScheduledTask -TaskName $secTask
+        Write-Host "lock-screen helper installed (SYSTEM task '$secTask', version $ver)"
+    } else {
+        Write-Host 'server manifest has no lock-screen helper yet; skipped'
+    }
+} catch {
+    Write-Host "lock-screen helper setup failed: $($_.Exception.Message)" -ForegroundColor Yellow
+}
 
 # --- start now and wait up to 30s for hello_ok / enrolled in the log ---
 $logOffset = 0

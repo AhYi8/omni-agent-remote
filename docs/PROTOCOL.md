@@ -18,7 +18,9 @@
   - `req`：调用请求，`method` 取值：`mcp_call`/`tools_list`（桌面工具）、
     `exec`（命令）、`file_read`/`file_write`、`get_config`/`set_config`、`update`、
     远控类 `start_stream`/`stop_stream`/`stream_set`/`stream_status`/
-    `stream_feedback`/`remote_input`/`webrtc_offer`、`ping`；客户端以 `res` 回结果。
+    `stream_feedback`/`remote_input`/`webrtc_offer`、锁屏能力 `secure_status`/
+    `enable_secure_helper`、`ping`；客户端以 `res` 回结果。`enable_secure_helper`
+    只在被控机当前会话发起一次本机 UAC 确认，不具备后台静默提权能力。
   - `error`：协议错误（如期望 hello/enroll 却收到其它首帧）。
 - RPC 并发与时限（任务 8）：网关 `req` 带 `deadline_ms`（= 网关侧超时）。
   客户端 `ping`/`stream_status` 走快速通道，不排在长命令后面；其余 RPC
@@ -40,11 +42,15 @@
 `gateway_version`、`client_version`/`client_sha256`（agent.ps1）、
 `mac_client_version`/`mac_client_sha256`（agent.py）、
 `streamer_version`/`streamer_sha256`/`streamer_exe`、
+`secure_helper_version`/`secure_helper_sha256`/`secure_helper_exe`/`secure_helper_protocol`/
+`secure_helper_signature`/`secure_helper_public_key`（Windows 锁屏助手；签名与公钥可选，部署时就绪才启用）、
 `ffmpeg_version`/`ffmpeg_sha256`/`ffmpeg_exe`、
 `windows_mcp_version`/`wheel`/`wheel_sha256`、
 `windows_mcp_exe`/`windows_mcp_exe_version`/`windows_mcp_exe_sha256`、
 `macos_mcp_version`/`macos_mcp_binary`/`macos_mcp_arm64_sha256`/`macos_mcp_x86_64_sha256`。
 sha256 按生产文件字节计算（CRLF），改行尾等于改版本，禁止无谓转换。
+提供 `secure_helper_public_key` 时，`secure_helper_signature` 必须是 Ed25519 对
+`v1|<version>|<sha256>|<protocol>` 的 base64 签名；broker 验签失败会保留旧版本。
 
 ## 3. MCP 工具清单 — Muse 维护
 
@@ -88,7 +94,7 @@ sha256 按生产文件字节计算（CRLF），改行尾等于改版本，禁止
 | `action` | 浏览器 → streamer | `name: string`（已实现：`"lock_screen"` / `"restart_explorer"` / `"force_idr"` / `"release_mods"` / `"open_tcc_screen_recording"` / `"open_tcc_accessibility"` / `"check_tcc"`） | 触发被控端快捷系统操作、刷新关键帧或打开 macOS 系统设置对应 TCC 权限页。 |
 | `stats` | streamer → 浏览器 | `actual_fps: f64`、`target_fps: u32`、`bitrate_kbps: u32`、`enc_w: usize`、`enc_h: usize`、`capture: "dxgi"\|"wgc"\|"gdi"\|"sck"`、`encoder: string`、`capture_ms: u64`、`encode_ms: u64`、`idle: bool`、`power_save: bool` | 每 2s 推送一次实时采/编状态与节能状态供 HUD 展示；`idle=true` 表示静止节能降帧中（无键鼠输入且无画面变化超 1.5s，降到 2fps，输入/画面变化瞬间恢复）。 |
 | `cursor` | streamer → 浏览器 | `shape: string`（CSS 光标名：`default`/`text`/`wait`/`crosshair`/`nwse-resize`/`nesw-resize`/`ew-resize`/`ns-resize`/`move`/`not-allowed`/`pointer`/`progress`/`help`） | 每 40ms 轮询宿主光标，仅变化时推送。 |
-| `notice` | streamer → 浏览器 | `code: string`、`message: string`（已实现 `code`：`"secure_desktop"` / `"monitor_switch_failed"` / `"display_rebuilt"` / `"file_down_err"` / `"display_asleep"`） | 向远控页推送异常/受阻提示（如锁屏或 UAC 安全桌面采集受阻）；macOS 端显示器拓扑变化自动重建成功后推 `display_rebuilt`；Windows 端推流中判定为显示器睡眠（非锁屏，`is_secure_desktop()` 为假）且持续未恢复时推 `display_asleep`，画面恢复后前端自动清除提示。 |
+| `notice` | streamer → 浏览器 | `code: string`、`message: string`（已实现 `code`：`"secure_desktop"` / `"secure_desktop_unavailable"` / `"monitor_switch_failed"` / `"display_rebuilt"` / `"file_down_err"` / `"display_asleep"`） | 向远控页推送异常/受阻提示；Windows 锁屏由本机 SYSTEM 锁屏助手接管时继续输出真实安全桌面帧，助手缺失或协议不兼容时推 `secure_desktop_unavailable`，前端不再把旧帧显示为实时并停止自动清除该提示；解锁后真实帧恢复才清除。 |
 | `clipboard` | 双向 | `text: string` | 文本剪贴板同步（streamer 每 400ms 轮询剪贴板序号，变化时推送；写回时更新序号防回环）。注：实际 `type` 名为 `clipboard` 而非 `clip`。 |
 | `clip_img_start` | 双向 | `id: u32`、`total: usize`（完整 base64 长度） | 剪贴板图片分片开始（无单独 `clip_img` 类型；入站上限 12 MiB base64）。 |
 | `clip_img_chunk` | 双向 | `id: u32`、`data: string`（每片 24 KiB base64 字符） | 剪贴板图片分片数据。浏览器 → streamer 为 32-bit BGRA DIB（40 字节头，无 BMP 文件头）；streamer → 浏览器为完整 BMP（含 14 字节文件头）。 |

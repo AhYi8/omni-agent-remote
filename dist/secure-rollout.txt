@@ -1,0 +1,25 @@
+OAR lock-screen online test deployment (updated 2026-12-25)
+
+Status: deployed to production and confirmed working on Dell via online test.
+Production gateway: 0.8.28
+Windows client: 0.6.28
+Streamer: 0.2.1
+Streamer SHA256: e181c8bd2224b823cc1e9ad5acbb663faab4f3235ff34dea0abf64eba74ad2ae
+Secure helper: 0.1.2
+Secure helper SHA256: 2d23b0de645f0a32d257bd051c57569e874d00160728d4c1d7c81096e8bd113d
+
+Verified behavior:
+- Dell enters Winlogon lock screen, helper captures live frames and streamer reports capture="secure".
+- Old helper 0.1.1 received input but SendInput returned ERROR_ACCESS_DENIED (5).
+- Helper 0.1.2 requests full desktop access (0x01FF, including DESKTOP_JOURNALPLAYBACK); live log shows input batches applied without error after upgrading.
+- User confirmed mouse and keyboard work on the Dell lock screen, then unlocked normally.
+
+Rollback material on production server:
+- code snapshot: /opt/mcp-gateway-docker/.backup-20261225-lock
+- previous pre-feature gateway image: mcp-gateway:backup-0.8.27-20261225
+- docker-compose.yml and mediamtx.yml were not overwritten
+
+Remaining notes:
+- No Ed25519 signing key is configured; privileged updates rely on pinned HTTPS + SHA-256.
+- Worker intentionally keeps desktop handles for its thread lifetime; small per-lock-cycle handle retention until worker restart.
+- macOS was not changed by this deployment.

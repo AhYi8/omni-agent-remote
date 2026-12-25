@@ -1,8 +1,8 @@
 //! Input event schema and Windows enigo/Win32 keyboard & mouse injection.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct InputEvent {
     #[serde(rename = "type")]
     pub kind: String,

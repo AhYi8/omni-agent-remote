@@ -30,6 +30,7 @@ mod qos;
 mod video_queue;
 mod rtsp;
 mod scale;
+mod secure_desktop;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 mod p2p;
 mod mac_input;

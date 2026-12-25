@@ -47,9 +47,9 @@ PYEOF
 # Optional native streamer.exe (built by build-streamer.yml from
 # streamer/; scrap/hwcodec reused from RustDesk). Supply a pinned
 # release asset at image build; without it clients use ffmpeg.
-ARG STREAMER_EXE_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-v0.1.47/streamer-0.1.47.exe"
-ARG STREAMER_EXE_SHA256="19b3d15a6f113be9efa8ddf6c195e33e649056f6105544d88cddcb5ba00ef2d3"
-ARG STREAMER_VERSION="0.1.47"
+ARG STREAMER_EXE_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-v0.2.0/streamer-0.2.0.exe"
+ARG STREAMER_EXE_SHA256="5600d0bb2f314301f189559c6ac43f43437b9639ee00393e3714b9b7f6115d54"
+ARG STREAMER_VERSION="0.2.0"
 ENV STREAMER_EXE_URL=$STREAMER_EXE_URL STREAMER_EXE_SHA256=$STREAMER_EXE_SHA256 STREAMER_VERSION=$STREAMER_VERSION
 RUN python3 - <<'PYEOF'
 import hashlib, os, pathlib, urllib.request
@@ -61,6 +61,33 @@ if url:
     assert sha and hashlib.sha256(data).hexdigest() == sha, "streamer sha mismatch"
     pathlib.Path("/app/vendor/streamer.exe").write_bytes(data)
     pathlib.Path("/app/vendor/streamer-version.txt").write_text(ver or "pinned")
+PYEOF
+# Privileged Windows lock-screen helper. Pinned by SHA and optional Ed25519
+# metadata signature; empty URL keeps existing deployments buildable.
+ARG SECURE_HELPER_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-v0.2.0/secure-helper-0.1.0.exe"
+ARG SECURE_HELPER_SHA256="24c0d25e0e6b007802c3366f46c587eb206b3bc56cf13c80aa1712c4fd18f318"
+ARG SECURE_HELPER_VERSION="0.1.0"
+ARG SECURE_HELPER_SIGNATURE=""
+ARG SECURE_HELPER_PUBLIC_KEY=""
+ENV SECURE_HELPER_URL=$SECURE_HELPER_URL SECURE_HELPER_SHA256=$SECURE_HELPER_SHA256 \
+    SECURE_HELPER_VERSION=$SECURE_HELPER_VERSION SECURE_HELPER_SIGNATURE=$SECURE_HELPER_SIGNATURE \
+    SECURE_HELPER_PUBLIC_KEY=$SECURE_HELPER_PUBLIC_KEY
+RUN python3 - <<'PYEOF'
+import hashlib, os, pathlib, urllib.request
+url = os.environ.get("SECURE_HELPER_URL", "")
+sha = os.environ.get("SECURE_HELPER_SHA256", "")
+ver = os.environ.get("SECURE_HELPER_VERSION", "0.1.0")
+if url:
+    data = urllib.request.urlopen(url, timeout=600).read()
+    assert sha and hashlib.sha256(data).hexdigest() == sha, "secure helper sha mismatch"
+    pathlib.Path("/app/vendor/secure-helper.exe").write_bytes(data)
+    pathlib.Path("/app/vendor/secure-helper-version.txt").write_text(ver)
+    sig = os.environ.get("SECURE_HELPER_SIGNATURE", "").strip()
+    pub = os.environ.get("SECURE_HELPER_PUBLIC_KEY", "").strip()
+    if sig:
+        pathlib.Path("/app/vendor/secure-helper.sig").write_text(sig)
+    if pub:
+        pathlib.Path("/app/vendor/secure-helper.pub").write_text(pub)
 PYEOF
 # Optional native macOS streamer binaries (built via manual build-streamer-mac.yml).
 # Leave URLs empty when not yet published so image builds stay unblocked.

@@ -832,7 +832,8 @@ function remoteSetMode(mode){
   if(typeof paneSyncMobileUi === 'function') paneSyncMobileUi();
   if(remote){
     remoteHudUpdate();
-    if(remote.noticeCode !== 'secure_desktop' && remote.noticeCode !== 'display_asleep'){
+    if(remote.noticeCode !== 'secure_desktop' && remote.noticeCode !== 'display_asleep' &&
+       remote.noticeCode !== 'secure_desktop_unavailable'){
       remoteStatus(remoteConnectedStatusText(remote));
     }
   }
@@ -2128,7 +2129,9 @@ async function remoteConnectWhep(reason){
     const wasFailing = (cur.failCount || 0) > 0;
     cur.failSince = 0; cur.failCount = 0; cur.lastWhepError = null;
     if(wasFailing){ toast('画面已恢复'); paneEmit('recovered', {via: 'whep', host: paneHost || ''}); }
-    cur.noticeCode = null; cur.noticeAt = 0; cur.noticeFrames = 0;
+    if(cur.noticeCode !== 'secure_desktop_unavailable'){
+      cur.noticeCode = null; cur.noticeAt = 0; cur.noticeFrames = 0;
+    }
     remoteStatus(remoteConnectedStatusText(cur));
   }catch(e){
     if(whepStale()){
@@ -2186,7 +2189,8 @@ function remoteWatchVideoFrames(cur, video){
     if(binding && remoteVideoMetrics(cur) === binding){
       if(Number.isFinite(frame?.presentedFrames)) binding.render = {presented:frame.presentedFrames};
       remoteMarkFrame();
-      if((cur.noticeCode === 'secure_desktop' || cur.noticeCode === 'display_asleep') &&
+      if((cur.noticeCode === 'secure_desktop' || cur.noticeCode === 'display_asleep' ||
+          cur.noticeCode === 'secure_desktop_unavailable') &&
          Date.now() - (cur.noticeAt || 0) >= 500){
         cur.noticeFrames = (cur.noticeFrames || 0) + 1;
         if(cur.noticeFrames >= 2) remoteClearSecureNotice();
@@ -2198,7 +2202,8 @@ function remoteWatchVideoFrames(cur, video){
 function remoteClearSecureNotice(){
   // 锁屏与屏幕睡眠两类提示都需要在画面恢复后自动消失
   if(!remote || (remote.noticeCode !== 'secure_desktop' &&
-                 remote.noticeCode !== 'display_asleep')) return;
+                 remote.noticeCode !== 'display_asleep' &&
+                 remote.noticeCode !== 'secure_desktop_unavailable')) return;
   remote.noticeCode = null;
   remote.noticeAt = 0;
   remote.noticeFrames = 0;
@@ -2209,7 +2214,8 @@ function remoteClearSecureNotice(){
 function remoteWatchStall(){
   if(!remote || remote.reconnecting || remoteVideoMetrics(remote)?.route !== 'whep') return;
   if(document.hidden || remote.noticeCode === 'secure_desktop' ||
-     remote.noticeCode === 'display_asleep') return;
+     remote.noticeCode === 'display_asleep' ||
+     remote.noticeCode === 'secure_desktop_unavailable') return;
   const v = $('remoteVideo');
   if(v.paused || v.ended) return;
   if(v.currentTime !== remote.lastVideoTime) remoteMarkFrame();
@@ -2348,7 +2354,8 @@ async function remoteCheckLag(){
     const lagMs = sample.lagMs;
     if(!Number.isFinite(lagMs) || cur.feedbackEpoch !== epoch ||
        document.hidden || m.video.paused || m.video.ended ||
-       cur.noticeCode === 'secure_desktop' || cur.noticeCode === 'display_asleep'){
+       cur.noticeCode === 'secure_desktop' || cur.noticeCode === 'display_asleep' ||
+       cur.noticeCode === 'secure_desktop_unavailable'){
       m.lagBad = 0;
       m.manualLagBad = 0;
       return;
@@ -2864,7 +2871,8 @@ let remoteTryP2p = async function remoteTryP2p(){
         cur.pingTimer = setInterval(sendPing, 2000);
         remoteHudUpdate();
         if(cur.noticeCode !== 'secure_desktop' &&
-           cur.noticeCode !== 'display_asleep'){
+           cur.noticeCode !== 'display_asleep' &&
+           cur.noticeCode !== 'secure_desktop_unavailable'){
           remoteStatus(remoteConnectedStatusText(cur));
         }
       }
@@ -2970,7 +2978,8 @@ let remoteTryP2p = async function remoteTryP2p(){
             cur.noticeFrames = 0;
           }else{
             cur.noticeCode = msg.code || '';
-            if(cur.noticeCode === 'display_asleep'){
+            if(cur.noticeCode === 'display_asleep' ||
+               cur.noticeCode === 'secure_desktop_unavailable'){
               cur.noticeAt = Date.now();
               cur.noticeFrames = 0;
             }
@@ -2994,7 +3003,8 @@ let remoteTryP2p = async function remoteTryP2p(){
           }
           if(typeof msg.power_save === 'boolean') remoteSyncPowerUi(msg.power_save);
           if((cur.noticeCode === 'secure_desktop' ||
-              cur.noticeCode === 'display_asleep') &&
+              cur.noticeCode === 'display_asleep' ||
+              cur.noticeCode === 'secure_desktop_unavailable') &&
              Number(msg.actual_fps) > 0 &&
              Date.now() - (cur.noticeAt || 0) >= 2000){
             remoteClearSecureNotice();

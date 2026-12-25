@@ -5,7 +5,7 @@
 # Config: %ProgramData%\McpGatewayAgent\config.json
 # Log:    %ProgramData%\McpGatewayAgent\agent.log (events/errors only, rotated)
 
-$script:ClientVersion = '0.6.27'
+$script:ClientVersion = '0.6.28'
 $ErrorActionPreference = 'Continue'
 # Hide our own console window immediately: -WindowStyle Hidden alone
 # still leaves a blank console window on some systems, and closing it
@@ -104,7 +104,6 @@ function Save-Config {
         Write-Log "config save failed: $($_.Exception.Message)"
     }
 }
-
 # ---------- WebSocket helpers ----------
 
 function Send-WsText {
@@ -1164,6 +1163,13 @@ function Handle-Request {
             'update' {
                 $result = Invoke-UpdateCheck $script:Config
             }
+            'secure_status' {
+                Update-SecureAttemptState
+                $result = Get-SecureCapability
+            }
+            'enable_secure_helper' {
+                $result = Invoke-EnableSecureHelper
+            }
             'start_stream' {
                 $result = Invoke-StartStream $Msg.params
             }
@@ -1617,6 +1623,149 @@ function Test-TcpReachable {
     } catch { return $false } finally { $client.Close() }
 }
 
+# Lock-screen helper capability and admin bootstrap (kept ASCII for PS5.1).
+$script:SecureElevateProc = $null
+$script:SecureLastAttempt = ''
+$script:SecureAttemptAt = [datetime]::MinValue
+
+function Get-SecureCapability {
+    $elevated = $false
+    try {
+        $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $elevated = (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch {}
+    $root = Join-Path $env:ProgramFiles 'McpGatewayAgentSecure'
+    $curPath = Join-Path $root 'current.json'
+    $task = $null
+    try { $task = Get-ScheduledTask -TaskName 'McpGatewaySecureDesktop' -ErrorAction SilentlyContinue } catch {}
+    $version = ''
+    if (Test-Path $curPath) {
+        try { $version = "$((Get-Content $curPath -Raw -Encoding UTF8 | ConvertFrom-Json).version)" } catch {}
+    }
+    $sessionId = (Get-Process -Id $PID).SessionId
+    $names = @()
+    try {
+        $names = @(Get-ChildItem '\\.\pipe\' -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.Name })
+    } catch {}
+    $brokerPipe = $names -contains 'mcp-gateway-secure-ctl'
+    $workerPipe = $names -contains "mcp-gateway-secure-$sessionId"
+    $state = 'absent'
+    if ($task -and $task.State -eq 'Running' -and $brokerPipe -and $workerPipe) {
+        $state = 'ready'
+    } elseif ($task -and $task.State -eq 'Running') {
+        $state = 'starting'
+    } elseif ($script:SecureLastAttempt -eq 'pending') {
+        $state = 'pending_confirm'
+    } elseif ($script:SecureLastAttempt -eq 'denied' -and
+              ((Get-Date) - $script:SecureAttemptAt).TotalMinutes -lt 5) {
+        $state = 'denied'
+    } elseif (@(Get-Process -Name LogonUI -ErrorAction SilentlyContinue |
+            Where-Object { $_.SessionId -eq $sessionId }).Count -gt 0) {
+        $state = 'locked'
+    }
+    return [ordered]@{
+        state = $state
+        version = $version
+        protocol = 1
+        elevated = $elevated
+        broker = $brokerPipe
+        worker = $workerPipe
+    }
+}
+
+function Update-SecureAttemptState {
+    if ($script:SecureLastAttempt -ne 'pending') { return }
+    $resultPath = $script:SecureResultPath
+    if ($resultPath -and (Test-Path -LiteralPath $resultPath)) {
+        $code = 1
+        try { $code = [int](Get-Content -LiteralPath $resultPath -Raw -Encoding ASCII).Trim() } catch {}
+        try { Remove-Item -LiteralPath $resultPath -Force -ErrorAction SilentlyContinue } catch {}
+        if ($code -eq 0) {
+            $script:SecureLastAttempt = ''
+        } else {
+            $script:SecureLastAttempt = 'denied'
+            $script:SecureAttemptAt = Get-Date
+        }
+    }
+}
+
+function Invoke-EnableSecureHelper {
+    Update-SecureAttemptState
+    if ($script:SecureLastAttempt -eq 'pending') {
+        return [ordered]@{ ok = $true; state = 'pending_confirm'
+                           message = 'Admin install requested; confirm UAC on the target' }
+    }
+    $cap = Get-SecureCapability
+    if ($cap.state -eq 'ready') {
+        return [ordered]@{ ok = $true; state = 'ready'; message = 'Lock-screen control is enabled' }
+    }
+    $sessionId = (Get-Process -Id $PID).SessionId
+    try {
+        $logonUi = @(Get-Process -Name LogonUI -ErrorAction SilentlyContinue |
+            Where-Object { $_.SessionId -eq $sessionId })
+        if ($logonUi.Count -gt 0) {
+            return [ordered]@{ ok = $false; state = 'locked'
+                               message = 'Device is locked; unlock it locally, then click Enable again' }
+        }
+    } catch {}
+    $server = "$($script:Config.server)"
+    $base = ($server -replace '^wss://', 'https://' -replace '^ws://', 'http://') -replace '/agent$', ''
+    if (-not $base) { throw 'config server missing' }
+    $tmp = Join-Path $env:TEMP ('mcp-gateway-install-' + [guid]::NewGuid().ToString('N') + '.ps1')
+    Invoke-WebRequest "$base/install.ps1" -OutFile $tmp -UseBasicParsing -TimeoutSec 30
+    $wrapper = Join-Path $script:BaseDir 'secure-uac.ps1'
+    $resultPath = Join-Path $script:BaseDir 'secure-uac-result.txt'
+    if (Test-Path -LiteralPath $resultPath) {
+        Remove-Item -LiteralPath $resultPath -Force -ErrorAction SilentlyContinue
+    }
+    @'
+$ErrorActionPreference = 'Stop'
+$code = 1223
+try {
+    $arg = "-NoProfile -ExecutionPolicy Bypass -File `"$($args[0])`""
+    $p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -PassThru -Wait -ArgumentList $arg
+    $code = $p.ExitCode
+} catch {
+    $code = 1223
+}
+Set-Content -LiteralPath $args[1] -Value $code -Encoding ascii
+'@ | Set-Content -LiteralPath $wrapper -Encoding ascii
+    try {
+        $wrapperArg = "-NoProfile -ExecutionPolicy Bypass -File `"$wrapper`" `"$tmp`" `"$resultPath`""
+        $script:SecureLastAttempt = 'pending'
+        $script:SecureResultPath = $resultPath
+        $script:SecureAttemptAt = Get-Date
+        [void](Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden `
+            -ArgumentList $wrapperArg -PassThru)
+        Write-Log 'secure helper admin install requested (UAC)'
+        return [ordered]@{ ok = $true; state = 'pending_confirm'
+                           message = 'Admin install requested; confirm UAC on the target' }
+    } catch {
+        $script:SecureLastAttempt = 'denied'
+        $script:SecureAttemptAt = Get-Date
+        Write-Log "secure helper admin install cancelled/failed: $($_.Exception.Message)"
+        return [ordered]@{ ok = $false; state = 'denied'
+                           message = 'Admin confirmation was not granted; lock-screen control disabled' }
+    }
+}
+
+function Request-SecureHelperUpdateCheck {
+    try {
+        $pipe = New-Object IO.Pipes.NamedPipeClientStream(
+            '.', 'mcp-gateway-secure-ctl', [IO.Pipes.PipeDirection]::Out)
+        try {
+            $pipe.Connect(300)
+            $sw = New-Object IO.StreamWriter($pipe)
+            $sw.AutoFlush = $true
+            $sw.WriteLine('check_now')
+            $sw.Dispose()
+        } finally {
+            $pipe.Dispose()
+        }
+    } catch {}
+}
 # 443 relay bridge: ffmpeg publishes RTSP to a loopback listener; this
 # runspace forwards those bytes over an independent WSS connection to
 # the gateway /remote-tunnel (the RPC channel must not block). Used
@@ -2592,6 +2741,8 @@ function Invoke-UpdateCheck {
     try {
         $base = ($Cfg.server -replace '^wss://', 'https://' -replace '^ws://', 'http://') -replace '/agent$', ''
         $manifest = Invoke-RestMethod "$base/downloads/manifest.json" -TimeoutSec 20
+        # Ask the SYSTEM broker (if installed) to check the same manifest now.
+        Request-SecureHelperUpdateCheck
         # repair: disable Windows-MCP control gate on managed installs
         $startBat = Join-Path $script:BaseDir 'windows-mcp-start.bat'
         if ((Test-Path (Join-Path $script:BaseDir 'wmcp-version.txt')) -and
