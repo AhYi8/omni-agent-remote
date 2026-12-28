@@ -1030,6 +1030,14 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     "encoder": "videotoolbox_h264",
                     "idle": idle_throttled,
                     "power_save": power_save,
+                    "frame_timing": serde_json::json!({
+                        "clock": "sender_monotonic",
+                        "sample_stride": crate::frame_metrics::DEFAULT_SAMPLE_STRIDE,
+                        "window_capacity": crate::frame_metrics::DEFAULT_WINDOW_CAPACITY,
+                        "capture_wait_ms": serde_json::Value::Null,
+                        "encode_ms": serde_json::Value::Null,
+                        "queue_wait_ms": p2p.queue_wait_stats().map(crate::frame_metrics::StageStats::to_json),
+                    }),
                 })
                 .to_string(),
             );

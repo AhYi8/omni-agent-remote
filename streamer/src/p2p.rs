@@ -261,6 +261,7 @@ pub struct P2pHandle {
     urgent_kf_req: Arc<AtomicBool>,
     dc_opened: Arc<AtomicBool>,
     full_drops: Arc<std::sync::atomic::AtomicU64>,
+    queue_wait_stats: Arc<std::sync::Mutex<Option<crate::frame_metrics::StageStats>>>,
 }
 
 impl P2pHandle {
@@ -279,6 +280,8 @@ impl P2pHandle {
         let dc_opened = Arc::new(AtomicBool::new(false));
         let full_drops = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let thread_drops = Arc::clone(&full_drops);
+        let queue_wait_stats = Arc::new(std::sync::Mutex::new(None));
+        let thread_qw_stats = Arc::clone(&queue_wait_stats);
         let conn_flag = Arc::clone(&connected);
         let kf_flag = Arc::clone(&keyframe_req);
         let urgent_kf_flag = Arc::clone(&urgent_kf_req);
@@ -289,7 +292,7 @@ impl P2pHandle {
                 from_feature_flags().install_process_default();
                 run_loop(
                     cmd_rx, frame_rx, dc_out_rx, input_tx, ctrl_tx, conn_flag, kf_flag,
-                    urgent_kf_flag, dco_flag, thread_drops, permission,
+                    urgent_kf_flag, dco_flag, thread_drops, thread_qw_stats, permission,
                 );
             })
             .expect("spawn p2p thread");
@@ -302,6 +305,7 @@ impl P2pHandle {
             urgent_kf_req,
             dc_opened,
             full_drops,
+            queue_wait_stats,
         }
     }
 
@@ -331,6 +335,12 @@ impl P2pHandle {
 
     pub fn send_dc_json(&self, json: String) {
         let _ = self.dc_out_tx.try_send(json);
+    }
+
+    /// Latest aggregated P2P queue wait p50/p95 (updated periodically, zero hot-path lock).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn queue_wait_stats(&self) -> Option<crate::frame_metrics::StageStats> {
+        self.queue_wait_stats.lock().ok().and_then(|g| *g)
     }
 
     pub fn accept_offer(&self, sdp: String) -> anyhow::Result<String> {
@@ -589,6 +599,7 @@ fn run_loop(
     urgent_kf_flag: Arc<AtomicBool>,
     dco_flag: Arc<AtomicBool>,
     full_drops: Arc<std::sync::atomic::AtomicU64>,
+    queue_wait_stats: Arc<std::sync::Mutex<Option<crate::frame_metrics::StageStats>>>,
     permission: Permission,
 ) {
     let mut session: Option<Session> = None;
@@ -603,6 +614,11 @@ fn run_loop(
     let mut last_clip_img_hash: u64 = 0;
     let mut out_img_id: u32 = 1;
     let mut queue_window = QueueWindow::default();
+    let mut queue_wait_ring = crate::frame_metrics::DurationRing::new(
+        crate::frame_metrics::DEFAULT_WINDOW_CAPACITY,
+        crate::frame_metrics::DEFAULT_SAMPLE_STRIDE,
+    );
+    let mut queue_stats_pub_at = Instant::now();
     let mut queue_log_at = Instant::now();
 
     loop {
@@ -644,7 +660,9 @@ fn run_loop(
         while let Ok(f) = frame_rx.try_recv() {
             if observe {
                 if let Some(queued_at) = f.queued_at {
-                    queue_window.record_wait(queued_at.elapsed());
+                    let wait = queued_at.elapsed();
+                    queue_window.record_wait(wait);
+                    queue_wait_ring.record(wait);
                     observed_batch += 1;
                 }
                 latest_frames.push(f);
@@ -655,6 +673,12 @@ fn run_loop(
         // std::mpsc does not expose occupancy. A drain batch can include
         // concurrent arrivals; log it as a batch, not a queue length.
         queue_window.record_load(observed_batch);
+        if queue_stats_pub_at.elapsed() >= Duration::from_secs(2) {
+            queue_stats_pub_at = Instant::now();
+            if let Ok(mut g) = queue_wait_stats.lock() {
+                *g = queue_wait_ring.stats();
+            }
+        }
         if queue_log_at.elapsed() >= LOG_INTERVAL {
             queue_log_at = Instant::now();
             let drops = full_drops.swap(0, Ordering::Relaxed);

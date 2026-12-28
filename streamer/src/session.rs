@@ -334,6 +334,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
     let mut encode_err: u64 = 0;
     let mut encode_ms_total: u64 = 0;
     let mut capture_ms_total: u64 = 0;
+    let mut frame_metrics = crate::frame_metrics::FrameMetrics::default();
     let mut last_frames: u64 = 0;
     let mut repeat_counter: u32 = 0;
     let mut still_polish = StillPolish::new(Instant::now());
@@ -880,7 +881,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         last_frame_change = Instant::now();
                     }
                     captured += 1;
-                    capture_ms_total += t0.elapsed().as_millis() as u64;
+                    let cap_dur = t0.elapsed(); capture_ms_total += cap_dur.as_millis() as u64; frame_metrics.record_capture_wait(cap_dur);
                     rebuilds_without_frame = 0;
                     // 出帧即视为显示器已唤醒，重置睡眠通知标记
                     asleep_notice_sent = false;
@@ -905,7 +906,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     }
                     let enc_t0 = Instant::now();
                     let enc_res = encoder.encode_to_message(scrap::EncodeInput::YUV(&scaled_yuv), ms);
-                    encode_ms_total += enc_t0.elapsed().as_millis() as u64;
+                    let enc_dur = enc_t0.elapsed(); encode_ms_total += enc_dur.as_millis() as u64; frame_metrics.record_encode(enc_dur);
                     match enc_res {
                         Ok(vf) => {
                             let mut emitted = false;
@@ -926,7 +927,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                 }
                 Ok(None) => {
                     would_block += 1;
-                    capture_ms_total += t0.elapsed().as_millis() as u64;
+                    let cap_dur = t0.elapsed(); capture_ms_total += cap_dur.as_millis() as u64; frame_metrics.record_capture_wait(cap_dur);
                     ensure_connected(&mut publisher, args, &p2p, &mut next_reconnect);
                     let now = Instant::now();
                     let do_latency_repeat = !encoder.latency_free() && repeat_counter < 2;
@@ -981,7 +982,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     // 出帧即视为显示器已唤醒，重置睡眠通知标记
                     asleep_notice_sent = false;
                     captured += 1;
-                    capture_ms_total += t0.elapsed().as_millis() as u64;
+                    let cap_dur = t0.elapsed(); capture_ms_total += cap_dur.as_millis() as u64; frame_metrics.record_capture_wait(cap_dur);
                     if frame.valid() {
                         // DXGI only returns changed frames; without this
                         // idle_throttled stuck on (last_frame_change was
@@ -1027,7 +1028,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                             enc_t0 = Instant::now();
                             encoder.encode_to_message(input, ms)
                         };
-                        encode_ms_total += enc_t0.elapsed().as_millis() as u64;
+                        let enc_dur = enc_t0.elapsed(); encode_ms_total += enc_dur.as_millis() as u64; frame_metrics.record_encode(enc_dur);
                         match enc_res {
                             Ok(vf) => {
                                 let mut emitted = false;
@@ -1049,7 +1050,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                 }
                 Err(e) if is_transient_capture_wait(e.kind()) => {
                     would_block += 1;
-                    capture_ms_total += t0.elapsed().as_millis() as u64;
+                    let cap_dur = t0.elapsed(); capture_ms_total += cap_dur.as_millis() as u64; frame_metrics.record_capture_wait(cap_dur);
                     ensure_connected(&mut publisher, args, &p2p, &mut next_reconnect);
                     let now = Instant::now();
                     let do_latency_repeat = !encoder.latency_free() && repeat_counter < 2;
@@ -1350,6 +1351,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                 "encode_ms": if captured > 0 { encode_ms_total / captured } else { 0 },
                 "idle": idle_throttled,
                 "power_save": power_save,
+                "frame_timing": frame_metrics.snapshot_json_with_queue(p2p.queue_wait_stats()),
             }).to_string());
         }
         if last_status.elapsed() >= Duration::from_secs(5) {
