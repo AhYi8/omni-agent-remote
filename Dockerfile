@@ -74,9 +74,9 @@ if url:
 PYEOF
 # Optional native macOS streamer binaries (built via manual build-streamer-mac.yml).
 # Leave URLs empty when not yet published so image builds stay unblocked.
-ARG STREAMER_MAC_VERSION="0.1.43"
-ARG STREAMER_MAC_ARM64_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-mac-v0.1.43/streamer-mac-arm64"
-ARG STREAMER_MAC_ARM64_SHA256="5d9a2509818d56c259f18496b8f9bb624d268b2c1c1f931fa6db55be3d7886d8"
+ARG STREAMER_MAC_VERSION="0.1.44"
+ARG STREAMER_MAC_ARM64_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-mac-v0.1.44/streamer-mac-arm64"
+ARG STREAMER_MAC_ARM64_SHA256="befff798fe7c4ab26d07f368a76e5c837aa98994a6b51edb2320440a089d6b73"
 ARG STREAMER_MAC_X86_64_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-mac-v0.1.43/streamer-mac-x86_64"
 ARG STREAMER_MAC_X86_64_SHA256="886ff558f457a986ee882363c4efb7c01002fbb5d62e23339d1d286e079a3da7"
 ENV STREAMER_MAC_VERSION=$STREAMER_MAC_VERSION \
