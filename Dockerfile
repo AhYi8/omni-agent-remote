@@ -48,10 +48,10 @@ PYEOF
 # streamer/; scrap/hwcodec reused from RustDesk). It also contains the
 # SYSTEM lock-screen mode; the pinned Ed25519 signature protects its
 # self-update. Without a URL clients use ffmpeg and skip lock-screen mode.
-ARG STREAMER_EXE_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-v0.2.3/streamer-0.2.3.exe"
-ARG STREAMER_EXE_SHA256="62d4105a9bd72306cbcef68c790a98044cf6cadd3286544ba891ab0de8fb4a4d"
-ARG STREAMER_VERSION="0.2.3"
-ARG STREAMER_EXE_SIGNATURE="yfLtAb1U5fX3YIh/0GKP/2Umblp1P7hrGJLic9juzD5xaXcPKmqwfyLsbXVFb/6FCkgwIAJDz9BX7QpK13tbDg=="
+ARG STREAMER_EXE_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-v0.2.4/streamer-0.2.4.exe"
+ARG STREAMER_EXE_SHA256="d95743c45c597be2263fa570363dd51b6c30806eb7b0ed47c21ab2a0185c97b8"
+ARG STREAMER_VERSION="0.2.4"
+ARG STREAMER_EXE_SIGNATURE="hwJnGQMhccqCOVNN6XEWZwgRmybGHnRHBwksOA7pbLjbOj70PDj3v+v6pibM/X72QHnA2qd6LLiIVNWOwb0sDA=="
 ARG STREAMER_EXE_PUBLIC_KEY="z98zfAaGh/ZBJDuQenwr1G87hIdiGynuR4h7/40GpE8="
 ENV STREAMER_EXE_URL=$STREAMER_EXE_URL STREAMER_EXE_SHA256=$STREAMER_EXE_SHA256 \
     STREAMER_VERSION=$STREAMER_VERSION STREAMER_EXE_SIGNATURE=$STREAMER_EXE_SIGNATURE \
