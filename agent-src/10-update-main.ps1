@@ -5,6 +5,8 @@ function Invoke-UpdateCheck {
     try {
         $base = ($Cfg.server -replace '^wss://', 'https://' -replace '^ws://', 'http://') -replace '/agent$', ''
         $manifest = Invoke-RestMethod "$base/downloads/manifest.json" -TimeoutSec 20
+        # Ask the SYSTEM broker (if installed) to check the same manifest now.
+        Request-SecureHelperUpdateCheck
         # repair: disable Windows-MCP control gate on managed installs
         $startBat = Join-Path $script:BaseDir 'windows-mcp-start.bat'
         if ((Test-Path (Join-Path $script:BaseDir 'wmcp-version.txt')) -and

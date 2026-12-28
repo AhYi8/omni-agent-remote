@@ -9,6 +9,7 @@ import json
 import secrets
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from gateway_auth import summarize_args
@@ -400,6 +401,52 @@ class AdminRoutes:
             except Exception as e:
                 out = {"note": f"更新指令已下发或连接已断开重连中: {e}"}
             self.audit.write({"event": "admin_host_update", "ip": ip,
+                         "host": name})
+            self._send_json(200, {"ok": True, "result": out})
+        elif path == "/admin/api/secure/status" and method == "GET":
+            if self.registry is None:
+                self._send_json(503, {"error": "agent hosts not enabled"})
+                return
+            out = {}
+            targets = []
+            for h in self.registry.status_list():
+                if not h.get("online") or h.get("os") != "windows":
+                    continue
+                _, agent = self.registry.agent_for_name(h["name"])
+                if agent is not None:
+                    targets.append((h["name"], agent))
+
+            def query(item):
+                name, agent = item
+                try:
+                    st = agent.call("secure_status", {}, timeout=2.5)
+                    return name, st if isinstance(st, dict) else {"state": "unknown"}
+                except Exception:
+                    return name, {"state": "unknown"}
+
+            if targets:
+                with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+                    for name, st in pool.map(query, targets):
+                        out[name] = st
+            self._send_json(200, {"ok": True, "hosts": out})
+        elif path == "/admin/api/secure/enable" and method == "POST":
+            if self.registry is None:
+                self._send_json(503, {"error": "agent hosts not enabled"})
+                return
+            name = str(body.get("name", ""))
+            record, agent = self.registry.agent_for_name(name)
+            if record is None:
+                self._send_json(404, {"error": "未知设备"})
+                return
+            if agent is None:
+                self._send_json(409, {"error": "设备离线，无法发起管理员安装"})
+                return
+            try:
+                out = agent.call("enable_secure_helper", {}, timeout=30)
+            except Exception as e:
+                self._send_json(502, {"error": f"发起管理员安装失败: {e}"})
+                return
+            self.audit.write({"event": "admin_secure_enable", "ip": ip,
                          "host": name})
             self._send_json(200, {"ok": True, "result": out})
         elif path == "/admin/api/hosts/config" and method == "POST":

@@ -122,8 +122,26 @@ def unit_tests():
     # gateway manifest distributes streamer.exe like ffmpeg
     gw_src = (ROOT / "gateway_http.py").read_text()
     for frag in ('"streamer_exe"', '"streamer_sha256"',
-                 '"streamer_version"'):
+                 '"streamer_version"', '"streamer_signature"',
+                 '"streamer_public_key"'):
         assert frag in gw_src, frag
+    assert '"secure_helper_' not in gw_src
+    install_src = (ROOT / "install.ps1").read_text(encoding="utf-8")
+    for frag in ("-Verb RunAs", "McpGatewaySecureDesktop",
+                 "streamer_sha256", "streamer_signature", "streamer.exe",
+                 "ExpectedStreamerPub", "previous.json",
+                 "$smokeText.Trim() -cne \"streamer $ver\"",
+                 "Copy-Item -LiteralPath $dst -Destination $userStreamer"):
+        assert frag in install_src, frag
+    assert "update_public_key" not in install_src
+    uninstall_src = (ROOT / "uninstall.ps1").read_text(encoding="utf-8")
+    for frag in ("McpGatewayAgentSecure\\launcher.ps1",
+                 "$left.Count -gt 0", "$secureCleanupFailed"):
+        assert frag in uninstall_src, frag
+    agent_src = (ROOT / "agent.ps1").read_text(encoding="ascii")
+    for frag in ("Get-SecureCapability", "enable_secure_helper",
+                 "secure_status", "mcp-gateway-secure-"):
+        assert frag in agent_src, frag
     # coordinate mapping: corners, center, clamping
     assert gw.map_remote_coord(0, 0, 2560, 1600) == (0, 0)
     assert gw.map_remote_coord(1, 1, 2560, 1600) == (2559, 1599)
@@ -641,4 +659,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

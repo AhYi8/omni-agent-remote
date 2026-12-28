@@ -806,6 +806,13 @@ function Handle-Request {
             'update' {
                 $result = Invoke-UpdateCheck $script:Config
             }
+            'secure_status' {
+                Update-SecureAttemptState
+                $result = Get-SecureCapability
+            }
+            'enable_secure_helper' {
+                $result = Invoke-EnableSecureHelper
+            }
             'start_stream' {
                 $result = Invoke-StartStream $Msg.params
             }

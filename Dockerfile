@@ -45,22 +45,32 @@ if url:
     pathlib.Path("/app/vendor/ffmpeg-version.txt").write_text(ver or "pinned")
 PYEOF
 # Optional native streamer.exe (built by build-streamer.yml from
-# streamer/; scrap/hwcodec reused from RustDesk). Supply a pinned
-# release asset at image build; without it clients use ffmpeg.
-ARG STREAMER_EXE_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-v0.1.47/streamer-0.1.47.exe"
-ARG STREAMER_EXE_SHA256="19b3d15a6f113be9efa8ddf6c195e33e649056f6105544d88cddcb5ba00ef2d3"
-ARG STREAMER_VERSION="0.1.47"
-ENV STREAMER_EXE_URL=$STREAMER_EXE_URL STREAMER_EXE_SHA256=$STREAMER_EXE_SHA256 STREAMER_VERSION=$STREAMER_VERSION
+# streamer/; scrap/hwcodec reused from RustDesk). It also contains the
+# SYSTEM lock-screen mode; the pinned Ed25519 signature protects its
+# self-update. Without a URL clients use ffmpeg and skip lock-screen mode.
+ARG STREAMER_EXE_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-v0.2.3/streamer-0.2.3.exe"
+ARG STREAMER_EXE_SHA256="62d4105a9bd72306cbcef68c790a98044cf6cadd3286544ba891ab0de8fb4a4d"
+ARG STREAMER_VERSION="0.2.3"
+ARG STREAMER_EXE_SIGNATURE="yfLtAb1U5fX3YIh/0GKP/2Umblp1P7hrGJLic9juzD5xaXcPKmqwfyLsbXVFb/6FCkgwIAJDz9BX7QpK13tbDg=="
+ARG STREAMER_EXE_PUBLIC_KEY="z98zfAaGh/ZBJDuQenwr1G87hIdiGynuR4h7/40GpE8="
+ENV STREAMER_EXE_URL=$STREAMER_EXE_URL STREAMER_EXE_SHA256=$STREAMER_EXE_SHA256 \
+    STREAMER_VERSION=$STREAMER_VERSION STREAMER_EXE_SIGNATURE=$STREAMER_EXE_SIGNATURE \
+    STREAMER_EXE_PUBLIC_KEY=$STREAMER_EXE_PUBLIC_KEY
 RUN python3 - <<'PYEOF'
 import hashlib, os, pathlib, urllib.request
 url = os.environ.get("STREAMER_EXE_URL", "")
-sha = os.environ.get("STREAMER_EXE_SHA256", "")
-ver = os.environ.get("STREAMER_VERSION", "")
+sha = os.environ.get("STREAMER_EXE_SHA256", "").strip()
+ver = os.environ.get("STREAMER_VERSION", "").strip()
+pub = os.environ.get("STREAMER_EXE_PUBLIC_KEY", "").strip()
+sig = os.environ.get("STREAMER_EXE_SIGNATURE", "").strip()
 if url:
+    assert ver and sha and sig and pub, "streamer version/sha/signature/public_key must all be pinned"
     data = urllib.request.urlopen(url, timeout=600).read()
-    assert sha and hashlib.sha256(data).hexdigest() == sha, "streamer sha mismatch"
+    assert hashlib.sha256(data).hexdigest() == sha, "streamer sha mismatch"
     pathlib.Path("/app/vendor/streamer.exe").write_bytes(data)
-    pathlib.Path("/app/vendor/streamer-version.txt").write_text(ver or "pinned")
+    pathlib.Path("/app/vendor/streamer-version.txt").write_text(ver)
+    pathlib.Path("/app/vendor/streamer.sig").write_text(sig)
+    pathlib.Path("/app/vendor/streamer.pub").write_text(pub)
 PYEOF
 # Optional native macOS streamer binaries (built via manual build-streamer-mac.yml).
 # Leave URLs empty when not yet published so image builds stay unblocked.

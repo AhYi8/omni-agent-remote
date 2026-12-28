@@ -256,6 +256,14 @@ def make_handler(cfg, audit, guard, admin, registry=None):
                         (vendor / "streamer-version.txt").read_text().strip()
                         if (vendor / "streamer-version.txt").is_file()
                         else ""),
+                    "streamer_signature": (
+                        (vendor / "streamer.sig").read_text().strip()
+                        if (vendor / "streamer.sig").is_file()
+                        else ""),
+                    "streamer_public_key": (
+                        (vendor / "streamer.pub").read_text().strip()
+                        if (vendor / "streamer.pub").is_file()
+                        else ""),
                     "streamer_mac_version": (
                         (vendor / "streamer-mac-version.txt").read_text().strip()
                         if (vendor / "streamer-mac-version.txt").is_file()
