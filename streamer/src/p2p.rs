@@ -46,6 +46,10 @@ enum P2pCmd {
         sdp: String,
         reply: mpsc::SyncSender<anyhow::Result<String>>,
     },
+    SetBweTarget {
+        min_kbps: u64,
+        desired_kbps: u64,
+    },
 }
 
 enum FileJob {
@@ -264,6 +268,7 @@ pub struct P2pHandle {
     full_drops: Arc<std::sync::atomic::AtomicU64>,
     queue_wait_stats: Arc<std::sync::Mutex<Option<crate::frame_metrics::StageStats>>>,
     bwe_stats: Arc<std::sync::Mutex<Option<BweSnapshot>>>,
+    net_fb: Arc<std::sync::Mutex<Option<NetFeedback>>>,
 }
 
 /// Snapshot of sender-side str0m BWE / TWCC estimate and current TxPacer limits.
@@ -291,6 +296,16 @@ impl BweSnapshot {
 /// Conservative starting BWE estimate (4 Mbps) so str0m TWCC probes smoothly
 /// without overflowing weak links.
 const BWE_INITIAL_KBPS: u64 = 4_000;
+const BWE_MIN_KBPS: u64 = 600;
+const BWE_DEFAULT_DESIRED_KBPS: u64 = 12_000;
+
+/// Latest viewer-reported network feedback over P2P DataChannel (`net_feedback`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NetFeedback {
+    pub rtt_ms: Option<u32>,
+    pub loss_pct: Option<f32>,
+    pub at: Instant,
+}
 
 impl P2pHandle {
     pub fn spawn(
@@ -312,6 +327,8 @@ impl P2pHandle {
         let thread_qw_stats = Arc::clone(&queue_wait_stats);
         let bwe_stats = Arc::new(std::sync::Mutex::new(None));
         let thread_bwe_stats = Arc::clone(&bwe_stats);
+        let net_fb = Arc::new(std::sync::Mutex::new(None));
+        let thread_net_fb = Arc::clone(&net_fb);
         let conn_flag = Arc::clone(&connected);
         let kf_flag = Arc::clone(&keyframe_req);
         let urgent_kf_flag = Arc::clone(&urgent_kf_req);
@@ -322,7 +339,7 @@ impl P2pHandle {
                 from_feature_flags().install_process_default();
                 run_loop(
                     cmd_rx, frame_rx, dc_out_rx, input_tx, ctrl_tx, conn_flag, kf_flag,
-                    urgent_kf_flag, dco_flag, thread_drops, thread_qw_stats, thread_bwe_stats, permission,
+                    urgent_kf_flag, dco_flag, thread_drops, thread_qw_stats, thread_bwe_stats, thread_net_fb, permission,
                 );
             })
             .expect("spawn p2p thread");
@@ -337,6 +354,7 @@ impl P2pHandle {
             full_drops,
             queue_wait_stats,
             bwe_stats,
+            net_fb,
         }
     }
 
@@ -377,6 +395,27 @@ impl P2pHandle {
     /// Latest str0m BWE/TWCC estimate and active TxPacer limits (updated periodically).
     pub fn bwe_snapshot(&self) -> Option<BweSnapshot> {
         self.bwe_stats.lock().ok().and_then(|g| *g)
+    }
+
+    /// Latest fresh (< 10 s) viewer-reported RTT/loss from DataChannel `net_feedback`.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn net_feedback(&self) -> Option<NetFeedback> {
+        self.net_fb
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .filter(|fb| fb.at.elapsed() < Duration::from_secs(10))
+    }
+
+    /// Update str0m BWE min/desired target bitrate so probing tracks the active tier/preset.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn set_bwe_target(&self, min_kbps: u64, desired_kbps: u64) {
+        let min_k = min_kbps.max(100);
+        let desired_k = desired_kbps.max(min_k);
+        let _ = self.cmd_tx.send(P2pCmd::SetBweTarget {
+            min_kbps: min_k,
+            desired_kbps: desired_k,
+        });
     }
 
     pub fn accept_offer(&self, sdp: String) -> anyhow::Result<String> {
@@ -582,6 +621,7 @@ struct Session {
     h264_profile_idc: Option<u8>,
     awaiting_keyframe: bool,
     tx_pacer: TxPacer,
+    target_bitrate_kbps: Option<u32>,
     last_write_err_log: Instant,
     write_err_suppressed: u64,
     dc_id: Option<ChannelId>,
@@ -657,9 +697,11 @@ fn run_loop(
     full_drops: Arc<std::sync::atomic::AtomicU64>,
     queue_wait_stats: Arc<std::sync::Mutex<Option<crate::frame_metrics::StageStats>>>,
     bwe_stats: Arc<std::sync::Mutex<Option<BweSnapshot>>>,
+    net_fb: Arc<std::sync::Mutex<Option<NetFeedback>>>,
     permission: Permission,
 ) {
     let mut session: Option<Session> = None;
+    let mut last_bwe_target: (u64, u64) = (BWE_MIN_KBPS, BWE_DEFAULT_DESIRED_KBPS);
     let mut h264_state = H264StreamState::default();
     let mut last_denied_log = Instant::now() - Duration::from_secs(10);
     let mut buf = vec![0u8; 2048];
@@ -690,8 +732,12 @@ fn run_loop(
                 last_cursor_shape = "";
                 last_clip_img_hash = 0;
                 conn_flag.store(false, Ordering::Relaxed);
+                if let Ok(mut g) = net_fb.lock() { *g = None; }
                 match create_session(&sdp) {
-                    Ok((sess, answer)) => {
+                    Ok((mut sess, answer)) => {
+                        let (min_k, des_k) = last_bwe_target;
+                        sess.rtc.bwe().set_bitrate(Bitrate::kbps(min_k), Bitrate::kbps(des_k));
+                        sess.target_bitrate_kbps = Some(des_k as u32);
                         session = Some(sess);
                         emit(serde_json::json!({
                             "event": "p2p",
@@ -703,6 +749,15 @@ fn run_loop(
                         eprintln!("p2p: accept_offer failed: {e:#}");
                         let _ = reply.send(Err(e));
                     }
+                }
+            }
+            Ok(P2pCmd::SetBweTarget { min_kbps, desired_kbps }) => {
+                let min_k = min_kbps.max(100);
+                let des_k = desired_kbps.max(min_k);
+                last_bwe_target = (min_k, des_k);
+                if let Some(sess) = session.as_mut() {
+                    sess.rtc.bwe().set_bitrate(Bitrate::kbps(min_k), Bitrate::kbps(des_k));
+                    sess.target_bitrate_kbps = Some(des_k as u32);
                 }
             }
             Err(mpsc::TryRecvError::Empty) => {}
@@ -952,6 +1007,7 @@ fn run_loop(
                                 conn_flag.store(false, Ordering::Relaxed);
                                 let _ = sess.upload.try_send(FileJob::CancelAll);
                                 if let Ok(mut g) = bwe_stats.lock() { *g = None; }
+                                if let Ok(mut g) = net_fb.lock() { *g = None; }
                                 drop_session = true;
                                 "disconnected"
                             }
@@ -968,10 +1024,16 @@ fn run_loop(
                             _ => (0, "unknown", false),
                         };
                         if estimated_bps > 0 {
+                            let fb = net_fb
+                                .lock()
+                                .ok()
+                                .and_then(|g| *g)
+                                .filter(|f| f.at.elapsed() < Duration::from_secs(10));
                             let paced = crate::p2p_pace::AdaptivePacerParams::compute(
                                 Some(estimated_bps),
-                                None,
-                                None,
+                                sess.target_bitrate_kbps,
+                                fb.and_then(|f| f.rtt_ms),
+                                fb.and_then(|f| f.loss_pct),
                             );
                             sess.tx_pacer.update_params(paced);
                             if let Ok(mut g) = bwe_stats.lock() {
@@ -1156,6 +1218,17 @@ fn run_loop(
                                     if let Some(mut ch) = sess.rtc.channel(id) {
                                         let pong = serde_json::json!({"type":"pong","t":t}).to_string();
                                         let _ = ch.write(false, pong.as_bytes());
+                                    }
+                                }
+                            }
+                            DcAction::NetFeedback { rtt_ms, loss_pct } => {
+                                if rtt_ms.is_some() || loss_pct.is_some() {
+                                    if let Ok(mut g) = net_fb.lock() {
+                                        *g = Some(NetFeedback {
+                                            rtt_ms,
+                                            loss_pct,
+                                            at: Instant::now(),
+                                        });
                                     }
                                 }
                             }
@@ -1349,6 +1422,10 @@ fn create_session(offer_sdp: &str) -> anyhow::Result<(Session, String)> {
     let mut rtc = configure_h264_codecs(RtcConfig::new())
         .enable_bwe(Some(Bitrate::kbps(BWE_INITIAL_KBPS)))
         .build(Instant::now());
+    rtc.bwe().set_bitrate(
+        Bitrate::kbps(BWE_MIN_KBPS),
+        Bitrate::kbps(BWE_DEFAULT_DESIRED_KBPS),
+    );
 
     // Advertise primary + any additional LAN/VPN/Tailscale IPv4 host candidates.
     let mut added_ips = Vec::new();
@@ -1392,6 +1469,7 @@ fn create_session(offer_sdp: &str) -> anyhow::Result<(Session, String)> {
             tx_pacer: TxPacer::new(Instant::now()),
             last_write_err_log: Instant::now() - Duration::from_secs(10),
             write_err_suppressed: 0,
+            target_bitrate_kbps: Some(BWE_DEFAULT_DESIRED_KBPS as u32),
             dc_id: None,
             motion_id: None,
             bulk_id: None,

@@ -1,8 +1,10 @@
-//! Adaptive UDP pacing parameter calculation (Stage 1).
+//! Adaptive UDP pacing parameter calculation (Stage 1 + fix1).
 //!
 //! Pure, bounded, platform-independent calculation so unit tests run on Linux.
 //! Prevents IDR bursts from overflowing NAT/Wi-Fi queues on weak links while
 //! opening up burst allowance on low-RTT, high-BWE LAN connections.
+//! Never paces slower than `target_bitrate_kbps * PACER_BWE_HEADROOM` so a
+//! conservative/initial BWE estimate cannot starve the encoder.
 
 /// Conservative floor rate (2 Mbps = 250 B/ms) to avoid starving stream/audio.
 pub(crate) const MIN_RATE_BYTES_PER_MS: usize = 250;
@@ -20,7 +22,7 @@ pub(crate) const DEFAULT_BURST_BYTES: usize = 28 * 1024;
 /// Burst cap when RTT is elevated (> 120 ms).
 pub(crate) const HIGH_RTT_BURST_CAP_BYTES: usize = 20 * 1024;
 
-/// Drain headroom multiplier over BWE (1.25x keeps P-frames at ~0ms wait).
+/// Drain headroom multiplier over BWE and target bitrate (1.25x keeps P-frames at ~0ms wait).
 pub(crate) const PACER_BWE_HEADROOM: f64 = 1.25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,7 +41,12 @@ impl Default for AdaptivePacerParams {
 }
 
 impl AdaptivePacerParams {
-    pub(crate) fn compute(bwe_bps: Option<u64>, rtt_ms: Option<u32>, loss_pct: Option<f32>) -> Self {
+    pub(crate) fn compute(
+        bwe_bps: Option<u64>,
+        target_bitrate_kbps: Option<u32>,
+        rtt_ms: Option<u32>,
+        loss_pct: Option<f32>,
+    ) -> Self {
         let mut bytes_per_ms = match bwe_bps {
             Some(bps) if bps >= 100_000 => {
                 let target_b_per_ms = ((bps as f64) * PACER_BWE_HEADROOM / 8.0 / 1000.0).round() as usize;
@@ -75,8 +82,17 @@ impl AdaptivePacerParams {
             }
         }
 
+        // Anti-starvation floor: never pace below target_bitrate * 1.25 even if BWE underestimates.
+        let target_floor = match target_bitrate_kbps {
+            Some(kbps) if kbps > 0 => {
+                ((kbps as f64) * 1000.0 * PACER_BWE_HEADROOM / 8.0 / 1000.0).round() as usize
+            }
+            _ => 0,
+        };
+        let effective_floor = MIN_RATE_BYTES_PER_MS.max(target_floor).min(MAX_RATE_BYTES_PER_MS);
+
         Self {
-            bytes_per_ms: bytes_per_ms.clamp(MIN_RATE_BYTES_PER_MS, MAX_RATE_BYTES_PER_MS),
+            bytes_per_ms: bytes_per_ms.clamp(effective_floor, MAX_RATE_BYTES_PER_MS),
             max_burst_bytes: max_burst.clamp(MIN_BURST_BYTES, MAX_BURST_BYTES),
         }
     }
@@ -93,14 +109,14 @@ mod tests {
 
     #[test]
     fn defaults_when_no_bwe() {
-        let p = AdaptivePacerParams::compute(None, None, None);
+        let p = AdaptivePacerParams::compute(None, None, None, None);
         assert_eq!(p.bytes_per_ms, DEFAULT_RATE_BYTES_PER_MS);
         assert_eq!(p.max_burst_bytes, DEFAULT_BURST_BYTES);
     }
 
     #[test]
     fn lan_high_bwe_low_rtt_opens_burst_and_rate() {
-        let p = AdaptivePacerParams::compute(Some(40_000_000), Some(8), Some(0.0));
+        let p = AdaptivePacerParams::compute(Some(40_000_000), Some(12_000), Some(8), Some(0.0));
         assert_eq!(p.max_burst_bytes, MAX_BURST_BYTES);
         assert!(p.bytes_per_ms > DEFAULT_RATE_BYTES_PER_MS);
         assert!(p.bytes_per_ms <= MAX_RATE_BYTES_PER_MS);
@@ -108,23 +124,31 @@ mod tests {
 
     #[test]
     fn weak_link_and_loss_tighten_burst_without_going_below_floor() {
-        let p = AdaptivePacerParams::compute(Some(1_000_000), Some(150), Some(6.0));
+        let p = AdaptivePacerParams::compute(Some(1_000_000), None, Some(150), Some(6.0));
         assert_eq!(p.max_burst_bytes, MIN_BURST_BYTES);
         assert_eq!(p.bytes_per_ms, MIN_RATE_BYTES_PER_MS);
     }
 
     #[test]
     fn huge_bwe_clamps_to_ceiling() {
-        let p = AdaptivePacerParams::compute(Some(500_000_000), Some(5), Some(0.0));
+        let p = AdaptivePacerParams::compute(Some(500_000_000), Some(24_000), Some(5), Some(0.0));
         assert_eq!(p.bytes_per_ms, MAX_RATE_BYTES_PER_MS);
         assert_eq!(p.max_burst_bytes, MAX_BURST_BYTES);
     }
 
     #[test]
     fn moderate_loss_shrinks_burst_proportionally() {
-        let clean = AdaptivePacerParams::compute(Some(12_000_000), Some(30), Some(0.0));
-        let lossy = AdaptivePacerParams::compute(Some(12_000_000), Some(30), Some(3.0));
+        let clean = AdaptivePacerParams::compute(Some(12_000_000), None, Some(30), Some(0.0));
+        let lossy = AdaptivePacerParams::compute(Some(12_000_000), None, Some(30), Some(3.0));
         assert!(lossy.max_burst_bytes < clean.max_burst_bytes);
         assert!(lossy.max_burst_bytes >= MIN_BURST_BYTES);
+    }
+
+    #[test]
+    fn bwe_underestimate_never_paces_below_target_times_headroom() {
+        // BWE stuck at initial 4 Mbps while target encoding is 7.6 Mbps.
+        let p = AdaptivePacerParams::compute(Some(4_000_000), Some(7_600), Some(36), Some(0.0));
+        // Floor = 7600 * 1.25 / 8 = 1187.5 -> 1188 B/ms (~9.5 Mbps)
+        assert!(p.bytes_per_ms >= 1188, "got {} B/ms", p.bytes_per_ms);
     }
 }

@@ -1031,6 +1031,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     "idle": idle_throttled,
                     "power_save": power_save,
                     "bwe": p2p.bwe_snapshot().map(crate::p2p::BweSnapshot::to_json),
+                    "downgrade_reason": qos.last_reason_str(),
                     "frame_timing": serde_json::json!({
                         "clock": "sender_monotonic",
                         "sample_stride": crate::frame_metrics::DEFAULT_SAMPLE_STRIDE,

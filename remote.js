@@ -2325,6 +2325,13 @@ async function remoteFeedback(action, lagMs, m=remote?.videoMetrics){
     if(m.lastFeedback != null && now-m.lastFeedback < cooldown) return;
     m.lastFeedback = now;
   }
+  if(m.route === 'p2p' && cur.p2pDc && cur.p2pDc.readyState === 'open'){
+    const rttMs = Number.isFinite(m.rttMs) ? Math.round(m.rttMs) : null;
+    const lossPct = Number.isFinite(m.lossPct) ? Math.round(m.lossPct * 100) / 100 : null;
+    if(rttMs != null || lossPct != null){
+      try{ cur.p2pDc.send(JSON.stringify({type:'net_feedback', rtt_ms:rttMs, loss_pct:lossPct})); }catch(e){}
+    }
+  }
   try{ await api('/admin/api/remote/feedback',
     {session_id:cur.session_id, action, lag_ms:Math.round(lagMs)});
   }catch(e){}

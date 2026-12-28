@@ -365,8 +365,15 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
             match cmd {
                 Command::Stop => { eprintln!("stop command received"); return Ok(()); }
                 Command::Lag { ms } => {
-                    let bwe_bps = if p2p.is_connected() { p2p.bwe_snapshot().map(|b| b.estimated_bps) } else { None };
-                    if let Some(s) = qos.on_sample(ms, bwe_bps, None) {
+                    let (bwe_bps, loss_pct) = if p2p.is_connected() {
+                        (
+                            p2p.bwe_snapshot().map(|b| b.estimated_bps),
+                            p2p.net_feedback().and_then(|f| f.loss_pct),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                    if let Some(s) = qos.on_sample(ms, bwe_bps, loss_pct) {
                         apply_qos(&mut encoder, base, w, h, s);
                     }
                 }
@@ -393,6 +400,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         }));
                     }
                     let s = qos.set_manual(bitrate_kbps, fps, auto_qos);
+                    p2p.set_bwe_target(600, s.bitrate_kbps.max(qos.max_bitrate()) as u64);
                     if let Some(mw) = max_width {
                         cur_max_width = mw as usize;
                         if !encoder.input_texture() {
@@ -484,6 +492,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         eprintln!("power_save={power_save}");
                     }
                     let s = qos.set_manual(bitrate_kbps, fps, auto_qos);
+                    p2p.set_bwe_target(600, s.bitrate_kbps.max(qos.max_bitrate()) as u64);
                     if let Some(mw) = max_width {
                         cur_max_width = mw as usize;
                         if !encoder.input_texture() {

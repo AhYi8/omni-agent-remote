@@ -46,6 +46,9 @@ pub struct Qos {
     bad_streak: u32,
     pub manual: bool,
     last_reason: Option<DowngradeReason>,
+    bwe_init_kbps: Option<u32>,
+    bwe_samples: u32,
+    bwe_proven: bool,
 }
 
 /// Hard safety ceiling for user-requested manual locked presets (40 Mbps).
@@ -57,6 +60,8 @@ pub const BWE_SAFETY_MARGIN: f32 = 0.85;
 /// Ignore zero or uninitialized tiny BWE estimates (< 100 kbps) and fall back
 /// to lag-based QoS instead of crushing bitrate to an unusable value.
 pub const BWE_MIN_VALID_KBPS: u32 = 100;
+/// Consecutive BWE samples required to prove a flat estimate that stayed near init.
+pub const BWE_PROVE_SAMPLES: u32 = 5;
 
 /// Packet loss (%) that counts as a moderate congestion sample.
 pub const LOSS_BAD_PCT: f32 = 2.0;
@@ -94,6 +99,9 @@ impl Qos {
             bad_streak: 0,
             manual: false,
             last_reason: None,
+            bwe_init_kbps: None,
+            bwe_samples: 0,
+            bwe_proven: false,
         }
     }
 
@@ -105,11 +113,28 @@ impl Qos {
         self.last_reason.map(DowngradeReason::as_str)
     }
 
+    pub fn max_bitrate(&self) -> u32 {
+        self.max_bitrate
+    }
+
     /// Compute the effective auto-QoS bitrate ceiling given an optional BWE estimate (bps).
-    fn effective_ceiling(&self, bwe_bps: Option<u64>) -> (u32, bool) {
+    /// Anti-deadlock: an unproved initial BWE estimate (still within ±5% of the first
+    /// seen value and fewer than `BWE_PROVE_SAMPLES` samples observed) will NOT clamp
+    /// the current target downward.
+    fn effective_ceiling(&mut self, bwe_bps: Option<u64>) -> (u32, bool) {
         if let Some(bps) = bwe_bps {
             let bwe_kbps = (bps / 1000) as u32;
             if bwe_kbps >= BWE_MIN_VALID_KBPS {
+                self.bwe_samples = self.bwe_samples.saturating_add(1);
+                let init = *self.bwe_init_kbps.get_or_insert(bwe_kbps);
+                if !self.bwe_proven {
+                    let delta = bwe_kbps.abs_diff(init);
+                    if delta * 20 > init || self.bwe_samples >= BWE_PROVE_SAMPLES {
+                        self.bwe_proven = true;
+                    } else {
+                        return (self.max_bitrate, false);
+                    }
+                }
                 let capped = ((bwe_kbps as f32) * BWE_SAFETY_MARGIN) as u32;
                 return (capped.clamp(self.min_bitrate, self.max_bitrate), true);
             }
@@ -308,9 +333,25 @@ mod tests {
     }
 
     #[test]
-    fn bwe_caps_target_bitrate_with_safety_margin() {
+    fn unproved_initial_bwe_does_not_cap_target_until_proven() {
+        let mut q = Qos::new(7600, 60, 12000, 60);
+        // First 4 samples stuck at initial 4 Mbps must NOT cap 7.6 Mbps target.
+        for _ in 0..(BWE_PROVE_SAMPLES - 1) {
+            assert!(q.on_sample(25, Some(4_000_000), Some(0.0)).is_none());
+            assert_eq!(q.state.bitrate_kbps, 7600);
+        }
+        // On the 5th sample the flat estimate is proved -> caps to 4000 * 0.85 = 3400.
+        let s = q.on_sample(25, Some(4_000_000), Some(0.0)).unwrap();
+        assert_eq!(s.bitrate_kbps, 3400);
+        assert_eq!(q.last_reason(), Some(DowngradeReason::BweCap));
+    }
+
+    #[test]
+    fn bwe_caps_target_bitrate_with_safety_margin_once_moved() {
         let mut q = Qos::new(8000, 60, 12000, 60);
-        // 6 Mbps BWE -> 6000 * 0.85 = 5100 kbps cap
+        // Initial 4 Mbps unproved.
+        assert!(q.on_sample(25, Some(4_000_000), Some(0.0)).is_none());
+        // Moves to 6 Mbps (>5% change) -> proven -> 6000 * 0.85 = 5100 kbps cap.
         let s = q.on_sample(25, Some(6_000_000), Some(0.0)).unwrap();
         assert_eq!(s.bitrate_kbps, 5100);
         assert_eq!(q.last_reason(), Some(DowngradeReason::BweCap));
@@ -319,7 +360,10 @@ mod tests {
     #[test]
     fn single_lag_spike_with_zero_loss_and_valid_bwe_does_not_downgrade() {
         let mut q = Qos::new(7600, 60, 12000, 60);
-        // Simulate dell baseline: 103ms / 180ms lag spike with 0% loss and 20 Mbps BWE.
+        // Warm up / prove BWE (initial 4M -> 20M).
+        assert!(q.on_sample(20, Some(4_000_000), Some(0.0)).is_none());
+        assert!(q.on_sample(20, Some(20_000_000), Some(0.0)).is_none());
+        // Simulate dell baseline: 103ms / 180ms lag spike with 0% loss and proven 20 Mbps BWE.
         assert!(q.on_sample(103, Some(20_000_000), Some(0.0)).is_none());
         assert!(q.on_sample(180, Some(20_000_000), Some(0.0)).is_none());
         // 3rd consecutive high-lag sample DOES downgrade with SustainedLag.
