@@ -365,7 +365,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
             match cmd {
                 Command::Stop => { eprintln!("stop command received"); return Ok(()); }
                 Command::Lag { ms } => {
-                    if let Some(s) = qos.on_lag(ms) {
+                    let bwe_bps = if p2p.is_connected() { p2p.bwe_snapshot().map(|b| b.estimated_bps) } else { None };
+                    if let Some(s) = qos.on_sample(ms, bwe_bps, None) {
                         apply_qos(&mut encoder, base, w, h, s);
                     }
                 }
@@ -1351,6 +1352,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                 "encode_ms": if captured > 0 { encode_ms_total / captured } else { 0 },
                 "idle": idle_throttled,
                 "power_save": power_save,
+                "bwe": p2p.bwe_snapshot().map(crate::p2p::BweSnapshot::to_json),
+                "downgrade_reason": qos.last_reason_str(),
                 "frame_timing": frame_metrics.snapshot_json_with_queue(p2p.queue_wait_stats()),
             }).to_string());
         }

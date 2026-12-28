@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime};
 
+use str0m::bwe::{Bitrate, BweKind};
 use str0m::change::SdpOffer;
 use str0m::channel::{ChannelId, Reliability};
 use str0m::crypto::from_feature_flags;
@@ -262,7 +263,34 @@ pub struct P2pHandle {
     dc_opened: Arc<AtomicBool>,
     full_drops: Arc<std::sync::atomic::AtomicU64>,
     queue_wait_stats: Arc<std::sync::Mutex<Option<crate::frame_metrics::StageStats>>>,
+    bwe_stats: Arc<std::sync::Mutex<Option<BweSnapshot>>>,
 }
+
+/// Snapshot of sender-side str0m BWE / TWCC estimate and current TxPacer limits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BweSnapshot {
+    pub estimated_bps: u64,
+    pub source: &'static str,
+    pub can_probe: bool,
+    pub pacer_bps: u64,
+    pub pacer_burst_bytes: usize,
+}
+
+impl BweSnapshot {
+    pub fn to_json(self) -> serde_json::Value {
+        serde_json::json!({
+            "estimated_bps": self.estimated_bps,
+            "source": self.source,
+            "can_probe": self.can_probe,
+            "pacer_bps": self.pacer_bps,
+            "pacer_burst_bytes": self.pacer_burst_bytes,
+        })
+    }
+}
+
+/// Conservative starting BWE estimate (4 Mbps) so str0m TWCC probes smoothly
+/// without overflowing weak links.
+const BWE_INITIAL_KBPS: u64 = 4_000;
 
 impl P2pHandle {
     pub fn spawn(
@@ -282,6 +310,8 @@ impl P2pHandle {
         let thread_drops = Arc::clone(&full_drops);
         let queue_wait_stats = Arc::new(std::sync::Mutex::new(None));
         let thread_qw_stats = Arc::clone(&queue_wait_stats);
+        let bwe_stats = Arc::new(std::sync::Mutex::new(None));
+        let thread_bwe_stats = Arc::clone(&bwe_stats);
         let conn_flag = Arc::clone(&connected);
         let kf_flag = Arc::clone(&keyframe_req);
         let urgent_kf_flag = Arc::clone(&urgent_kf_req);
@@ -292,7 +322,7 @@ impl P2pHandle {
                 from_feature_flags().install_process_default();
                 run_loop(
                     cmd_rx, frame_rx, dc_out_rx, input_tx, ctrl_tx, conn_flag, kf_flag,
-                    urgent_kf_flag, dco_flag, thread_drops, thread_qw_stats, permission,
+                    urgent_kf_flag, dco_flag, thread_drops, thread_qw_stats, thread_bwe_stats, permission,
                 );
             })
             .expect("spawn p2p thread");
@@ -306,6 +336,7 @@ impl P2pHandle {
             dc_opened,
             full_drops,
             queue_wait_stats,
+            bwe_stats,
         }
     }
 
@@ -341,6 +372,11 @@ impl P2pHandle {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn queue_wait_stats(&self) -> Option<crate::frame_metrics::StageStats> {
         self.queue_wait_stats.lock().ok().and_then(|g| *g)
+    }
+
+    /// Latest str0m BWE/TWCC estimate and active TxPacer limits (updated periodically).
+    pub fn bwe_snapshot(&self) -> Option<BweSnapshot> {
+        self.bwe_stats.lock().ok().and_then(|g| *g)
     }
 
     pub fn accept_offer(&self, sdp: String) -> anyhow::Result<String> {
@@ -381,18 +417,38 @@ struct TxPacer {
     queue: VecDeque<(Vec<u8>, SocketAddr)>,
     tokens: usize,
     last_refill: Instant,
+    bytes_per_ms: usize,
+    max_burst_bytes: usize,
 }
 
 impl TxPacer {
-    const MAX_BURST_BYTES: usize = 28 * 1024;
-    const BYTES_PER_MS: usize = 5_000; // 40 Mbps
+    #[cfg(test)]
+    const MAX_BURST_BYTES: usize = crate::p2p_pace::DEFAULT_BURST_BYTES;
     const MAX_QUEUED_PACKETS: usize = 1024;
 
     fn new(now: Instant) -> Self {
+        let defaults = crate::p2p_pace::AdaptivePacerParams::default();
         Self {
             queue: VecDeque::new(),
-            tokens: Self::MAX_BURST_BYTES,
+            tokens: defaults.max_burst_bytes,
             last_refill: now,
+            bytes_per_ms: defaults.bytes_per_ms,
+            max_burst_bytes: defaults.max_burst_bytes,
+        }
+    }
+
+    fn update_params(&mut self, params: crate::p2p_pace::AdaptivePacerParams) {
+        self.bytes_per_ms = params.bytes_per_ms;
+        self.max_burst_bytes = params.max_burst_bytes;
+        if self.tokens > self.max_burst_bytes {
+            self.tokens = self.max_burst_bytes;
+        }
+    }
+
+    fn current_params(&self) -> crate::p2p_pace::AdaptivePacerParams {
+        crate::p2p_pace::AdaptivePacerParams {
+            bytes_per_ms: self.bytes_per_ms,
+            max_burst_bytes: self.max_burst_bytes,
         }
     }
 
@@ -401,9 +457,9 @@ impl TxPacer {
         if dt_us == 0 {
             return;
         }
-        let add = ((dt_us * Self::BYTES_PER_MS as u128) / 1000) as usize;
+        let add = ((dt_us * self.bytes_per_ms as u128) / 1000) as usize;
         if add > 0 {
-            self.tokens = (self.tokens + add).min(Self::MAX_BURST_BYTES);
+            self.tokens = (self.tokens + add).min(self.max_burst_bytes);
             self.last_refill = now;
         }
     }
@@ -419,7 +475,7 @@ impl TxPacer {
         self.refill(now);
         while let Some((pkt, _)) = self.queue.front() {
             let cost = pkt.len().max(1);
-            if self.tokens < cost && self.tokens < Self::MAX_BURST_BYTES {
+            if self.tokens < cost && self.tokens < self.max_burst_bytes {
                 break;
             }
             let (pkt, dest) = self.queue.pop_front().unwrap();
@@ -445,7 +501,7 @@ impl TxPacer {
             return Some(Duration::ZERO);
         }
         let elapsed_us = now.saturating_duration_since(self.last_refill).as_micros() as u64;
-        let target_us = ((need as u64) * 1000).div_ceil(Self::BYTES_PER_MS as u64);
+        let target_us = ((need as u64) * 1000).div_ceil(self.bytes_per_ms.max(1) as u64);
         Some(Duration::from_micros(target_us.saturating_sub(elapsed_us).max(1000)))
     }
 }
@@ -600,6 +656,7 @@ fn run_loop(
     dco_flag: Arc<AtomicBool>,
     full_drops: Arc<std::sync::atomic::AtomicU64>,
     queue_wait_stats: Arc<std::sync::Mutex<Option<crate::frame_metrics::StageStats>>>,
+    bwe_stats: Arc<std::sync::Mutex<Option<BweSnapshot>>>,
     permission: Permission,
 ) {
     let mut session: Option<Session> = None;
@@ -894,6 +951,7 @@ fn run_loop(
                                 sess.connected = false;
                                 conn_flag.store(false, Ordering::Relaxed);
                                 let _ = sess.upload.try_send(FileJob::CancelAll);
+                                if let Ok(mut g) = bwe_stats.lock() { *g = None; }
                                 drop_session = true;
                                 "disconnected"
                             }
@@ -902,6 +960,30 @@ fn run_loop(
                             "event": "p2p",
                             "state": name,
                         }));
+                    }
+                    Event::EgressBitrateEstimate(kind) => {
+                        let (estimated_bps, source, can_probe) = match kind {
+                            BweKind::Twcc { estimate, can_probe } => (estimate.as_u64(), "twcc", can_probe),
+                            BweKind::Remb { estimate, .. } => (estimate.as_u64(), "remb", false),
+                            _ => (0, "unknown", false),
+                        };
+                        if estimated_bps > 0 {
+                            let paced = crate::p2p_pace::AdaptivePacerParams::compute(
+                                Some(estimated_bps),
+                                None,
+                                None,
+                            );
+                            sess.tx_pacer.update_params(paced);
+                            if let Ok(mut g) = bwe_stats.lock() {
+                                *g = Some(BweSnapshot {
+                                    estimated_bps,
+                                    source,
+                                    can_probe,
+                                    pacer_bps: paced.bps(),
+                                    pacer_burst_bytes: paced.max_burst_bytes,
+                                });
+                            }
+                        }
                     }
                     Event::KeyframeRequest(_) => {
                         kf_flag.store(true, Ordering::Relaxed);
@@ -1264,7 +1346,9 @@ fn create_session(offer_sdp: &str) -> anyhow::Result<(Session, String)> {
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
     let local_addr = SocketAddr::new(primary_ip, port);
 
-    let mut rtc = configure_h264_codecs(RtcConfig::new()).build(Instant::now());
+    let mut rtc = configure_h264_codecs(RtcConfig::new())
+        .enable_bwe(Some(Bitrate::kbps(BWE_INITIAL_KBPS)))
+        .build(Instant::now());
 
     // Advertise primary + any additional LAN/VPN/Tailscale IPv4 host candidates.
     let mut added_ips = Vec::new();

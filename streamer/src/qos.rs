@@ -1,14 +1,38 @@
 //! End-to-end QoS, modelled on RustDesk `video_qos.rs` (algorithm
-//! reference only, written from scratch): drive bitrate/fps from the
-//! *viewer's* measured lag, cut bitrate first and fps last, raise
-//! slowly only after sustained good lag. Changes are applied hot via
-//! `Encoder::set_quality` / capture pacing -- the stream never
-//! restarts, so gear changes are invisible to the viewer.
+//! reference only, written from scratch) and extended in Stage 1 to be
+//! BWE-first with lag/packet-loss fallback.
+//!
+//! Changes are applied hot via `Encoder::set_quality` / capture pacing --
+//! the stream never restarts, so gear changes are invisible to the viewer.
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct QosState {
     pub bitrate_kbps: u32,
     pub fps: u32,
+}
+
+/// Structured reason for the most recent automatic downgrade decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DowngradeReason {
+    /// Target bitrate capped by `min(max_bitrate, BWE * BWE_SAFETY_MARGIN)`.
+    BweCap,
+    /// Packet loss threshold triggered downgrade (severe immediate or sustained).
+    PacketLoss,
+    /// Sustained high viewer lag (not a single micro-spike with zero loss).
+    SustainedLag,
+    /// BWE unavailable/zero; fell back to legacy lag-based downgrade.
+    LagFallback,
+}
+
+impl DowngradeReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BweCap => "bwe_cap",
+            Self::PacketLoss => "packet_loss",
+            Self::SustainedLag => "sustained_lag",
+            Self::LagFallback => "lag_fallback",
+        }
+    }
 }
 
 pub struct Qos {
@@ -21,24 +45,35 @@ pub struct Qos {
     good_streak: u32,
     bad_streak: u32,
     pub manual: bool,
+    last_reason: Option<DowngradeReason>,
 }
 
 /// Hard safety ceiling for user-requested manual locked presets (40 Mbps).
-/// Allows "Original / Ultra" P2P sessions on 2.5K/4K/Retina screens to exceed
-/// legacy agent `--max-bitrate-kbps 12000` without breaking auto-QoS bounds.
 pub const MANUAL_MAX_BITRATE_KBPS: u32 = 40_000;
 
-/// Lag above this (ms) counts as bad. RustDesk uses 150ms of
-/// end-to-end delay; our sample is browser jitter-buffer delay
-/// only (capture/encode/network/decode add on top), so react
-/// earlier.
+/// Safety margin applied to sender BWE estimate when capping target bitrate.
+/// Reserves 15% headroom for audio, DataChannel input, RTCP/TWCC, and IDR spikes.
+pub const BWE_SAFETY_MARGIN: f32 = 0.85;
+/// Ignore zero or uninitialized tiny BWE estimates (< 100 kbps) and fall back
+/// to lag-based QoS instead of crushing bitrate to an unusable value.
+pub const BWE_MIN_VALID_KBPS: u32 = 100;
+
+/// Packet loss (%) that counts as a moderate congestion sample.
+pub const LOSS_BAD_PCT: f32 = 2.0;
+/// Packet loss (%) that triggers an immediate step-down.
+pub const LOSS_SEVERE_PCT: f32 = 5.0;
+
+/// Lag above this (ms) counts as bad.
 pub const LAG_BAD_MS: u32 = 80;
-/// Lag above this (ms) triggers an immediate single-sample step-down.
+/// Lag above this (ms) triggers an immediate step-down ONLY when BWE is
+/// unavailable or packet loss is present (prevents false downgrade on a lone
+/// zero-loss lag spike during window dragging, as seen in the dell baseline).
 pub const LAG_SEVERE_MS: u32 = 150;
 /// Lag below this (ms) counts as good enough to consider raising.
 pub const LAG_GOOD_MS: u32 = 40;
-/// Consecutive good samples required before raising bitrate/fps (~10s at 1Hz).
-pub const GOOD_STREAK_UP: u32 = 10;
+/// Consecutive good samples required before raising bitrate/fps (~8s at 1Hz,
+/// slightly more responsive than the Stage 0 value of 10).
+pub const GOOD_STREAK_UP: u32 = 8;
 /// Consecutive moderate bad samples required before stepping down (~3s at 1Hz).
 pub const BAD_STREAK_DOWN: u32 = 3;
 
@@ -58,79 +93,155 @@ impl Qos {
             good_streak: 0,
             bad_streak: 0,
             manual: false,
+            last_reason: None,
         }
     }
 
-    /// Feed one lag sample (viewer jitter-buffer / frame age, ms).
-    /// Returns Some(new state) when a hot adjustment should apply.
+    pub fn last_reason(&self) -> Option<DowngradeReason> {
+        self.last_reason
+    }
+
+    pub fn last_reason_str(&self) -> Option<&'static str> {
+        self.last_reason.map(DowngradeReason::as_str)
+    }
+
+    /// Compute the effective auto-QoS bitrate ceiling given an optional BWE estimate (bps).
+    fn effective_ceiling(&self, bwe_bps: Option<u64>) -> (u32, bool) {
+        if let Some(bps) = bwe_bps {
+            let bwe_kbps = (bps / 1000) as u32;
+            if bwe_kbps >= BWE_MIN_VALID_KBPS {
+                let capped = ((bwe_kbps as f32) * BWE_SAFETY_MARGIN) as u32;
+                return (capped.clamp(self.min_bitrate, self.max_bitrate), true);
+            }
+        }
+        (self.max_bitrate, false)
+    }
+
+    /// Backward-compatible lag-only entry point (treats BWE as unavailable).
     pub fn on_lag(&mut self, lag_ms: u32) -> Option<QosState> {
+        self.on_sample(lag_ms, None, None)
+    }
+
+    /// Stage 1 BWE-first QoS decision:
+    /// - Target bitrate ceiling is `min(max_bitrate, bwe * 0.85)` when BWE is valid.
+    /// - Packet loss (`>=5%` immediate, `>=2%` sustained) acts as congestion fallback.
+    /// - Single zero-loss lag spike with valid BWE does NOT trigger downgrade;
+    ///   sustained lag (`BAD_STREAK_DOWN` consecutive samples) does.
+    /// - When BWE is unavailable/0, falls back cleanly to lag-based QoS.
+    pub fn on_sample(
+        &mut self,
+        lag_ms: u32,
+        bwe_bps: Option<u64>,
+        loss_pct: Option<f32>,
+    ) -> Option<QosState> {
         if self.manual {
             return None;
         }
+        let (ceiling, has_bwe) = self.effective_ceiling(bwe_bps);
+        let loss = loss_pct.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
+
+        // 1. Severe packet loss reacts immediately regardless of BWE.
+        if loss >= LOSS_SEVERE_PCT {
+            self.bad_streak = 0;
+            self.good_streak = 0;
+            return self.step_down(DowngradeReason::PacketLoss);
+        }
+
+        // 2. Enforce BWE safety ceiling when valid.
+        if has_bwe && self.state.bitrate_kbps > ceiling {
+            self.state.bitrate_kbps = ceiling.max(self.min_bitrate);
+            self.bad_streak = 0;
+            self.good_streak = 0;
+            self.last_reason = Some(DowngradeReason::BweCap);
+            return Some(self.state);
+        }
+
+        // 3. Moderate packet loss counts as congestion.
+        if loss >= LOSS_BAD_PCT {
+            self.bad_streak += 1;
+            self.good_streak = 0;
+            if self.bad_streak >= BAD_STREAK_DOWN {
+                self.bad_streak = 0;
+                return self.step_down(DowngradeReason::PacketLoss);
+            }
+            return None;
+        }
+
+        // 4. Lag fallback.
         if lag_ms > LAG_BAD_MS {
             self.bad_streak += 1;
             self.good_streak = 0;
-            // React immediately on severe lag (>150ms), or after 3 moderate samples
-            // to avoid false downgrades from brief Wi-Fi micro-jitter.
+            if has_bwe {
+                // With valid BWE and zero/low loss, do NOT react to a single lag spike.
+                if self.bad_streak >= BAD_STREAK_DOWN {
+                    self.bad_streak = 0;
+                    return self.step_down(DowngradeReason::SustainedLag);
+                }
+                return None;
+            }
+            // No valid BWE: legacy fallback (immediate on severe >150ms, 3 samples moderate).
             if lag_ms > LAG_SEVERE_MS || self.bad_streak >= BAD_STREAK_DOWN {
                 self.bad_streak = 0;
-                return self.step_down();
+                return self.step_down(DowngradeReason::LagFallback);
             }
             return None;
         }
-        if lag_ms < LAG_GOOD_MS {
+
+        // 5. Healthy sample -> steady recovery capped by `effective_ceiling`.
+        if lag_ms < LAG_GOOD_MS && loss < LOSS_BAD_PCT {
             self.good_streak += 1;
             self.bad_streak = 0;
-            // Raise steadily (~10s per step) so a transient dip recovers within ~1min
-            // instead of staying stuck at low bitrate, while avoiding QSV IDR thrash.
             if self.good_streak >= GOOD_STREAK_UP {
                 self.good_streak = 0;
-                return self.step_up();
+                return self.step_up(ceiling);
             }
             return None;
         }
+
         self.good_streak = 0;
         self.bad_streak = 0;
         None
     }
 
-    fn step_down(&mut self) -> Option<QosState> {
-        // Bitrate first (RustDesk: fps cuts don't save bytes on a
-        // bitrate-controlled encoder), fps only at the floor.
+    fn step_down(&mut self, reason: DowngradeReason) -> Option<QosState> {
+        // Bitrate first (fps cuts don't save bytes on a bitrate-controlled encoder).
         if self.state.bitrate_kbps > self.min_bitrate {
             self.state.bitrate_kbps =
                 ((self.state.bitrate_kbps as f32 * 0.75) as u32).max(self.min_bitrate);
+            self.last_reason = Some(reason);
             return Some(self.state);
         }
         if self.state.fps > self.min_fps {
             self.state.fps = (self.state.fps / 2).max(self.min_fps);
+            self.last_reason = Some(reason);
             return Some(self.state);
         }
         None
     }
 
-    fn step_up(&mut self) -> Option<QosState> {
-        // Restore fps first once bitrate has room, then grow bitrate steadily.
-        if self.state.fps < self.max_fps && self.state.bitrate_kbps >= self.max_bitrate / 2 {
+    fn step_up(&mut self, ceiling: u32) -> Option<QosState> {
+        let cap = ceiling.max(self.min_bitrate);
+        if self.state.fps < self.max_fps && self.state.bitrate_kbps >= cap / 2 {
             self.state.fps = (self.state.fps * 2).min(self.max_fps);
+            self.last_reason = None;
             return Some(self.state);
         }
-        if self.state.bitrate_kbps < self.max_bitrate {
+        if self.state.bitrate_kbps < cap {
             let grown = ((self.state.bitrate_kbps as f32 * 1.25) as u32)
                 .max(self.state.bitrate_kbps.saturating_add(200));
-            self.state.bitrate_kbps = grown.min(self.max_bitrate);
+            self.state.bitrate_kbps = grown.min(cap);
+            self.last_reason = None;
             return Some(self.state);
         }
         if self.state.fps < self.max_fps {
             self.state.fps = (self.state.fps * 2).min(self.max_fps);
+            self.last_reason = None;
             return Some(self.state);
         }
         None
     }
 
     /// Direct set (control channel / tests), clamped.
-    /// Optionally switches manual lock (`auto_qos = Some(false)` keeps the preset fixed
-    /// and permits manual bitrates up to `manual_max_bitrate`).
     pub fn set_manual(
         &mut self,
         bitrate_kbps: Option<u32>,
@@ -155,6 +266,7 @@ impl Qos {
         }
         self.good_streak = 0;
         self.bad_streak = 0;
+        self.last_reason = None;
         self.state
     }
 }
@@ -164,15 +276,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bad_lag_cuts_bitrate_first() {
+    fn bad_lag_cuts_bitrate_first_when_bwe_unavailable() {
         let mut q = Qos::new(2000, 30, 2500, 60);
-        // Moderate lag (>80ms) requires 3 consecutive samples before cutting.
         assert!(q.on_lag(100).is_none());
         assert!(q.on_lag(100).is_none());
         let s = q.on_lag(100).unwrap();
         assert_eq!(s.bitrate_kbps, 1500);
         assert_eq!(s.fps, 30);
-        // Severe lag (>150ms) cuts immediately on first sample.
+        assert_eq!(q.last_reason(), Some(DowngradeReason::LagFallback));
+        // Severe lag (>150ms) cuts immediately on fallback path.
         let s2 = q.on_lag(180).unwrap();
         assert_eq!(s2.bitrate_kbps, 1125);
     }
@@ -192,22 +304,67 @@ mod tests {
         }
         let s = q.on_lag(30).unwrap();
         assert_eq!(s.bitrate_kbps, 1000);
+        assert_eq!(q.last_reason(), None);
+    }
+
+    #[test]
+    fn bwe_caps_target_bitrate_with_safety_margin() {
+        let mut q = Qos::new(8000, 60, 12000, 60);
+        // 6 Mbps BWE -> 6000 * 0.85 = 5100 kbps cap
+        let s = q.on_sample(25, Some(6_000_000), Some(0.0)).unwrap();
+        assert_eq!(s.bitrate_kbps, 5100);
+        assert_eq!(q.last_reason(), Some(DowngradeReason::BweCap));
+    }
+
+    #[test]
+    fn single_lag_spike_with_zero_loss_and_valid_bwe_does_not_downgrade() {
+        let mut q = Qos::new(7600, 60, 12000, 60);
+        // Simulate dell baseline: 103ms / 180ms lag spike with 0% loss and 20 Mbps BWE.
+        assert!(q.on_sample(103, Some(20_000_000), Some(0.0)).is_none());
+        assert!(q.on_sample(180, Some(20_000_000), Some(0.0)).is_none());
+        // 3rd consecutive high-lag sample DOES downgrade with SustainedLag.
+        let s = q.on_sample(110, Some(20_000_000), Some(0.0)).unwrap();
+        assert_eq!(s.bitrate_kbps, 5700);
+        assert_eq!(q.last_reason(), Some(DowngradeReason::SustainedLag));
+    }
+
+    #[test]
+    fn severe_packet_loss_downgrades_immediately() {
+        let mut q = Qos::new(8000, 60, 12000, 60);
+        let s = q.on_sample(20, Some(20_000_000), Some(6.0)).unwrap();
+        assert_eq!(s.bitrate_kbps, 6000);
+        assert_eq!(q.last_reason(), Some(DowngradeReason::PacketLoss));
+    }
+
+    #[test]
+    fn zero_bwe_is_ignored_and_does_not_crush_bitrate() {
+        let mut q = Qos::new(6000, 60, 12000, 60);
+        assert!(q.on_sample(20, Some(0), Some(0.0)).is_none());
+        assert_eq!(q.state.bitrate_kbps, 6000);
+    }
+
+    #[test]
+    fn step_up_respects_bwe_ceiling() {
+        let mut q = Qos::new(2000, 30, 12000, 60);
+        // 3 Mbps BWE -> cap 2550 kbps
+        for _ in 0..(GOOD_STREAK_UP - 1) {
+            let _ = q.on_sample(20, Some(3_000_000), Some(0.0));
+        }
+        let s = q.on_sample(20, Some(3_000_000), Some(0.0)).unwrap();
+        assert!(s.bitrate_kbps <= 2550);
     }
 
     #[test]
     fn manual_unlocks_above_legacy_12m_auto_cap() {
         let mut q = Qos::new(2500, 30, 12000, 60);
-        // Manual preset can request 24 Mbps even when CLI auto cap is 12 Mbps.
         let s = q.set_manual(Some(24000), Some(60), Some(false));
         assert_eq!(s.bitrate_kbps, 24000);
         assert_eq!(s.fps, 60);
         assert!(q.manual);
-        assert!(q.on_lag(500).is_none());
-        // Still clamped at hard safety ceiling (40 Mbps).
+        assert!(q.on_sample(500, Some(1_000_000), Some(20.0)).is_none());
         let s_max = q.set_manual(Some(99999), Some(999), Some(false));
         assert_eq!(s_max.bitrate_kbps, MANUAL_MAX_BITRATE_KBPS);
         assert_eq!(s_max.fps, 60);
-        // Switching back to auto QoS clamps back to auto ceiling.
         let s_auto = q.set_manual(None, None, Some(true));
         assert!(!q.manual);
         assert_eq!(s_auto.bitrate_kbps, 12000);

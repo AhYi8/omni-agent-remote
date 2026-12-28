@@ -477,9 +477,10 @@ test('Stage 0: diagnostics UI renders em-dash for missing actuals instead of tar
   );
   ctx.remoteRenderDiagUi();
   const html = nodes.ccDiagBody.innerHTML;
-  assert.match(html, /帧率 目标\/解码\/呈现/);
+  assert.match(html, /帧率 目标\/解码\/呈现\(窗均\)/);
   assert.match(html, /60 \/ — \/ —/);
-  assert.match(html, /10\.00 Mbps \/ —/);
+  assert.match(html, /码率 BWE\/目标\/实收/);
+  assert.match(html, /— \/ 10\.00 \/ —/);
   assert.match(html, /端到端估算/);
 });
 
@@ -491,4 +492,70 @@ test('Stage 0 fix1: remotePercentile uses standard nearest-rank ceil formula', (
   assert.equal(ctx.remotePercentile([5, 6, 300, 400], 50), 6);
   assert.equal(ctx.remotePercentile([5, 6, 300, 400], 95), 400);
   assert.equal(ctx.remotePercentile([], 95), null);
+});
+
+test('Stage 1: adaptive jitter buffer target tiers and hysteresis', () => {
+  const { ctx } = createHarness();
+  assert.equal(ctx.remoteComputeJitterTargetMs(null, null), null);
+  assert.equal(ctx.remoteComputeJitterTargetMs(25, 8), 0);
+  assert.equal(ctx.remoteComputeJitterTargetMs(60, 15), 20);
+  assert.equal(ctx.remoteComputeJitterTargetMs(120, 28), 40);
+  assert.equal(ctx.remoteComputeJitterTargetMs(200, 50), 80);
+
+  const m = { route: 'p2p' };
+  const receiver = { jitterBufferTarget: 0, playoutDelayHint: 0 };
+  // Initial assignment
+  assert.equal(ctx.remoteApplyJitterTarget(m, receiver, 25, 8, 1000), 0);
+  assert.equal(receiver.jitterBufferTarget, 0);
+  // Cooldown blocks jump within 4000ms
+  assert.equal(ctx.remoteApplyJitterTarget(m, receiver, 200, 50, 2500), 0);
+  assert.equal(receiver.jitterBufferTarget, 0);
+  // After cooldown and >= 15ms diff, updates cleanly
+  assert.equal(ctx.remoteApplyJitterTarget(m, receiver, 200, 50, 6000), 80);
+  assert.equal(receiver.jitterBufferTarget, 80);
+  assert.equal(receiver.playoutDelayHint, 0.08);
+  // Unsupported browser receiver does not throw
+  assert.equal(ctx.remoteApplyJitterTarget({ route: 'p2p' }, {}, 30, 10, 1000), null);
+});
+
+test('Stage 1: BWE sanitization, server downgrade_reason preference, and rVFC active_fps', () => {
+  const { ctx, nodes } = createHarness();
+  const cur = {
+    mode: 'control',
+    channel: 'direct',
+    rttMs: 36,
+    fps: 60,
+    bitrate_kbps: 7600,
+    idle: true,
+    bwe: {
+      estimated_bps: 12400000,
+      source: 'twcc',
+      can_probe: true,
+      pacer_bps: 15500000,
+      pacer_burst_bytes: 28672,
+      secret_bwe_field: 'STRIP_ME',
+    },
+    downgradeReason: 'bwe_cap',
+    p2pDc: { readyState: 'open' },
+    videoMetrics: {
+      route: 'p2p',
+      renderIntervals: [50, 50, 50],
+      sample: { lagMs: 25, jitterMs: 11, lossPct: 0, decodeFps: 3, renderFps: 3, mbps: 1.2 },
+    },
+    diagEvents: [{ at: Date.now(), reason: 'auto_qos_lag', text: 'inferred' }],
+  };
+  const s = ctx.remoteBuildDiagSummary(cur);
+  assert.equal(s.bwe.estimated_bps, 12400000);
+  assert.equal(s.bwe.source, 'twcc');
+  assert.equal(JSON.stringify(s).includes('STRIP_ME'), false);
+  assert.equal(s.qos.downgrade_reason, 'bwe_cap');
+  assert.equal(s.qos.downgrade_reason_source, 'server');
+  assert.equal(s.render_timing.active_fps, 20.0);
+
+  vm.runInContext('remote = ' + JSON.stringify(cur) + ';', ctx);
+  ctx.remoteRenderDiagUi();
+  const html = nodes.ccDiagBody.innerHTML;
+  assert.match(html, /静止节能，非卡顿/);
+  assert.match(html, /12\.40 \/ 7\.60 \/ 1\.20 Mbps/);
+  assert.match(html, /20\.0 fps/);
 });

@@ -30,6 +30,8 @@ mod qos;
 mod video_queue;
 #[cfg(any(test, target_os = "windows", target_os = "macos"))]
 mod frame_metrics;
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
+mod p2p_pace;
 mod rtsp;
 mod scale;
 mod secure_desktop;
