@@ -598,7 +598,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         last_frame_change = Instant::now();
                     }
                     captured += 1;
-                    let cap_dur = t0.elapsed(); capture_ms_total += cap_dur.as_millis() as u64; frame_metrics.record_capture(cap_dur);
+                    let cap_dur = t0.elapsed(); capture_ms_total += cap_dur.as_millis() as u64; frame_metrics.record_capture_wait(cap_dur);
                     rebuilds_without_frame = 0;
                     // 出帧即视为显示器已唤醒，重置睡眠通知标记
                     asleep_notice_sent = false;
@@ -644,7 +644,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                 }
                 Ok(None) => {
                     would_block += 1;
-                    let cap_dur = t0.elapsed(); capture_ms_total += cap_dur.as_millis() as u64; frame_metrics.record_capture(cap_dur);
+                    let cap_dur = t0.elapsed(); capture_ms_total += cap_dur.as_millis() as u64; frame_metrics.record_capture_wait(cap_dur);
                     ensure_connected(&mut publisher, args, &p2p, &mut next_reconnect);
                     let now = Instant::now();
                     let do_latency_repeat = !encoder.latency_free() && repeat_counter < 2;
@@ -696,7 +696,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     // 出帧即视为显示器已唤醒，重置睡眠通知标记
                     asleep_notice_sent = false;
                     captured += 1;
-                    let cap_dur = t0.elapsed(); capture_ms_total += cap_dur.as_millis() as u64; frame_metrics.record_capture(cap_dur);
+                    let cap_dur = t0.elapsed(); capture_ms_total += cap_dur.as_millis() as u64; frame_metrics.record_capture_wait(cap_dur);
                     if frame.valid() {
                         // DXGI only returns changed frames; without this
                         // idle_throttled stuck on (last_frame_change was
@@ -764,7 +764,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                 }
                 Err(e) if is_transient_capture_wait(e.kind()) => {
                     would_block += 1;
-                    let cap_dur = t0.elapsed(); capture_ms_total += cap_dur.as_millis() as u64; frame_metrics.record_capture(cap_dur);
+                    let cap_dur = t0.elapsed(); capture_ms_total += cap_dur.as_millis() as u64; frame_metrics.record_capture_wait(cap_dur);
                     ensure_connected(&mut publisher, args, &p2p, &mut next_reconnect);
                     let now = Instant::now();
                     let do_latency_repeat = !encoder.latency_free() && repeat_counter < 2;

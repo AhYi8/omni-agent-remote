@@ -421,11 +421,11 @@ test('Stage 0: frame_timing sanitization, honest e2e estimate, and backward comp
       clock: 'sender_monotonic',
       sample_stride: 1,
       window_capacity: 256,
-      capture_ms: { p50: 3.5, p95: 7.2, n: 60 },
+      capture_wait_ms: { p50: 16.5, p95: 33.2, n: 60 },
       encode_ms: { p50: 4.5, p95: 9.1, n: 60 },
       queue_wait_ms: { p50: 1.0, p95: 3.0, n: 60 },
-      send_ms: null,
-      sender_total_ms: null,
+      send_ms: { p50: 99, p95: 99, n: 1 },
+      sender_total_ms: { p50: 99, p95: 99, n: 1 },
       secret_leak: 'MUST_NOT_PASS',
     },
     p2pDc: { readyState: 'open' },
@@ -437,12 +437,17 @@ test('Stage 0: frame_timing sanitization, honest e2e estimate, and backward comp
   };
   const s = ctx.remoteBuildDiagSummary(curWithFt);
   assert.equal(s.frame_timing.clock, 'sender_monotonic');
-  assert.equal(s.frame_timing.capture_ms.p50, 3.5);
+  assert.equal(s.frame_timing.capture_wait_ms.p50, 16.5);
+  assert.equal(s.frame_timing.capture_ms, undefined);
+  assert.equal(s.frame_timing.send_ms, undefined);
+  assert.equal(s.frame_timing.sender_total_ms, undefined);
   assert.equal(s.frame_timing.encode_ms.p95, 9.1);
   assert.equal(s.frame_timing.queue_wait_ms.p50, 1.0);
   assert.equal(JSON.stringify(s).includes('MUST_NOT_PASS'), false);
-  // senderP50 (3.5 + 4.5 + 1.0 = 9.0) + RTT/2 (10.0) + lag (15.0) = 34.0
-  assert.equal(s.e2e_estimate.p50_ms, 34.0);
+  // Excludes capture_wait_ms: encode(4.5) + queue_wait(1.0) + RTT/2(10.0) + lag(15.0) = 30.5
+  assert.equal(s.e2e_estimate.p50_ms, 30.5);
+  assert.match(s.e2e_estimate.label, /不含采集等待/);
+  assert.ok(s.missing_fields.some((f) => f.includes('capture_ms_work')));
   assert.equal(s.e2e_estimate.method, 'estimated_rtt_half_plus_local_stages');
   assert.match(s.e2e_estimate.label, /估算/);
 
@@ -476,4 +481,14 @@ test('Stage 0: diagnostics UI renders em-dash for missing actuals instead of tar
   assert.match(html, /60 \/ — \/ —/);
   assert.match(html, /10\.00 Mbps \/ —/);
   assert.match(html, /端到端估算/);
+});
+
+test('Stage 0 fix1: remotePercentile uses standard nearest-rank ceil formula', () => {
+  const { ctx } = createHarness();
+  const vals = [9, 2, 7, 1, 10, 4, 6, 3, 8, 5];
+  assert.equal(ctx.remotePercentile(vals, 50), 5);
+  assert.equal(ctx.remotePercentile(vals, 95), 10);
+  assert.equal(ctx.remotePercentile([5, 6, 300, 400], 50), 6);
+  assert.equal(ctx.remotePercentile([5, 6, 300, 400], 95), 400);
+  assert.equal(ctx.remotePercentile([], 95), null);
 });

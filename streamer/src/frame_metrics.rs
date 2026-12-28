@@ -2,6 +2,11 @@
 //!
 //! Uses only the local monotonic clock (`std::time::Duration` from `Instant::elapsed()`).
 //! Strictly bounded memory, zero external dependencies, never alters QoS/encoding behavior.
+//!
+//! Note on `capture_wait_ms`: `grab()` blocks waiting for the next frame deadline
+//! (e.g. ~16ms at 60fps, ~33ms at 30fps, ~500ms while idle), so that duration measures
+//! frame-wait + grab together rather than pure capture work. It is named `capture_wait_ms`
+//! explicitly and excluded from end-to-end latency estimates.
 
 use std::time::Duration;
 
@@ -102,14 +107,18 @@ impl DurationRing {
     }
 }
 
-/// Nearest-rank percentile on a non-empty ascending slice.
+/// Standard nearest-rank percentile on a non-empty ascending slice:
+/// `rank = ceil(p / 100 * n) - 1`, clamped to `[0, n - 1]`.
 pub(crate) fn percentile_nearest_rank(sorted: &[u32], p: u8) -> Option<u32> {
     if sorted.is_empty() {
         return None;
     }
     let clamped = p.min(100) as usize;
-    let rank = ((sorted.len() - 1) * clamped) / 100;
-    Some(sorted[rank])
+    if clamped == 0 {
+        return Some(sorted[0]);
+    }
+    let rank = (clamped * sorted.len()).div_ceil(100).saturating_sub(1);
+    Some(sorted[rank.min(sorted.len() - 1)])
 }
 
 #[inline]
@@ -122,11 +131,9 @@ fn round_2dp(v: f64) -> f64 {
 pub(crate) struct FrameMetrics {
     pub capacity: usize,
     pub sample_stride: u64,
-    pub capture: DurationRing,
+    pub capture_wait: DurationRing,
     pub encode: DurationRing,
     pub queue_wait: DurationRing,
-    pub send: DurationRing,
-    pub sender_total: DurationRing,
 }
 
 impl Default for FrameMetrics {
@@ -140,16 +147,14 @@ impl FrameMetrics {
         Self {
             capacity: capacity.max(1),
             sample_stride: sample_stride.max(1),
-            capture: DurationRing::new(capacity, sample_stride),
+            capture_wait: DurationRing::new(capacity, sample_stride),
             encode: DurationRing::new(capacity, sample_stride),
             queue_wait: DurationRing::new(capacity, sample_stride),
-            send: DurationRing::new(capacity, sample_stride),
-            sender_total: DurationRing::new(capacity, sample_stride),
         }
     }
 
-    pub(crate) fn record_capture(&mut self, dur: Duration) {
-        self.capture.record(dur);
+    pub(crate) fn record_capture_wait(&mut self, dur: Duration) {
+        self.capture_wait.record(dur);
     }
 
     pub(crate) fn record_encode(&mut self, dur: Duration) {
@@ -159,16 +164,6 @@ impl FrameMetrics {
     #[cfg_attr(not(any(test, target_os = "windows", target_os = "macos")), allow(dead_code))]
     pub(crate) fn record_queue_wait(&mut self, dur: Duration) {
         self.queue_wait.record(dur);
-    }
-
-    #[cfg_attr(not(any(test, target_os = "windows", target_os = "macos")), allow(dead_code))]
-    pub(crate) fn record_send(&mut self, dur: Duration) {
-        self.send.record(dur);
-    }
-
-    #[cfg_attr(not(any(test, target_os = "windows", target_os = "macos")), allow(dead_code))]
-    pub(crate) fn record_sender_total(&mut self, dur: Duration) {
-        self.sender_total.record(dur);
     }
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -181,11 +176,9 @@ impl FrameMetrics {
             "clock": "sender_monotonic",
             "sample_stride": self.sample_stride,
             "window_capacity": self.capacity,
-            "capture_ms": self.capture.stats().map(StageStats::to_json),
+            "capture_wait_ms": self.capture_wait.stats().map(StageStats::to_json),
             "encode_ms": self.encode.stats().map(StageStats::to_json),
             "queue_wait_ms": queue.map(StageStats::to_json),
-            "send_ms": self.send.stats().map(StageStats::to_json),
-            "sender_total_ms": self.sender_total.stats().map(StageStats::to_json),
         })
     }
 }
@@ -213,7 +206,7 @@ mod tests {
     }
 
     #[test]
-    fn computes_p50_and_p95_on_unsorted_samples() {
+    fn computes_nearest_rank_p50_and_p95_on_unsorted_samples() {
         let mut ring = DurationRing::new(16, 1);
         // 1..=10 ms in scrambled order
         for ms in [9, 2, 7, 1, 10, 4, 6, 3, 8, 5] {
@@ -221,9 +214,11 @@ mod tests {
         }
         let s = ring.stats().unwrap();
         assert_eq!(s.n, 10);
-        // sorted indices 0..=9: (9*50)/100 = 4 -> 5ms; (9*95)/100 = 8 -> 9ms
+        // Standard nearest-rank:
+        // p50: ceil(0.50 * 10) - 1 = 4 -> 5ms
+        // p95: ceil(0.95 * 10) - 1 = 9 -> 10ms
         assert_eq!(s.p50_ms, 5.0);
-        assert_eq!(s.p95_ms, 9.0);
+        assert_eq!(s.p95_ms, 10.0);
     }
 
     #[test]
@@ -237,10 +232,12 @@ mod tests {
         ring.record(Duration::from_millis(6));
         assert_eq!(ring.len(), 4);
         let s = ring.stats().unwrap();
-        // Remaining set sorted: [5, 6, 300, 400]
+        // Remaining sorted: [5, 6, 300, 400]
+        // p50: ceil(0.50 * 4) - 1 = 1 -> 6ms
+        // p95: ceil(0.95 * 4) - 1 = 3 -> 400ms
         assert_eq!(s.n, 4);
         assert_eq!(s.p50_ms, 6.0);
-        assert_eq!(s.p95_ms, 300.0);
+        assert_eq!(s.p95_ms, 400.0);
     }
 
     #[test]
@@ -254,6 +251,7 @@ mod tests {
         assert_eq!(ring.skipped(), 4);
         let s = ring.stats().unwrap();
         assert_eq!(s.p50_ms, 4.0);
+        assert_eq!(s.p95_ms, 7.0);
     }
 
     #[test]

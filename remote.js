@@ -4548,7 +4548,8 @@ function remotePercentile(values, p){
   const sorted = values.filter(Number.isFinite).slice().sort((a,b)=>a-b);
   if(!sorted.length) return null;
   const clamped = Math.max(0, Math.min(100, Number(p) || 0));
-  const idx = Math.floor(((sorted.length - 1) * clamped) / 100);
+  if(clamped === 0) return sorted[0];
+  const idx = Math.max(0, Math.min(sorted.length - 1, Math.ceil((clamped / 100) * sorted.length) - 1));
   return sorted[idx];
 }
 function remoteRecordRenderInterval(binding, nowMs, targetFps){
@@ -4595,11 +4596,9 @@ function remoteSanitizeFrameTiming(ft){
     clock: typeof ft.clock === 'string' && ft.clock === 'sender_monotonic' ? 'sender_monotonic' : 'unknown',
     sample_stride: Number.isFinite(ft.sample_stride) && ft.sample_stride >= 1 ? Math.floor(ft.sample_stride) : null,
     window_capacity: Number.isFinite(ft.window_capacity) && ft.window_capacity >= 1 ? Math.floor(ft.window_capacity) : null,
-    capture_ms: remoteSanitizeStageStat(ft.capture_ms),
+    capture_wait_ms: remoteSanitizeStageStat(ft.capture_wait_ms),
     encode_ms: remoteSanitizeStageStat(ft.encode_ms),
     queue_wait_ms: remoteSanitizeStageStat(ft.queue_wait_ms),
-    send_ms: remoteSanitizeStageStat(ft.send_ms),
-    sender_total_ms: remoteSanitizeStageStat(ft.sender_total_ms),
   };
 }
 function remoteEstimateE2e(cur, sample, ft){
@@ -4608,22 +4607,16 @@ function remoteEstimateE2e(cur, sample, ft){
   if(route !== 'p2p' || !Number.isFinite(cur?.rttMs) || !ft){
     return { p50_ms: null, method, label: '估算值（数据不足，非真实 glass-to-glass）' };
   }
-  let senderP50 = null;
-  if(Number.isFinite(ft.sender_total_ms?.p50)){
-    senderP50 = ft.sender_total_ms.p50;
-  } else if(Number.isFinite(ft.capture_ms?.p50) && Number.isFinite(ft.encode_ms?.p50)){
-    senderP50 = ft.capture_ms.p50 + ft.encode_ms.p50 +
-      (Number.isFinite(ft.queue_wait_ms?.p50) ? ft.queue_wait_ms.p50 : 0);
+  if(!Number.isFinite(ft.encode_ms?.p50)){
+    return { p50_ms: null, method, label: '估算值（缺少编码分段，非真实 glass-to-glass）' };
   }
-  if(!Number.isFinite(senderP50)){
-    return { p50_ms: null, method, label: '估算值（数据不足，非真实 glass-to-glass）' };
-  }
+  const queueP50 = Number.isFinite(ft.queue_wait_ms?.p50) ? ft.queue_wait_ms.p50 : 0;
   const lag = Number.isFinite(sample?.lagMs) ? sample.lagMs : 0;
-  const est = senderP50 + (cur.rttMs / 2) + lag;
+  const est = ft.encode_ms.p50 + queueP50 + (cur.rttMs / 2) + lag;
   return {
     p50_ms: Number(est.toFixed(1)),
     method,
-    label: '估算值（RTT/2 + 两端分段，非真实 glass-to-glass）',
+    label: '估算值（编码+队列等待+RTT/2+缓冲，不含采集等待，非真实 glass-to-glass）',
   };
 }
 function remoteBuildDiagSummary(cur = remote){
@@ -4659,6 +4652,7 @@ function remoteBuildDiagSummary(cur = remote){
     if(!sample?.codec) missing.push('codec');
     if(!frameTiming) missing.push('frame_timing(被控端未上报分段p50/p95)');
     if(!renderTiming.rvfc_supported) missing.push('rvfc_render_interval(浏览器不支持rVFC)');
+    missing.push('capture_ms_work(无独立采集工作量测量，已拆出capture_wait_ms)');
     missing.push('glass_to_glass_measured(跨设备单向延迟不可实测，仅提供估算)');
     missing.push('server_downgrade_reason(协议未透传，由前端事件推断)');
   }
@@ -4797,7 +4791,7 @@ function remoteRenderDiagUi(){
   const ft = s.frame_timing;
   const rt = s.render_timing;
   const rvfcTxt = rt && rt.sample_count > 0
-    ? fmt(rt.interval_p50_ms, '', 1)+' / '+fmt(rt.interval_p95_ms, ' ms', 1)+'（卡顿 '+rt.stall_count+'）'
+    ? fmt(rt.interval_p50_ms, '', 1)+' / '+fmt(rt.interval_p95_ms, ' ms', 1)+'（累计卡顿 '+rt.stall_count+'）'
     : '—';
   const e2eTxt = Number.isFinite(s.e2e_estimate?.p50_ms)
     ? '~'+s.e2e_estimate.p50_ms.toFixed(1)+' ms（估算）' : '—';
@@ -4824,7 +4818,7 @@ function remoteRenderDiagUi(){
     row('丢帧（本窗）', fmt(s.video.frames_dropped_window, ' 帧', 0)) +
     row('采/编平均耗时', fmt(s.video.capture_ms, ' ms', 0)+' / '+fmt(s.video.encode_ms, ' ms', 0)) +
     '<div class="diag-subhead">分段耗时 p50 / p95（本地单调时钟）</div>' +
-    row('采集耗时', fmtPair(ft?.capture_ms)) +
+    row('采集等待', fmtPair(ft?.capture_wait_ms)) +
     row('编码耗时', fmtPair(ft?.encode_ms)) +
     row('发送队列等待', fmtPair(ft?.queue_wait_ms)) +
     row('呈现帧间隔（rVFC）', rvfcTxt) +
