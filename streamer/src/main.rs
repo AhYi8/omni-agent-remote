@@ -28,6 +28,8 @@ mod privacy;
 mod qos;
 #[cfg(any(test, target_os = "windows", target_os = "macos"))]
 mod video_queue;
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
+mod frame_metrics;
 mod rtsp;
 mod scale;
 #[cfg(any(target_os = "windows", target_os = "macos"))]

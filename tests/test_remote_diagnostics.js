@@ -386,3 +386,94 @@ test('HUD falls back to decode fps when render fps is stuck at 0', () => {
   assert.equal(eff({}), null);
   assert.match(src, /const effFps = remoteEffectiveFps\(sample\)/);
 });
+
+test('Stage 0: render interval p50/p95, stall count, and rVFC fallback', () => {
+  const { ctx } = createHarness();
+  const binding = { route: 'p2p', sample: {} };
+  // 30 fps target -> stall threshold = max(100, 83.3) = 100ms
+  for (const ts of [0, 33, 66, 100, 240, 273, 306]) {
+    ctx.remoteRecordRenderInterval(binding, ts, 30);
+  }
+  const rtSupported = ctx.remoteRenderTimingStats(binding, { requestVideoFrameCallback() {} });
+  assert.equal(rtSupported.rvfc_supported, true);
+  assert.equal(rtSupported.sample_count, 6);
+  assert.equal(rtSupported.stall_count, 1); // 140ms gap
+  assert.ok(rtSupported.interval_p50_ms >= 33 && rtSupported.interval_p50_ms <= 34);
+  assert.ok(rtSupported.interval_p95_ms >= 34);
+
+  const rtFallback = ctx.remoteRenderTimingStats({ route: 'whep' }, {});
+  assert.equal(rtFallback.rvfc_supported, false);
+  assert.equal(rtFallback.sample_count, 0);
+  assert.equal(rtFallback.interval_p50_ms, null);
+  assert.equal(rtFallback.interval_p95_ms, null);
+});
+
+test('Stage 0: frame_timing sanitization, honest e2e estimate, and backward compatibility', () => {
+  const { ctx } = createHarness();
+  const curWithFt = {
+    mode: 'control',
+    channel: 'direct',
+    encoder: 'native:vram:h264',
+    rttMs: 20,
+    fps: 30,
+    bitrate_kbps: 4000,
+    frameTiming: {
+      clock: 'sender_monotonic',
+      sample_stride: 1,
+      window_capacity: 256,
+      capture_ms: { p50: 3.5, p95: 7.2, n: 60 },
+      encode_ms: { p50: 4.5, p95: 9.1, n: 60 },
+      queue_wait_ms: { p50: 1.0, p95: 3.0, n: 60 },
+      send_ms: null,
+      sender_total_ms: null,
+      secret_leak: 'MUST_NOT_PASS',
+    },
+    p2pDc: { readyState: 'open' },
+    videoMetrics: {
+      route: 'p2p',
+      sample: { lagMs: 15, jitterMs: 4, lossPct: 0, decodeFps: 30, renderFps: 30, mbps: 3.8 },
+    },
+    diagEvents: [],
+  };
+  const s = ctx.remoteBuildDiagSummary(curWithFt);
+  assert.equal(s.frame_timing.clock, 'sender_monotonic');
+  assert.equal(s.frame_timing.capture_ms.p50, 3.5);
+  assert.equal(s.frame_timing.encode_ms.p95, 9.1);
+  assert.equal(s.frame_timing.queue_wait_ms.p50, 1.0);
+  assert.equal(JSON.stringify(s).includes('MUST_NOT_PASS'), false);
+  // senderP50 (3.5 + 4.5 + 1.0 = 9.0) + RTT/2 (10.0) + lag (15.0) = 34.0
+  assert.equal(s.e2e_estimate.p50_ms, 34.0);
+  assert.equal(s.e2e_estimate.method, 'estimated_rtt_half_plus_local_stages');
+  assert.match(s.e2e_estimate.label, /估算/);
+
+  // Older streamer without frame_timing stays backward compatible
+  const curLegacy = {
+    mode: 'control',
+    channel: 'direct',
+    rttMs: 20,
+    fps: 30,
+    bitrate_kbps: 4000,
+    p2pDc: { readyState: 'open' },
+    videoMetrics: { route: 'p2p', sample: { lagMs: 15 } },
+    diagEvents: [],
+  };
+  const sOld = ctx.remoteBuildDiagSummary(curLegacy);
+  assert.equal(sOld.frame_timing, null);
+  assert.equal(sOld.e2e_estimate.p50_ms, null);
+  assert.ok(sOld.missing_fields.some((f) => f.includes('frame_timing')));
+  assert.ok(sOld.missing_fields.some((f) => f.includes('glass_to_glass_measured')));
+});
+
+test('Stage 0: diagnostics UI renders em-dash for missing actuals instead of target values', () => {
+  const { ctx, nodes } = createHarness();
+  vm.runInContext(
+    "remote = { mode:'control', channel:'direct', fps:60, bitrate_kbps:10000, p2pDc:{readyState:'open'}, videoMetrics:{ route:'p2p', sample:{} }, diagEvents:[] };",
+    ctx
+  );
+  ctx.remoteRenderDiagUi();
+  const html = nodes.ccDiagBody.innerHTML;
+  assert.match(html, /帧率 目标\/解码\/呈现/);
+  assert.match(html, /60 \/ — \/ —/);
+  assert.match(html, /10\.00 Mbps \/ —/);
+  assert.match(html, /端到端估算/);
+});
