@@ -7,7 +7,7 @@ from pathlib import Path
 
 STATE_LOCK = threading.RLock()
 
-VERSION = "0.8.32"
+VERSION = "0.8.33"
 SUPPORTED_PROTOCOLS = {"2025-06-18", "2025-03-26", "2024-11-05"}
 STARTED_AT = time.time()
 

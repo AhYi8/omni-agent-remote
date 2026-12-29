@@ -76,6 +76,8 @@ pub const LAG_BAD_MS: u32 = 80;
 /// unavailable or packet loss is present (prevents false downgrade on a lone
 /// zero-loss lag spike during window dragging, as seen in the dell baseline).
 pub const LAG_SEVERE_MS: u32 = 150;
+/// Extreme receiver lag that still steps down despite healthy BWE/loss.
+pub const LAG_EXTREME_MS: u32 = 600;
 /// Lag below this (ms) counts as good enough to consider raising.
 pub const LAG_GOOD_MS: u32 = 40;
 /// Consecutive good samples required before raising bitrate/fps (~8s at 1Hz,
@@ -214,8 +216,10 @@ impl Qos {
             self.bad_streak += 1;
             self.good_streak = 0;
             if has_bwe {
-                // With valid BWE and zero/low loss, do NOT react to a single lag spike.
-                if self.bad_streak >= BAD_STREAK_DOWN {
+                // Hotfix 2026-12-29: receiver jitter-buffer lag with low
+                // loss is not congestion; stepping bitrate/fps down makes
+                // frames sparser and lag worse. Only extreme lag steps down.
+                if lag_ms > LAG_EXTREME_MS && self.bad_streak >= BAD_STREAK_DOWN {
                     self.bad_streak = 0;
                     return self.step_down(DowngradeReason::SustainedLag);
                 }
@@ -398,8 +402,11 @@ mod tests {
         // Simulate dell baseline: 103ms / 180ms lag spike with 0% loss and proven 20 Mbps BWE.
         assert!(q.on_sample(103, Some(20_000_000), Some(0.0)).is_none());
         assert!(q.on_sample(180, Some(20_000_000), Some(0.0)).is_none());
-        // 3rd consecutive high-lag sample DOES downgrade with SustainedLag.
-        let s = q.on_sample(110, Some(20_000_000), Some(0.0)).unwrap();
+        // Sustained moderate lag with healthy BWE/loss does NOT downgrade (hotfix).
+        assert!(q.on_sample(110, Some(20_000_000), Some(0.0)).is_none());
+        assert_eq!(q.state.bitrate_kbps, 7600);
+        // Extreme lag (>600ms) with bad streak already built still steps down.
+        let s = q.on_sample(700, Some(20_000_000), Some(0.0)).unwrap();
         assert_eq!(s.bitrate_kbps, 5700);
         assert_eq!(q.last_reason(), Some(DowngradeReason::SustainedLag));
     }

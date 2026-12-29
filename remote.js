@@ -2344,10 +2344,11 @@ function remoteComputeJitterTargetMs(rttMs, jitterMs){
   if(!hasRtt && !hasJit) return null;
   const rtt = hasRtt ? rttMs : 0;
   const jit = hasJit ? jitterMs : 0;
-  if(rtt <= 40 && jit <= 12) return 0;
-  if(rtt <= 80 && jit <= 20) return 20;
-  if(rtt <= 150 && jit <= 35) return 40;
-  return 80;
+  // Hotfix 2026-12-29: non-zero targets made receiver buffer grow far
+  // beyond target (213ms at target 40). Keep 0 on normal RTT links.
+  if(rtt <= 80) return 0;
+  if(rtt <= 150 && jit <= 35) return 20;
+  return 40;
 }
 function remoteApplyJitterTarget(m, receiver, rttMs, jitterMs, nowMs){
   if(!m || !receiver) return null;

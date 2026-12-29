@@ -498,9 +498,9 @@ test('Stage 1: adaptive jitter buffer target tiers and hysteresis', () => {
   const { ctx } = createHarness();
   assert.equal(ctx.remoteComputeJitterTargetMs(null, null), null);
   assert.equal(ctx.remoteComputeJitterTargetMs(25, 8), 0);
-  assert.equal(ctx.remoteComputeJitterTargetMs(60, 15), 20);
-  assert.equal(ctx.remoteComputeJitterTargetMs(120, 28), 40);
-  assert.equal(ctx.remoteComputeJitterTargetMs(200, 50), 80);
+  assert.equal(ctx.remoteComputeJitterTargetMs(60, 15), 0);
+  assert.equal(ctx.remoteComputeJitterTargetMs(120, 28), 20);
+  assert.equal(ctx.remoteComputeJitterTargetMs(200, 50), 40);
 
   const m = { route: 'p2p' };
   const receiver = { jitterBufferTarget: 0, playoutDelayHint: 0 };
@@ -511,9 +511,9 @@ test('Stage 1: adaptive jitter buffer target tiers and hysteresis', () => {
   assert.equal(ctx.remoteApplyJitterTarget(m, receiver, 200, 50, 2500), 0);
   assert.equal(receiver.jitterBufferTarget, 0);
   // After cooldown and >= 15ms diff, updates cleanly
-  assert.equal(ctx.remoteApplyJitterTarget(m, receiver, 200, 50, 6000), 80);
-  assert.equal(receiver.jitterBufferTarget, 80);
-  assert.equal(receiver.playoutDelayHint, 0.08);
+  assert.equal(ctx.remoteApplyJitterTarget(m, receiver, 200, 50, 6000), 40);
+  assert.equal(receiver.jitterBufferTarget, 40);
+  assert.equal(receiver.playoutDelayHint, 0.04);
   // Unsupported browser receiver does not throw
   assert.equal(ctx.remoteApplyJitterTarget({ route: 'p2p' }, {}, 30, 10, 1000), null);
 });
