@@ -375,7 +375,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     };
                     if let Some(s) = qos.on_sample(ms, bwe_bps, loss_pct) {
                         apply_qos(&mut encoder, base, w, h, s);
-                        p2p.set_bwe_target(600, s.bitrate_kbps as u64);
+                        p2p.set_bwe_target(600, qos.max_bitrate() as u64);
                     }
                 }
                 Command::Set {
@@ -632,7 +632,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
         // Push monitor list whenever DataChannel finishes opening.
         if p2p.take_dc_opened() {
             qos.reset_bwe_state();
-            p2p.set_bwe_target(600, qos.state.bitrate_kbps as u64);
+            p2p.set_bwe_target(600, qos.max_bitrate() as u64);
             monitors = wgc::list_monitors();
             send_monitors_dc(&p2p, &monitors, active_monitor_idx);
             secure_notice_sent = false;

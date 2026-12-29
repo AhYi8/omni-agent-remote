@@ -60,6 +60,8 @@ pub const BWE_SAFETY_MARGIN: f32 = 0.85;
 /// Ignore zero or uninitialized tiny BWE estimates (< 100 kbps) and fall back
 /// to lag-based QoS instead of crushing bitrate to an unusable value.
 pub const BWE_MIN_VALID_KBPS: u32 = 100;
+/// Floor for the BWE-derived ceiling (see effective_ceiling hotfix note).
+pub const BWE_CEILING_FLOOR_KBPS: u32 = 4_000;
 /// Consecutive BWE samples required to prove a flat estimate that stayed near init.
 pub const BWE_PROVE_SAMPLES: u32 = 5;
 
@@ -144,8 +146,14 @@ impl Qos {
                         return (self.max_bitrate, false);
                     }
                 }
+                // Hotfix 2026-12-29: BWE under-reads badly when the app is
+                // sending far below capacity (static screen), spiralling the
+                // target to the floor. Never let the BWE ceiling push the
+                // target below BWE_CEILING_FLOOR_KBPS; lag/loss step-down
+                // still protects genuinely weak links.
                 let capped = ((bwe_kbps as f32) * BWE_SAFETY_MARGIN) as u32;
-                return (capped.clamp(self.min_bitrate, self.max_bitrate), true);
+                let floored = capped.max(BWE_CEILING_FLOOR_KBPS.min(self.max_bitrate));
+                return (floored.clamp(self.min_bitrate, self.max_bitrate), true);
             }
         }
         (self.max_bitrate, false)
@@ -349,9 +357,9 @@ mod tests {
             assert!(q.on_sample(25, Some(4_000_000), Some(0.0)).is_none());
             assert_eq!(q.state.bitrate_kbps, 7600);
         }
-        // On the 5th sample the flat estimate is proved -> caps to 4000 * 0.85 = 3400.
+        // On the 5th sample proved -> cap would be 3400, floored to 4000 (hotfix).
         let s = q.on_sample(25, Some(4_000_000), Some(0.0)).unwrap();
-        assert_eq!(s.bitrate_kbps, 3400);
+        assert_eq!(s.bitrate_kbps, BWE_CEILING_FLOOR_KBPS);
         assert_eq!(q.last_reason(), Some(DowngradeReason::BweCap));
     }
 

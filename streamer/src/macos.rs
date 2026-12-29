@@ -436,7 +436,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     };
                     if let Some(st) = qos.on_sample(ms, bwe_bps, loss_pct) {
                         unsafe { apply_stream_params(&capture, &qos, idle_throttled) };
-                        p2p.set_bwe_target(600, st.bitrate_kbps as u64);
+                        p2p.set_bwe_target(600, qos.max_bitrate() as u64);
                         status(serde_json::json!({
                             "event": "qos",
                             "fps": st.fps,
@@ -545,7 +545,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
         // 2. Drain P2P input and control channels
         if p2p.take_dc_opened() {
             qos.reset_bwe_state();
-            p2p.set_bwe_target(600, qos.state.bitrate_kbps as u64);
+            p2p.set_bwe_target(600, qos.max_bitrate() as u64);
             send_monitors_dc(&p2p, &displays, active_idx);
             ax_ok = unsafe { mac_check_accessibility() != 0 };
             send_tcc_dc(&p2p, true, ax_ok);

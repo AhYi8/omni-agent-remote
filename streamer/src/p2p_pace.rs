@@ -7,7 +7,7 @@
 //! conservative/initial BWE estimate cannot starve the encoder.
 
 /// Conservative floor rate (2 Mbps = 250 B/ms) to avoid starving stream/audio.
-pub(crate) const MIN_RATE_BYTES_PER_MS: usize = 250;
+pub(crate) const MIN_RATE_BYTES_PER_MS: usize = 1_250; // 10 Mbps floor (hotfix: 2 Mbps starved IDR)
 /// Ceiling rate (80 Mbps = 10_000 B/ms) for fast LAN IDR draining.
 pub(crate) const MAX_RATE_BYTES_PER_MS: usize = 10_000;
 /// Default rate (40 Mbps = 5_000 B/ms) when BWE is unavailable.
