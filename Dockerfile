@@ -48,10 +48,10 @@ PYEOF
 # streamer/; scrap/hwcodec reused from RustDesk). It also contains the
 # SYSTEM lock-screen mode; the pinned Ed25519 signature protects its
 # self-update. Without a URL clients use ffmpeg and skip lock-screen mode.
-ARG STREAMER_EXE_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-v0.2.7/streamer-0.2.7.exe"
-ARG STREAMER_EXE_SHA256="9f8fe519dd861f984518c314282b29451d32c64ad9d05cd03ad877f5c4ba4d33"
-ARG STREAMER_VERSION="0.2.7"
-ARG STREAMER_EXE_SIGNATURE="h1eF0fhAUdq1aKX0/w47xOHGMcla4TMQsqwhK3AFtxC6Yn1w7Evm8i5W88ObLUp/0GrXJVAgkxSrTEtLldooAg=="
+ARG STREAMER_EXE_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-v0.2.8/streamer-0.2.8.exe"
+ARG STREAMER_EXE_SHA256="ea7de230bdcee1d7eb27f68b7a2c1eb8054d4d898c8bbddc3d7e15b802b44573"
+ARG STREAMER_VERSION="0.2.8"
+ARG STREAMER_EXE_SIGNATURE="piU7IygrIkUXxilIqYLPwGYftuCWcIW3qs5leR/ErkGXCA/pZWMaKtfdqIbhr6qWqTZCWdkr+GItkNLIsHgcCw=="
 ARG STREAMER_EXE_PUBLIC_KEY="z98zfAaGh/ZBJDuQenwr1G87hIdiGynuR4h7/40GpE8="
 ENV STREAMER_EXE_URL=$STREAMER_EXE_URL STREAMER_EXE_SHA256=$STREAMER_EXE_SHA256 \
     STREAMER_VERSION=$STREAMER_VERSION STREAMER_EXE_SIGNATURE=$STREAMER_EXE_SIGNATURE \
@@ -74,9 +74,9 @@ if url:
 PYEOF
 # Optional native macOS streamer binaries (built via manual build-streamer-mac.yml).
 # Leave URLs empty when not yet published so image builds stay unblocked.
-ARG STREAMER_MAC_VERSION="0.1.46"
-ARG STREAMER_MAC_ARM64_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-mac-v0.1.46/streamer-mac-arm64"
-ARG STREAMER_MAC_ARM64_SHA256="20ccdf9fde7ce2ad4af20eb9c27ec20f697da990ab4b9ad5da1aaa685b579cd1"
+ARG STREAMER_MAC_VERSION="0.1.47"
+ARG STREAMER_MAC_ARM64_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-mac-v0.1.47/streamer-mac-arm64"
+ARG STREAMER_MAC_ARM64_SHA256="77564f7d516bc443a62ca4ae82805859b1b91a7fb63dbd8ead90b95e1cc31ef1"
 ARG STREAMER_MAC_X86_64_URL="https://github.com/AhYi8/omni-agent-remote/releases/download/streamer-mac-v0.1.43/streamer-mac-x86_64"
 ARG STREAMER_MAC_X86_64_SHA256="886ff558f457a986ee882363c4efb7c01002fbb5d62e23339d1d286e079a3da7"
 ENV STREAMER_MAC_VERSION=$STREAMER_MAC_VERSION \
