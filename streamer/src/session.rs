@@ -102,7 +102,41 @@ fn startup_build_capture(
     }
 }
 
+/// RAII guard raising Windows kernel timer resolution from the default
+/// 15.625 ms tick to 1 ms while a streaming session is active.
+///
+/// Without this, Winsock `SO_RCVTIMEO` (1..5 ms), WGC `sleep(2ms)`, and
+/// capture `frame_deadline` sleeps all quantize to 15.6 ms ticks, causing
+/// jerky frame cadence and severe RTP packet-spread latency.
+struct WinTimerPeriodGuard(bool);
+
+impl WinTimerPeriodGuard {
+    fn acquire() -> Self {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(uPeriod: u32) -> u32;
+        }
+        let ok = unsafe { timeBeginPeriod(1) == 0 };
+        Self(ok)
+    }
+}
+
+impl Drop for WinTimerPeriodGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            #[link(name = "winmm")]
+            extern "system" {
+                fn timeEndPeriod(uPeriod: u32) -> u32;
+            }
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
+    let _timer_guard = WinTimerPeriodGuard::acquire();
     let secure_bridge = crate::secure_desktop::SecureBridge::start();
     let mut start_secure = false;
     if win_display::check_secure_desktop().0 {
@@ -375,7 +409,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     };
                     if let Some(s) = qos.on_sample(ms, bwe_bps, loss_pct) {
                         apply_qos(&mut encoder, base, w, h, s);
-                        p2p.set_bwe_target(600, qos.max_bitrate() as u64);
+                        p2p.set_bwe_target(0, qos.max_bitrate() as u64);
                     }
                 }
                 Command::Set {
@@ -401,7 +435,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         }));
                     }
                     let s = qos.set_manual(bitrate_kbps, fps, auto_qos);
-                    p2p.set_bwe_target(600, s.bitrate_kbps as u64);
+                    let desired_bwe = if qos.manual { s.bitrate_kbps } else { qos.max_bitrate() };
+                    p2p.set_bwe_target(0, desired_bwe as u64);
                     if let Some(mw) = max_width {
                         cur_max_width = mw as usize;
                         if !encoder.input_texture() {
@@ -493,7 +528,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         eprintln!("power_save={power_save}");
                     }
                     let s = qos.set_manual(bitrate_kbps, fps, auto_qos);
-                    p2p.set_bwe_target(600, s.bitrate_kbps as u64);
+                    let desired_bwe = if qos.manual { s.bitrate_kbps } else { qos.max_bitrate() };
+                    p2p.set_bwe_target(0, desired_bwe as u64);
                     if let Some(mw) = max_width {
                         cur_max_width = mw as usize;
                         if !encoder.input_texture() {
@@ -632,7 +668,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
         // Push monitor list whenever DataChannel finishes opening.
         if p2p.take_dc_opened() {
             qos.reset_bwe_state();
-            p2p.set_bwe_target(600, qos.max_bitrate() as u64);
+            let desired_bwe = if qos.manual { qos.state.bitrate_kbps } else { qos.max_bitrate() };
+            p2p.set_bwe_target(0, desired_bwe as u64);
             monitors = wgc::list_monitors();
             send_monitors_dc(&p2p, &monitors, active_monitor_idx);
             secure_notice_sent = false;
@@ -778,6 +815,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                                 args,
                                 &f.data,
                                 f.pts,
+                                &start,
                                 &mut next_reconnect,
                                 &mut send_err,
                                 &mut rtsp_h264,
@@ -924,7 +962,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         Ok(vf) => {
                             let mut emitted = false;
                             for f in vf.h264s().frames.iter() {
-                                send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &mut next_reconnect, &mut send_err, &mut rtsp_h264);
+                                send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &start, &mut next_reconnect, &mut send_err, &mut rtsp_h264);
                                 frames += 1;
                                 emitted = true;
                             }
@@ -955,7 +993,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         let ms = start.elapsed().as_millis() as i64;
                         if let Ok(vf) = encoder.encode_to_message(scrap::EncodeInput::YUV(&scaled_yuv), ms) {
                             for f in vf.h264s().frames.iter() {
-                                send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &mut next_reconnect, &mut send_err, &mut rtsp_h264);
+                                send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &start, &mut next_reconnect, &mut send_err, &mut rtsp_h264);
                                 frames += 1;
                             }
                         }
@@ -1046,7 +1084,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                             Ok(vf) => {
                                 let mut emitted = false;
                                 for f in vf.h264s().frames.iter() {
-                                    send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &mut next_reconnect, &mut send_err, &mut rtsp_h264);
+                                    send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &start, &mut next_reconnect, &mut send_err, &mut rtsp_h264);
                                     frames += 1;
                                     emitted = true;
                                 }
@@ -1087,7 +1125,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         };
                         if let Ok(vf) = encoder.encode_to_message(input, ms) {
                             for f in vf.h264s().frames.iter() {
-                                send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &mut next_reconnect, &mut send_err, &mut rtsp_h264);
+                                send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &start, &mut next_reconnect, &mut send_err, &mut rtsp_h264);
                                 frames += 1;
                             }
                         }
@@ -1365,8 +1403,9 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                 "idle": idle_throttled,
                 "power_save": power_save,
                 "bwe": p2p.bwe_snapshot().map(crate::p2p::BweSnapshot::to_json),
+                "pacer": p2p.pacer_snapshot().map(crate::p2p::PacerSnapshot::to_json),
                 "downgrade_reason": qos.last_reason_str(),
-                "frame_timing": frame_metrics.snapshot_json_with_queue(p2p.queue_wait_stats()),
+                "frame_timing": frame_metrics.snapshot_json_with_p2p(p2p.p2p_timing_stats()),
             }).to_string());
         }
         if last_status.elapsed() >= Duration::from_secs(5) {
@@ -1449,7 +1488,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                 };
                 if let Ok(vf) = encoder.encode_to_message(input, ms) {
                     for f in vf.h264s().frames.iter() {
-                        send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &mut next_reconnect, &mut send_err, &mut rtsp_h264);
+                        send_resilient(&mut publisher, &p2p, args, &f.data, f.pts, &start, &mut next_reconnect, &mut send_err, &mut rtsp_h264);
                         frames += 1;
                     }
                 }
@@ -1555,6 +1594,7 @@ fn force_idr_now(
                                 args,
                                 &f.data,
                                 f.pts,
+                                start,
                                 next_reconnect,
                                 send_err,
                                 rtsp_h264,
@@ -1582,6 +1622,7 @@ fn force_idr_now(
                 args,
                 &f.data,
                 f.pts,
+                start,
                 next_reconnect,
                 send_err,
                 rtsp_h264,
@@ -1631,13 +1672,20 @@ fn send_resilient(
     args: &Args,
     data: &[u8],
     pts: i64,
+    start: &Instant,
     next_reconnect: &mut Instant,
     send_err: &mut u64,
     rtsp_h264: &mut rtsp::H264StreamState,
 ) {
     let (prepared, _is_idr) = rtsp_h264.prepare_frame(data);
     let wire_data = prepared.as_deref().unwrap_or(data);
-    p2p.send_frame(wire_data, (pts.max(0) as u64) * 90);
+    let safe_pts_ms = if pts >= 0 {
+        pts as u64
+    } else {
+        start.elapsed().as_millis() as u64
+    };
+    let captured_at = (*start + Duration::from_millis(safe_pts_ms)).min(Instant::now());
+    p2p.send_frame_at(wire_data, safe_pts_ms * 90, captured_at);
     // Save ~50% uplink bandwidth while direct WebRTC P2P is active;
     // resume RTSP automatically if P2P disconnects.
     if p2p.is_connected() {

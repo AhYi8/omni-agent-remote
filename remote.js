@@ -2190,7 +2190,7 @@ function remoteWatchVideoFrames(cur, video){
       if(Number.isFinite(frame?.presentedFrames)) binding.render = {presented:frame.presentedFrames};
       const frameTs = Number.isFinite(frame?.presentationTime) ? frame.presentationTime :
                       (Number.isFinite(frame?.expectedDisplayTime) ? frame.expectedDisplayTime : performance.now());
-      remoteRecordRenderInterval(binding, frameTs, (cur.manualTarget || cur)?.fps);
+      remoteRecordRenderInterval(binding, frameTs, (cur.manualTarget || cur)?.fps, frame?.receiveTime);
       remoteMarkFrame();
       if((cur.noticeCode === 'secure_desktop' || cur.noticeCode === 'display_asleep' ||
           cur.noticeCode === 'secure_desktop_unavailable') &&
@@ -2271,6 +2271,10 @@ function remoteVideoSample(m, report, now, codec){
     jitter:report.jitter,
     frameWidth:report.frameWidth, frameHeight:report.frameHeight,
     jitterBufferDelay:report.jitterBufferDelay, jitterBufferEmittedCount:report.jitterBufferEmittedCount,
+    jitterBufferMinimumDelay:report.jitterBufferMinimumDelay,
+    totalAssemblyTime:report.totalAssemblyTime,
+    framesAssembledFromMultiplePackets:report.framesAssembledFromMultiplePackets,
+    totalDecodeTime:report.totalDecodeTime,
     freezeCount:report.freezeCount, totalFreezesDuration:report.totalFreezesDuration } : null;
   const prev = m.rtp;
   m.rtp = curr;
@@ -2296,10 +2300,16 @@ function remoteVideoSample(m, report, now, codec){
         Number.isFinite(curr[k]) && Number.isFinite(prev[k]) && curr[k] < prev[k])) return sample;
   const elapsed = curr.at-prev.at, bytes = delta('bytesReceived'), decoded = delta('framesDecoded');
   const delay = delta('jitterBufferDelay'), emitted = delta('jitterBufferEmittedCount');
+  const jbMinDelay = delta('jitterBufferMinimumDelay');
+  const asmTime = delta('totalAssemblyTime'), asmCnt = delta('framesAssembledFromMultiplePackets');
+  const decTime = delta('totalDecodeTime');
   const freezeDuration = delta('totalFreezesDuration');
   sample.mbps = bytes != null ? bytes*8/(elapsed*1000) : null;
   sample.decodeFps = decoded != null ? decoded*1000/elapsed : null;
   sample.lagMs = delay != null && emitted > 0 ? delay*1000/emitted : null;
+  sample.jbMinMs = jbMinDelay != null && emitted > 0 ? jbMinDelay*1000/emitted : null;
+  sample.assemblyMs = asmTime != null && asmCnt > 0 ? asmTime*1000/asmCnt : null;
+  sample.decodeMs = decTime != null && decoded > 0 ? decTime*1000/decoded : null;
   sample.freezes = delta('freezeCount');
   sample.freezeMs = freezeDuration != null ? freezeDuration*1000 : null;
   sample.framesDropped = delta('framesDropped');
@@ -2379,6 +2389,15 @@ function remoteApplyJitterTarget(m, receiver, rttMs, jitterMs, nowMs){
     m.jitterTargetAt = nowMs;
   }
   return m.jitterTargetMs ?? null;
+}
+function remoteSanitizePacer(pacer){
+  if(!pacer || typeof pacer !== 'object') return null;
+  const mode = (pacer.mode === 'tx_pacer' || pacer.mode === 'str0m_bwe') ? pacer.mode : null;
+  const bps = Number.isFinite(pacer.pacer_bps) && pacer.pacer_bps >= 0 ? Math.floor(pacer.pacer_bps) : null;
+  const burst = Number.isFinite(pacer.pacer_burst_bytes) && pacer.pacer_burst_bytes >= 0 ? Math.floor(pacer.pacer_burst_bytes) : null;
+  const pdMax = Number.isFinite(pacer.playout_max_ms) && pacer.playout_max_ms >= 0 ? Math.floor(pacer.playout_max_ms) : null;
+  if(!mode && bps == null && burst == null && pdMax == null) return null;
+  return { mode, pacer_bps: bps, pacer_burst_bytes: burst, playout_max_ms: pdMax };
 }
 function remoteSanitizeBwe(bwe){
   if(!bwe || typeof bwe !== 'object') return null;
@@ -3070,6 +3089,7 @@ let remoteTryP2p = async function remoteTryP2p(){
           cur.encode_ms = msg.encode_ms;
           cur.frameTiming = (msg.frame_timing && typeof msg.frame_timing === 'object') ? msg.frame_timing : null;
           cur.bwe = (msg.bwe && typeof msg.bwe === 'object') ? msg.bwe : null;
+          cur.pacer = (msg.pacer && typeof msg.pacer === 'object') ? msg.pacer : null;
           cur.downgradeReason = (typeof msg.downgrade_reason === 'string' && msg.downgrade_reason) ? msg.downgrade_reason : null;
           const prevIdle = !!cur.idle;
           cur.idle = !!msg.idle;
@@ -3098,7 +3118,7 @@ let remoteTryP2p = async function remoteTryP2p(){
       if(cur.p2pActive) remoteRecordDiagEvent(cur, 'route_fallback', '直连数据通道已断开，已回退到中继播放');
       clearInterval(cur.pingTimer); cur.pingTimer = null;
       cur.p2pActive = false; cur.p2pDc = null; cur.rttMs = null;
-      cur.capture_ms = null; cur.encode_ms = null; cur.actual_fps = null; cur.idle = false; cur.frameTiming = null; cur.bwe = null; cur.downgradeReason = null;
+      cur.capture_ms = null; cur.encode_ms = null; cur.actual_fps = null; cur.idle = false; cur.frameTiming = null; cur.bwe = null; cur.pacer = null; cur.downgradeReason = null;
       cur.splitReady = false; cur._downFile = cur._clipImg = null;
       if(cur.whepStream){
         const v = $('remoteVideo');
@@ -3110,6 +3130,8 @@ let remoteTryP2p = async function remoteTryP2p(){
       if(!cur.iceRestarting) remoteScheduleP2pReconnect(cur, 'dc-closed');
     };
     pc.ontrack = ev=>{
+      try{ if(ev.receiver && 'jitterBufferTarget' in ev.receiver) ev.receiver.jitterBufferTarget = 0; }catch(_){}
+      try{ if(ev.receiver && 'playoutDelayHint' in ev.receiver) ev.receiver.playoutDelayHint = 0; }catch(_){}
       if(stale() || cur.p2pPc !== pc){
         try{ if(ev.track) ev.track.stop(); }catch(_){}
         return;
@@ -3128,7 +3150,7 @@ let remoteTryP2p = async function remoteTryP2p(){
       const wasActive = cur.p2pActive;
       if(wasActive) remoteRecordDiagEvent(cur, 'route_fallback', '直连已断开（'+why+'），已回退到中继播放');
       cur.p2pActive = false; cur.rttMs = null;
-      cur.capture_ms = null; cur.encode_ms = null; cur.actual_fps = null; cur.idle = false; cur.frameTiming = null; cur.bwe = null; cur.downgradeReason = null;
+      cur.capture_ms = null; cur.encode_ms = null; cur.actual_fps = null; cur.idle = false; cur.frameTiming = null; cur.bwe = null; cur.pacer = null; cur.downgradeReason = null;
       if(cur.whepStream){
         const v = $('remoteVideo');
         if(v && v.srcObject !== cur.whepStream) v.srcObject = cur.whepStream;
@@ -4634,7 +4656,7 @@ function remotePercentile(values, p){
   const idx = Math.max(0, Math.min(sorted.length - 1, Math.ceil((clamped / 100) * sorted.length) - 1));
   return sorted[idx];
 }
-function remoteRecordRenderInterval(binding, nowMs, targetFps){
+function remoteRecordRenderInterval(binding, nowMs, targetFps, receiveTimeMs){
   if(!binding || !Number.isFinite(nowMs)) return;
   if(Number.isFinite(binding.lastRenderTs) && nowMs > binding.lastRenderTs){
     const dt = nowMs - binding.lastRenderTs;
@@ -4650,6 +4672,16 @@ function remoteRecordRenderInterval(binding, nowMs, targetFps){
     }
   }
   binding.lastRenderTs = nowMs;
+  if(Number.isFinite(receiveTimeMs)){
+    if(Number.isFinite(binding.lastRxTs) && receiveTimeMs > binding.lastRxTs){
+      if(!Array.isArray(binding.rxIntervals)) binding.rxIntervals = [];
+      binding.rxIntervals.push(receiveTimeMs - binding.lastRxTs);
+      if(binding.rxIntervals.length > 60){
+        binding.rxIntervals.splice(0, binding.rxIntervals.length - 60);
+      }
+    }
+    binding.lastRxTs = receiveTimeMs;
+  }
 }
 function remoteRenderTimingStats(binding, video){
   const rvfcSupported = !!(video && typeof video.requestVideoFrameCallback === 'function');
@@ -4657,6 +4689,9 @@ function remoteRenderTimingStats(binding, video){
   const p50 = remotePercentile(intervals, 50);
   const p95 = remotePercentile(intervals, 95);
   const activeFps = (Number.isFinite(p50) && p50 > 0) ? Number((1000 / p50).toFixed(1)) : null;
+  const rxIntervals = Array.isArray(binding?.rxIntervals) ? binding.rxIntervals : [];
+  const rxP50 = remotePercentile(rxIntervals, 50);
+  const rxP95 = remotePercentile(rxIntervals, 95);
   return {
     rvfc_supported: rvfcSupported,
     sample_count: intervals.length,
@@ -4664,6 +4699,9 @@ function remoteRenderTimingStats(binding, video){
     interval_p95_ms: Number.isFinite(p95) ? Number(p95.toFixed(1)) : null,
     active_fps: activeFps,
     stall_count: Number.isFinite(binding?.renderStalls) ? binding.renderStalls : 0,
+    rx_sample_count: rxIntervals.length,
+    rx_interval_p50_ms: Number.isFinite(rxP50) ? Number(rxP50.toFixed(1)) : null,
+    rx_interval_p95_ms: Number.isFinite(rxP95) ? Number(rxP95.toFixed(1)) : null,
   };
 }
 function remoteSanitizeStageStat(st){
@@ -4683,6 +4721,9 @@ function remoteSanitizeFrameTiming(ft){
     capture_wait_ms: remoteSanitizeStageStat(ft.capture_wait_ms),
     encode_ms: remoteSanitizeStageStat(ft.encode_ms),
     queue_wait_ms: remoteSanitizeStageStat(ft.queue_wait_ms),
+    tx_interval_ms: remoteSanitizeStageStat(ft.tx_interval_ms),
+    tx_pace_ms: remoteSanitizeStageStat(ft.tx_pace_ms),
+    pts_drift_ms: remoteSanitizeStageStat(ft.pts_drift_ms),
   };
 }
 function remoteEstimateE2e(cur, sample, ft){
@@ -4713,6 +4754,7 @@ function remoteBuildDiagSummary(cur = remote){
   const health = remoteEvalDiagHealth(cur, sample);
   const frameTiming = route === 'p2p' ? remoteSanitizeFrameTiming(cur?.frameTiming) : null;
   const bwe = route === 'p2p' ? remoteSanitizeBwe(cur?.bwe) : null;
+  const pacer = route === 'p2p' ? remoteSanitizePacer(cur?.pacer) : null;
   const renderTiming = remoteRenderTimingStats(m, video);
   const e2eEstimate = remoteEstimateE2e(cur, sample, frameTiming);
   const events = Array.isArray(cur?.diagEvents)
@@ -4765,10 +4807,13 @@ function remoteBuildDiagSummary(cur = remote){
       packets_lost_total: numOrNull(sample?.packetsLostTotal, 0),
       packets_received_total: numOrNull(sample?.packetsReceivedTotal, 0),
       lag_ms: numOrNull(sample?.lagMs, 1),
+      jb_min_ms: numOrNull(sample?.jbMinMs, 1),
+      assembly_ms: numOrNull(sample?.assemblyMs, 1),
     },
     video: {
       actual_fps_remote: route === 'p2p' ? numOrNull(cur?.actual_fps, 1) : null,
       decode_fps: numOrNull(sample?.decodeFps, 1),
+      decode_ms: numOrNull(sample?.decodeMs, 1),
       render_fps: numOrNull(sample?.renderFps, 1),
       target_fps: numOrNull(target?.fps, 0),
       mbps_received: numOrNull(sample?.mbps, 2),
@@ -4809,6 +4854,7 @@ function remoteBuildDiagSummary(cur = remote){
       recent_events: events,
     },
     bwe,
+    pacer,
     jitter_target_ms: Number.isFinite(m?.jitterTargetMs) ? m.jitterTargetMs : null,
     frame_timing: frameTiming,
     render_timing: renderTiming,
@@ -4912,6 +4958,9 @@ function remoteRenderDiagUi(){
     row('采集等待', fmtPair(ft?.capture_wait_ms)) +
     row('编码耗时', fmtPair(ft?.encode_ms)) +
     row('发送队列等待', fmtPair(ft?.queue_wait_ms)) +
+    row('发送帧间隔 / 节流', fmtPair(ft?.tx_interval_ms) + ' | ' + fmtPair(ft?.tx_pace_ms)) +
+    row('RTP 时间戳漂移', fmtPair(ft?.pts_drift_ms)) +
+    row('组帧 / 缓冲下限 / 解码', fmt(s.network.assembly_ms, ' ms', 1)+' / '+fmt(s.network.jb_min_ms, ' ms', 1)+' / '+fmt(s.video.decode_ms, ' ms', 1)) +
     row('呈现帧间隔（rVFC）', rvfcTxt) +
     row('端到端估算', e2eTxt) +
     '<div class="diag-subhead">通道状态</div>' +
@@ -5304,6 +5353,7 @@ const paneApi = {
   remoteComputeJitterTargetMs: remoteComputeJitterTargetMs,
   remoteApplyJitterTarget: remoteApplyJitterTarget,
   remoteSanitizeBwe: remoteSanitizeBwe,
+  remoteSanitizePacer: remoteSanitizePacer,
   remotePercentile: remotePercentile,
   remoteRecordRenderInterval: remoteRecordRenderInterval,
   remoteRenderTimingStats: remoteRenderTimingStats,
@@ -5452,7 +5502,7 @@ function createRemotePaneManager(managerOptions){
 // Default pane + legacy globals: single-pane page behaves exactly as before.
 const defaultRemotePane = createRemotePane({id: 'pane-0', focused: true});
 (function(){
-  const legacy = ["remoteIsWatchMode", "remoteGetMode", "remoteModeUnconfirmed", "remoteInputBlocked", "remoteConnectedStatusText", "remoteStatus", "remoteFocusVideo", "remoteUpdateLockBadge", "remoteLockKeys", "remoteUnlockKeys", "remoteIsFullscreen", "remoteIsTouchDevice", "remoteIsMobileUi", "remoteLockLandscape", "remoteUnlockLandscape", "remoteOnFullscreenChange", "remoteFullscreen", "remoteLoadMacModMap", "remoteSyncMacModUi", "remoteSendMacModMap", "remoteUpdateMacModMap", "remoteResetMacModMap", "remoteComputePixelExactCss", "remoteComputeDisplayScale", "remoteApplyFitMode", "remoteSyncModeUi", "remoteRequestServerMode", "remoteSetMode", "remoteSyncCcUi", "remoteIsMacHost", "remoteRenderTccUi", "remoteOpenMacTcc", "remoteRetryMacTcc", "remoteToggleCc", "remoteApplyConfig", "remoteApplySavedPrefsOnConnect", "remoteSetAutoQos", "remoteSetMaxWidth", "remoteSetQuality", "remoteSetFps", "remoteSetMouseMode", "remoteSetFit", "remoteForceIdr", "remoteBulkChannel", "remotePackBulk", "remoteBulkReceive", "remoteBulkWritable", "remoteNextTransfer", "remoteBulkAction", "remoteSetupSplit", "remoteSyncUploadCancelBtn", "remoteCancelUpload", "remoteSetupUploadCancelButton", "remoteListFiles", "remoteRenderFileList", "remoteSaveDownloadedFile", "remoteUploadFile", "remoteToggleAudio", "remotePlayAdpcm", "remoteSyncPowerUi", "remoteTogglePowerSave", "remoteShowSyncedImg", "remoteCopySyncedImg", "remoteSendClipboardImage", "remoteRenderMonitors", "remoteAction", "remoteSnapshot", "remoteSendCombo", "remoteReleaseAllMods", "remoteToggleHudFromCc", "remoteSyncPrivacyUi", "remoteTogglePrivacy", "remoteSendClipboard", "remotePasteLocalClipboard", "remoteHudVisible", "remoteHudUpdate", "remoteTierTxt", "remoteBackoffDelay", "remotePlainReason", "remoteSnapshotSession", "remoteRestoreSessionState", "remoteApplyServerMode", "remoteConnectWhep", "remoteReconnectSoon", "remoteMarkFrame", "remoteWatchVideoFrames", "remoteClearSecureNotice", "remoteWatchStall", "remoteVideoMetrics", "remoteInboundVideo", "remoteCounterDelta", "remoteVideoSample", "remoteFeedback", "remoteCheckLag", "remoteEncoderTxt", "remoteStart", "remoteScheduleP2pReconnect", "remoteKickReconnect", "remoteIceRestartP2p", "remoteTryP2p", "remoteReleaseHeldKeys", "remoteReleaseActiveInputs", "remoteStop", "remoteQueue", "remoteMapEventsForP2p", "remoteSendP2pInput", "remoteFlush", "remoteApplyView", "remoteResetView", "remoteClampViewPan", "remoteNormFromRect", "remoteNorm", "remoteSendKeyTap", "remoteAdjustForViewport", "remoteEnsureKbUi", "remoteOpenKeyboard", "remoteCloseKeyboard", "remoteToggleKeyboard", "remoteFloatMouseToPx", "remotePositionFloatMouse", "remoteSyncFloatMouseToNorm", "remoteSendFloatAction", "remoteEnsureFloatMouse", "remoteToggleFloatMouse", "remoteClampNum", "remoteLoadOverlayLayout", "remoteSaveOverlayLayout", "remoteSnapToEdge", "remoteEdgeLayoutToPx", "remoteCcPanelPosition", "remoteGetWrapSize", "remotePositionOverlay", "remotePositionCcPanel", "remotePositionOverlays", "remoteBindDraggableOverlay", "remoteToggleHudCollapse", "remoteResetOverlayPositions", "remoteRecordDiagEvent", "remoteEvalDiagHealth", "remoteDiagChannelStates", "remoteComputeJitterTargetMs", "remoteApplyJitterTarget", "remoteSanitizeBwe", "remotePercentile", "remoteRecordRenderInterval", "remoteRenderTimingStats", "remoteSanitizeStageStat", "remoteSanitizeFrameTiming", "remoteEstimateE2e", "remoteBuildDiagSummary", "remoteEscHtml", "remoteEnsureDiagUi", "remoteRenderDiagUi", "remoteCopyDiagSummary", "remoteExportDiagSummary", "remoteInitOverlays", "remote", "remoteMode", "remoteStartSeq", "remoteModeSeq", "remoteStarting", "remoteResetTouchState", "remotePrefs", "remoteKeysLocked", "remoteKeysLockMode", "remoteLockEpoch", "remotePseudoFs", "remoteMacModMap", "remoteTcc", "remoteUploadState", "remoteUploadCancelBtn", "remoteAudioOn", "remotePowerSave", "remoteSyncedImgUrl", "remoteView", "remoteKbOpen", "remoteFloatMouseHidden", "remoteFloatState", "remoteHudLayout", "remoteCcLayout", "REMOTE_WATCH_SAFE_ACTIONS", "REMOTE_LOCK_KEYS", "QUALITY_PRESETS", "MAC_MOD_DEFAULT", "MAC_MOD_LABELS", "REMOTE_BULK_CHUNK", "REMOTE_BULK_HIGH", "REMOTE_IMAGE_LIMIT", "IMA_STEPS", "IMA_IDXT", "OVERLAY_EDGE_MARGIN", "OVERLAY_DRAG_THRESHOLD", "OVERLAY_HUD_KEY", "OVERLAY_CC_KEY", "OVERLAY_DEFAULT_HUD", "OVERLAY_DEFAULT_CC", "DIAG_MAX_EVENTS", "remoteAudioCtx", "remoteGain", "remoteAudioTime"];
+  const legacy = ["remoteIsWatchMode", "remoteGetMode", "remoteModeUnconfirmed", "remoteInputBlocked", "remoteConnectedStatusText", "remoteStatus", "remoteFocusVideo", "remoteUpdateLockBadge", "remoteLockKeys", "remoteUnlockKeys", "remoteIsFullscreen", "remoteIsTouchDevice", "remoteIsMobileUi", "remoteLockLandscape", "remoteUnlockLandscape", "remoteOnFullscreenChange", "remoteFullscreen", "remoteLoadMacModMap", "remoteSyncMacModUi", "remoteSendMacModMap", "remoteUpdateMacModMap", "remoteResetMacModMap", "remoteComputePixelExactCss", "remoteComputeDisplayScale", "remoteApplyFitMode", "remoteSyncModeUi", "remoteRequestServerMode", "remoteSetMode", "remoteSyncCcUi", "remoteIsMacHost", "remoteRenderTccUi", "remoteOpenMacTcc", "remoteRetryMacTcc", "remoteToggleCc", "remoteApplyConfig", "remoteApplySavedPrefsOnConnect", "remoteSetAutoQos", "remoteSetMaxWidth", "remoteSetQuality", "remoteSetFps", "remoteSetMouseMode", "remoteSetFit", "remoteForceIdr", "remoteBulkChannel", "remotePackBulk", "remoteBulkReceive", "remoteBulkWritable", "remoteNextTransfer", "remoteBulkAction", "remoteSetupSplit", "remoteSyncUploadCancelBtn", "remoteCancelUpload", "remoteSetupUploadCancelButton", "remoteListFiles", "remoteRenderFileList", "remoteSaveDownloadedFile", "remoteUploadFile", "remoteToggleAudio", "remotePlayAdpcm", "remoteSyncPowerUi", "remoteTogglePowerSave", "remoteShowSyncedImg", "remoteCopySyncedImg", "remoteSendClipboardImage", "remoteRenderMonitors", "remoteAction", "remoteSnapshot", "remoteSendCombo", "remoteReleaseAllMods", "remoteToggleHudFromCc", "remoteSyncPrivacyUi", "remoteTogglePrivacy", "remoteSendClipboard", "remotePasteLocalClipboard", "remoteHudVisible", "remoteHudUpdate", "remoteTierTxt", "remoteBackoffDelay", "remotePlainReason", "remoteSnapshotSession", "remoteRestoreSessionState", "remoteApplyServerMode", "remoteConnectWhep", "remoteReconnectSoon", "remoteMarkFrame", "remoteWatchVideoFrames", "remoteClearSecureNotice", "remoteWatchStall", "remoteVideoMetrics", "remoteInboundVideo", "remoteCounterDelta", "remoteVideoSample", "remoteFeedback", "remoteCheckLag", "remoteEncoderTxt", "remoteStart", "remoteScheduleP2pReconnect", "remoteKickReconnect", "remoteIceRestartP2p", "remoteTryP2p", "remoteReleaseHeldKeys", "remoteReleaseActiveInputs", "remoteStop", "remoteQueue", "remoteMapEventsForP2p", "remoteSendP2pInput", "remoteFlush", "remoteApplyView", "remoteResetView", "remoteClampViewPan", "remoteNormFromRect", "remoteNorm", "remoteSendKeyTap", "remoteAdjustForViewport", "remoteEnsureKbUi", "remoteOpenKeyboard", "remoteCloseKeyboard", "remoteToggleKeyboard", "remoteFloatMouseToPx", "remotePositionFloatMouse", "remoteSyncFloatMouseToNorm", "remoteSendFloatAction", "remoteEnsureFloatMouse", "remoteToggleFloatMouse", "remoteClampNum", "remoteLoadOverlayLayout", "remoteSaveOverlayLayout", "remoteSnapToEdge", "remoteEdgeLayoutToPx", "remoteCcPanelPosition", "remoteGetWrapSize", "remotePositionOverlay", "remotePositionCcPanel", "remotePositionOverlays", "remoteBindDraggableOverlay", "remoteToggleHudCollapse", "remoteResetOverlayPositions", "remoteRecordDiagEvent", "remoteEvalDiagHealth", "remoteDiagChannelStates", "remoteComputeJitterTargetMs", "remoteApplyJitterTarget", "remoteSanitizeBwe", "remoteSanitizePacer", "remotePercentile", "remoteRecordRenderInterval", "remoteRenderTimingStats", "remoteSanitizeStageStat", "remoteSanitizeFrameTiming", "remoteEstimateE2e", "remoteBuildDiagSummary", "remoteEscHtml", "remoteEnsureDiagUi", "remoteRenderDiagUi", "remoteCopyDiagSummary", "remoteExportDiagSummary", "remoteInitOverlays", "remote", "remoteMode", "remoteStartSeq", "remoteModeSeq", "remoteStarting", "remoteResetTouchState", "remotePrefs", "remoteKeysLocked", "remoteKeysLockMode", "remoteLockEpoch", "remotePseudoFs", "remoteMacModMap", "remoteTcc", "remoteUploadState", "remoteUploadCancelBtn", "remoteAudioOn", "remotePowerSave", "remoteSyncedImgUrl", "remoteView", "remoteKbOpen", "remoteFloatMouseHidden", "remoteFloatState", "remoteHudLayout", "remoteCcLayout", "REMOTE_WATCH_SAFE_ACTIONS", "REMOTE_LOCK_KEYS", "QUALITY_PRESETS", "MAC_MOD_DEFAULT", "MAC_MOD_LABELS", "REMOTE_BULK_CHUNK", "REMOTE_BULK_HIGH", "REMOTE_IMAGE_LIMIT", "IMA_STEPS", "IMA_IDXT", "OVERLAY_EDGE_MARGIN", "OVERLAY_DRAG_THRESHOLD", "OVERLAY_HUD_KEY", "OVERLAY_CC_KEY", "OVERLAY_DEFAULT_HUD", "OVERLAY_DEFAULT_CC", "DIAG_MAX_EVENTS", "remoteAudioCtx", "remoteGain", "remoteAudioTime"];
   for(const name of legacy){
     try{
       Object.defineProperty(globalThis, name, {

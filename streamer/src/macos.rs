@@ -436,7 +436,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     };
                     if let Some(st) = qos.on_sample(ms, bwe_bps, loss_pct) {
                         unsafe { apply_stream_params(&capture, &qos, idle_throttled) };
-                        p2p.set_bwe_target(600, qos.max_bitrate() as u64);
+                        p2p.set_bwe_target(0, qos.max_bitrate() as u64);
                         status(serde_json::json!({
                             "event": "qos",
                             "fps": st.fps,
@@ -469,7 +469,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         }));
                     }
                     let st = qos.set_manual(bitrate_kbps, fps, auto_qos);
-                    p2p.set_bwe_target(600, st.bitrate_kbps as u64);
+                    let desired_bwe = if qos.manual { st.bitrate_kbps } else { qos.max_bitrate() };
+                    p2p.set_bwe_target(0, desired_bwe as u64);
                     if let Some(mw) = new_mw {
                         if mw != max_width {
                             max_width = mw;
@@ -545,7 +546,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
         // 2. Drain P2P input and control channels
         if p2p.take_dc_opened() {
             qos.reset_bwe_state();
-            p2p.set_bwe_target(600, qos.max_bitrate() as u64);
+            let desired_bwe = if qos.manual { qos.state.bitrate_kbps } else { qos.max_bitrate() };
+            p2p.set_bwe_target(0, desired_bwe as u64);
             send_monitors_dc(&p2p, &displays, active_idx);
             ax_ok = unsafe { mac_check_accessibility() != 0 };
             send_tcc_dc(&p2p, true, ax_ok);
@@ -586,7 +588,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         eprintln!("macos power_save={power_save}");
                     }
                     let st = qos.set_manual(bitrate_kbps, fps, auto_qos);
-                    p2p.set_bwe_target(600, st.bitrate_kbps as u64);
+                    let desired_bwe = if qos.manual { st.bitrate_kbps } else { qos.max_bitrate() };
+                    p2p.set_bwe_target(0, desired_bwe as u64);
                     if let Some(mw) = new_mw {
                         if mw != max_width {
                             max_width = mw;
@@ -1031,6 +1034,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
             last_dc_stats = Instant::now();
             let dc_fps = (frames_sent - last_dc_frames) as f64 / dt;
             last_dc_frames = frames_sent;
+            let p2p_timing = p2p.p2p_timing_stats();
             p2p.send_dc_json(
                 serde_json::json!({
                     "type": "stats",
@@ -1044,6 +1048,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     "idle": idle_throttled,
                     "power_save": power_save,
                     "bwe": p2p.bwe_snapshot().map(crate::p2p::BweSnapshot::to_json),
+                    "pacer": p2p.pacer_snapshot().map(crate::p2p::PacerSnapshot::to_json),
                     "downgrade_reason": qos.last_reason_str(),
                     "frame_timing": serde_json::json!({
                         "clock": "sender_monotonic",
@@ -1051,7 +1056,10 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         "window_capacity": crate::frame_metrics::DEFAULT_WINDOW_CAPACITY,
                         "capture_wait_ms": serde_json::Value::Null,
                         "encode_ms": serde_json::Value::Null,
-                        "queue_wait_ms": p2p.queue_wait_stats().map(crate::frame_metrics::StageStats::to_json),
+                        "queue_wait_ms": p2p_timing.queue_wait_ms.map(crate::frame_metrics::StageStats::to_json),
+                        "tx_interval_ms": p2p_timing.tx_interval_ms.map(crate::frame_metrics::StageStats::to_json),
+                        "tx_pace_ms": p2p_timing.tx_pace_ms.map(crate::frame_metrics::StageStats::to_json),
+                        "pts_drift_ms": p2p_timing.pts_drift_ms.map(crate::frame_metrics::StageStats::to_json),
                     }),
                 })
                 .to_string(),

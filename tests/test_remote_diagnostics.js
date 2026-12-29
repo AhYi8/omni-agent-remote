@@ -627,3 +627,74 @@ test('Stage 1 fix2: remoteFeedback reads real cur.rttMs & m.sample.lossPct and r
   const sampleCalls = apiCalls.filter((c) => c.path === '/admin/api/remote/feedback' && c.body.action === 'sample');
   assert.equal(sampleCalls.length, 3, `expected 3 sample API calls, got ${sampleCalls.length}`);
 });
+
+test('latency diagnostics: p2p ontrack sets jitterBufferTarget=0, assembly/decode/jbMin/rxInterval & pacer allowlist', () => {
+  const { ctx } = createHarness();
+  // Verify p2pPc.ontrack immediately initializes jitterBufferTarget=0 and playoutDelayHint=0.
+  assert.match(js, /pc\.ontrack = ev=>\{\s*try\{ if\(ev\.receiver && 'jitterBufferTarget' in ev\.receiver\) ev\.receiver\.jitterBufferTarget = 0;/);
+
+  const m = { rtp: null, render: null, renderBaseline: null, route: 'p2p' };
+  ctx.remoteVideoSample(m, {
+    id: 'v1', ssrc: 9, timestamp: 1000,
+    bytesReceived: 100000, framesDecoded: 10,
+    jitterBufferDelay: 0.2, jitterBufferEmittedCount: 10,
+    jitterBufferMinimumDelay: 0.1,
+    totalAssemblyTime: 0.05, framesAssembledFromMultiplePackets: 10,
+    totalDecodeTime: 0.04,
+    freezeCount: 0, totalFreezesDuration: 0,
+  }, 1000);
+  const s = ctx.remoteVideoSample(m, {
+    id: 'v1', ssrc: 9, timestamp: 2000,
+    bytesReceived: 500000, framesDecoded: 40,
+    jitterBufferDelay: 1.1, jitterBufferEmittedCount: 40, // 30ms lag
+    jitterBufferMinimumDelay: 0.7, // 20ms jbMin
+    totalAssemblyTime: 0.35, framesAssembledFromMultiplePackets: 40, // 10ms assembly
+    totalDecodeTime: 0.19, // 5ms decode
+    freezeCount: 0, totalFreezesDuration: 0,
+  }, 2000);
+  assert.ok(Math.abs(s.lagMs - 30) < 0.01);
+  assert.ok(Math.abs(s.jbMinMs - 20) < 0.01);
+  assert.ok(Math.abs(s.assemblyMs - 10) < 0.01);
+  assert.ok(Math.abs(s.decodeMs - 5) < 0.01);
+
+  const binding = { route: 'p2p', sample: s };
+  for (const ts of [100, 133, 166, 200]) {
+    ctx.remoteRecordRenderInterval(binding, ts, 30, ts - 2);
+  }
+  const rt = ctx.remoteRenderTimingStats(binding, { requestVideoFrameCallback() {} });
+  assert.equal(rt.rx_sample_count, 3);
+  assert.ok(rt.rx_interval_p50_ms >= 33 && rt.rx_interval_p50_ms <= 34);
+
+  const cur = {
+    mode: 'control',
+    channel: 'direct',
+    rttMs: 28,
+    fps: 30,
+    bitrate_kbps: 7600,
+    pacer: { mode: 'tx_pacer', pacer_bps: 40000000, pacer_burst_bytes: 28672, playout_max_ms: 0, secret_pacer: 'NOPE' },
+    frameTiming: {
+      clock: 'sender_monotonic',
+      sample_stride: 1,
+      window_capacity: 256,
+      capture_wait_ms: { p50: 4.5, p95: 34.0, n: 60 },
+      encode_ms: { p50: 4.2, p95: 6.1, n: 60 },
+      queue_wait_ms: { p50: 0.3, p95: 1.1, n: 60 },
+      tx_interval_ms: { p50: 33.1, p95: 35.2, n: 60 },
+      tx_pace_ms: { p50: 0.0, p95: 4.5, n: 60 },
+      pts_drift_ms: { p50: 0.4, p95: 1.2, n: 60 },
+    },
+    p2pDc: { readyState: 'open' },
+    videoMetrics: binding,
+    diagEvents: [],
+  };
+  const sum = ctx.remoteBuildDiagSummary(cur);
+  assert.equal(sum.network.assembly_ms, 10);
+  assert.equal(sum.network.jb_min_ms, 20);
+  assert.equal(sum.video.decode_ms, 5);
+  assert.equal(sum.pacer.mode, 'tx_pacer');
+  assert.equal(sum.pacer.playout_max_ms, 0);
+  assert.equal(sum.frame_timing.tx_interval_ms.p50, 33.1);
+  assert.equal(sum.frame_timing.tx_pace_ms.p95, 4.5);
+  assert.equal(sum.frame_timing.pts_drift_ms.p50, 0.4);
+  assert.equal(JSON.stringify(sum).includes('NOPE'), false);
+});

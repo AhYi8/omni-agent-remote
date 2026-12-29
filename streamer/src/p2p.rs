@@ -21,7 +21,7 @@ use base64::Engine;
 use bulk::Packet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -32,6 +32,7 @@ use str0m::crypto::from_feature_flags;
 use str0m::format::{Codec, PayloadParams};
 use str0m::media::{MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
+use str0m::rtp::Extension;
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 
 use crate::rtsp::H264StreamState;
@@ -253,7 +254,60 @@ fn append_image(image: &mut ImageRx, id: u32, data: &[u8]) {
 struct P2pFrame {
     data: Vec<u8>,
     pts_90k: u64,
+    captured_at: Instant,
     queued_at: Option<Instant>,
+}
+
+/// Instant loopback UDP wakeup for `run_loop` so new video frames / DC messages
+/// do not sit waiting for `socket.recv_from()` timeout (previously 8–22 ms).
+struct WakeSignal {
+    armed: AtomicBool,
+    pending_work: AtomicU64,
+    target: std::sync::Mutex<Option<(UdpSocket, SocketAddr)>>,
+}
+
+impl WakeSignal {
+    fn new() -> Self {
+        Self {
+            armed: AtomicBool::new(false),
+            pending_work: AtomicU64::new(0),
+            target: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn set_target(&self, pair: Option<(UdpSocket, SocketAddr)>) {
+        if let Ok(mut g) = self.target.lock() {
+            *g = pair;
+        }
+    }
+
+    fn notify(&self) {
+        self.pending_work.fetch_add(1, Ordering::Release);
+        if self.armed.swap(false, Ordering::AcqRel) {
+            if let Ok(g) = self.target.lock() {
+                if let Some((sock, dst)) = g.as_ref() {
+                    let _ = sock.send_to(&[0u8], dst);
+                }
+            }
+        }
+    }
+
+    fn seq(&self) -> u64 {
+        self.pending_work.load(Ordering::Acquire)
+    }
+
+    fn arm_if_unchanged(&self, seen_seq: u64) -> bool {
+        self.armed.store(true, Ordering::Release);
+        if self.pending_work.load(Ordering::Acquire) != seen_seq {
+            self.armed.store(false, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    fn disarm(&self) {
+        self.armed.store(false, Ordering::Relaxed);
+    }
 }
 
 #[derive(Clone)]
@@ -261,14 +315,37 @@ pub struct P2pHandle {
     cmd_tx: mpsc::Sender<P2pCmd>,
     frame_tx: mpsc::SyncSender<P2pFrame>,
     dc_out_tx: mpsc::SyncSender<String>,
+    wake: Arc<WakeSignal>,
     connected: Arc<AtomicBool>,
     keyframe_req: Arc<AtomicBool>,
     urgent_kf_req: Arc<AtomicBool>,
     dc_opened: Arc<AtomicBool>,
-    full_drops: Arc<std::sync::atomic::AtomicU64>,
-    queue_wait_stats: Arc<std::sync::Mutex<Option<crate::frame_metrics::StageStats>>>,
+    full_drops: Arc<AtomicU64>,
+    timing_stats: Arc<std::sync::Mutex<crate::frame_metrics::P2pTimingStats>>,
     bwe_stats: Arc<std::sync::Mutex<Option<BweSnapshot>>>,
+    pacer_stats: Arc<std::sync::Mutex<Option<PacerSnapshot>>>,
     net_fb: Arc<std::sync::Mutex<Option<NetFeedback>>>,
+}
+
+/// Snapshot of active P2P pacer & playout-delay state (always populated on P2P,
+/// even when str0m's LeakyBucketPacer/BWE is off).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PacerSnapshot {
+    pub mode: &'static str,
+    pub pacer_bps: u64,
+    pub pacer_burst_bytes: usize,
+    pub playout_max_ms: u32,
+}
+
+impl PacerSnapshot {
+    pub fn to_json(self) -> serde_json::Value {
+        serde_json::json!({
+            "mode": self.mode,
+            "pacer_bps": self.pacer_bps,
+            "pacer_burst_bytes": self.pacer_burst_bytes,
+            "playout_max_ms": self.playout_max_ms,
+        })
+    }
 }
 
 /// Snapshot of sender-side str0m BWE / TWCC estimate and current TxPacer limits.
@@ -293,10 +370,21 @@ impl BweSnapshot {
     }
 }
 
-/// Conservative starting BWE estimate (4 Mbps) so str0m TWCC probes smoothly
-/// without overflowing weak links.
-const BWE_INITIAL_KBPS: u64 = 4_000;
-const BWE_MIN_KBPS: u64 = 600;
+/// Opt-in A/B switch for str0m's built-in GoogCC BWE (`LeakyBucketPacer`).
+///
+/// Default is OFF (`NullPacer` + single-layer `TxPacer`): in str0m 0.26,
+/// `enable_bwe` is hard-coupled to `LeakyBucketPacer` (40ms debt stalls,
+/// 1.1x pacing cap, 1-packet-per-timeout gate, forced RTX padding), which
+/// stalled 110–180 KB desktop IDRs by 150–400ms and drove Chrome's jitter
+/// buffer to 600–1000ms. Setting `OMNI_P2P_BWE=1` enables str0m BWE with
+/// `TxPacer` bypassed (single pacer, zero forced padding) for A/B testing.
+fn p2p_bwe_enabled() -> bool {
+    std::env::var("OMNI_P2P_BWE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
+}
+
+const BWE_MIN_KBPS: u64 = 0;
 const BWE_DEFAULT_DESIRED_KBPS: u64 = 12_000;
 
 /// Latest viewer-reported network feedback over P2P DataChannel (`net_feedback`).
@@ -321,12 +409,16 @@ impl P2pHandle {
         let keyframe_req = Arc::new(AtomicBool::new(false));
         let urgent_kf_req = Arc::new(AtomicBool::new(false));
         let dc_opened = Arc::new(AtomicBool::new(false));
-        let full_drops = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let full_drops = Arc::new(AtomicU64::new(0));
         let thread_drops = Arc::clone(&full_drops);
-        let queue_wait_stats = Arc::new(std::sync::Mutex::new(None));
-        let thread_qw_stats = Arc::clone(&queue_wait_stats);
+        let wake = Arc::new(WakeSignal::new());
+        let thread_wake = Arc::clone(&wake);
+        let timing_stats = Arc::new(std::sync::Mutex::new(crate::frame_metrics::P2pTimingStats::default()));
+        let thread_timing_stats = Arc::clone(&timing_stats);
         let bwe_stats = Arc::new(std::sync::Mutex::new(None));
         let thread_bwe_stats = Arc::clone(&bwe_stats);
+        let pacer_stats = Arc::new(std::sync::Mutex::new(None));
+        let thread_pacer_stats = Arc::clone(&pacer_stats);
         let net_fb = Arc::new(std::sync::Mutex::new(None));
         let thread_net_fb = Arc::clone(&net_fb);
         let conn_flag = Arc::clone(&connected);
@@ -338,8 +430,9 @@ impl P2pHandle {
             .spawn(move || {
                 from_feature_flags().install_process_default();
                 run_loop(
-                    cmd_rx, frame_rx, dc_out_rx, input_tx, ctrl_tx, conn_flag, kf_flag,
-                    urgent_kf_flag, dco_flag, thread_drops, thread_qw_stats, thread_bwe_stats, thread_net_fb, permission,
+                    cmd_rx, frame_rx, dc_out_rx, thread_wake, input_tx, ctrl_tx, conn_flag, kf_flag,
+                    urgent_kf_flag, dco_flag, thread_drops, thread_timing_stats, thread_bwe_stats,
+                    thread_pacer_stats, thread_net_fb, permission,
                 );
             })
             .expect("spawn p2p thread");
@@ -347,13 +440,15 @@ impl P2pHandle {
             cmd_tx,
             frame_tx,
             dc_out_tx,
+            wake,
             connected,
             keyframe_req,
             urgent_kf_req,
             dc_opened,
             full_drops,
-            queue_wait_stats,
+            timing_stats,
             bwe_stats,
+            pacer_stats,
             net_fb,
         }
     }
@@ -383,13 +478,15 @@ impl P2pHandle {
     }
 
     pub fn send_dc_json(&self, json: String) {
-        let _ = self.dc_out_tx.try_send(json);
+        if self.dc_out_tx.try_send(json).is_ok() {
+            self.wake.notify();
+        }
     }
 
-    /// Latest aggregated P2P queue wait p50/p95 (updated periodically, zero hot-path lock).
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    pub fn queue_wait_stats(&self) -> Option<crate::frame_metrics::StageStats> {
-        self.queue_wait_stats.lock().ok().and_then(|g| *g)
+    /// Latest aggregated P2P sender timing stats (queue wait, tx interval, tx pace, pts drift).
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+    pub fn p2p_timing_stats(&self) -> crate::frame_metrics::P2pTimingStats {
+        self.timing_stats.lock().ok().map(|g| *g).unwrap_or_default()
     }
 
     /// Latest str0m BWE/TWCC estimate and active TxPacer limits (updated periodically).
@@ -397,8 +494,14 @@ impl P2pHandle {
         self.bwe_stats.lock().ok().and_then(|g| *g)
     }
 
+    /// Latest active pacer & playout-delay snapshot (available even with str0m BWE off).
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+    pub fn pacer_snapshot(&self) -> Option<PacerSnapshot> {
+        self.pacer_stats.lock().ok().and_then(|g| *g)
+    }
+
     /// Latest fresh (< 10 s) viewer-reported RTT/loss from DataChannel `net_feedback`.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     pub fn net_feedback(&self) -> Option<NetFeedback> {
         self.net_fb
             .lock()
@@ -408,14 +511,20 @@ impl P2pHandle {
     }
 
     /// Update str0m BWE min/desired target bitrate so probing tracks the active tier/preset.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     pub fn set_bwe_target(&self, min_kbps: u64, desired_kbps: u64) {
-        let min_k = min_kbps.max(100);
-        let desired_k = desired_kbps.max(min_k);
-        let _ = self.cmd_tx.send(P2pCmd::SetBweTarget {
-            min_kbps: min_k,
-            desired_kbps: desired_k,
-        });
+        let desired_k = desired_kbps.max(600);
+        let min_k = min_kbps.min(desired_k);
+        if self
+            .cmd_tx
+            .send(P2pCmd::SetBweTarget {
+                min_kbps: min_k,
+                desired_kbps: desired_k,
+            })
+            .is_ok()
+        {
+            self.wake.notify();
+        }
     }
 
     pub fn accept_offer(&self, sdp: String) -> anyhow::Result<String> {
@@ -423,19 +532,31 @@ impl P2pHandle {
         self.cmd_tx
             .send(P2pCmd::Offer { sdp, reply: tx })
             .map_err(|_| anyhow::anyhow!("p2p thread exited"))?;
+        self.wake.notify();
         rx.recv_timeout(Duration::from_secs(8))
             .map_err(|_| anyhow::anyhow!("p2p answer timed out"))?
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn send_frame(&self, data: &[u8], pts_90k: u64) {
+        self.send_frame_at(data, pts_90k, Instant::now());
+    }
+
+    pub fn send_frame_at(&self, data: &[u8], pts_90k: u64, captured_at: Instant) {
         let bytes = data.to_vec();
+        let connected = self.is_connected();
         let result = self.frame_tx.try_send(P2pFrame {
             data: bytes,
             pts_90k,
-            queued_at: self.is_connected().then(Instant::now),
+            captured_at,
+            queued_at: connected.then(Instant::now),
         });
-        if let Err(e) = result {
-            note_failed_send(e, self.is_connected(), &self.full_drops, &self.keyframe_req);
+        if result.is_ok() {
+            if connected {
+                self.wake.notify();
+            }
+        } else if let Err(e) = result {
+            note_failed_send(e, connected, &self.full_drops, &self.keyframe_req);
         }
     }
 }
@@ -454,7 +575,7 @@ fn emit(v: serde_json::Value) {
 /// delivering large IDRs cleanly in strict FIFO order.
 struct TxPacer {
     high_queue: VecDeque<(Vec<u8>, SocketAddr)>,
-    queue: VecDeque<(Vec<u8>, SocketAddr)>,
+    queue: VecDeque<(Vec<u8>, SocketAddr, Instant)>,
     tokens: usize,
     last_refill: Instant,
     bytes_per_ms: usize,
@@ -505,8 +626,8 @@ impl TxPacer {
         }
     }
 
-    fn push(&mut self, data: Vec<u8>, dest: SocketAddr) {
-        if crate::p2p_pace::is_priority_packet(data.len()) {
+    fn push(&mut self, data: Vec<u8>, dest: SocketAddr, now: Instant) {
+        if crate::p2p_pace::is_priority_packet(&data) {
             if self.high_queue.len() >= Self::MAX_QUEUED_PACKETS / 2 {
                 self.high_queue.pop_front();
             }
@@ -515,11 +636,15 @@ impl TxPacer {
             if self.queue.len() >= Self::MAX_QUEUED_PACKETS {
                 self.queue.pop_front();
             }
-            self.queue.push_back((data, dest));
+            self.queue.push_back((data, dest, now));
         }
     }
 
-    fn drain_with<F: FnMut(&[u8], SocketAddr)>(&mut self, now: Instant, mut send_fn: F) {
+    fn drain_with<F: FnMut(&[u8], SocketAddr, Option<Duration>)>(
+        &mut self,
+        now: Instant,
+        mut send_fn: F,
+    ) {
         self.refill(now);
         // Bounded priority lane: drain small control/audio/RTCP/input packets
         // ahead of video bursts so low BWE cannot starve them.
@@ -529,23 +654,31 @@ impl TxPacer {
                 break;
             };
             self.tokens = self.tokens.saturating_sub(pkt.len().max(1));
-            send_fn(&pkt, dest);
+            send_fn(&pkt, dest, None);
             prio_sent += 1;
         }
-        while let Some((pkt, _)) = self.queue.front() {
+        while let Some((pkt, _, _)) = self.queue.front() {
             let cost = pkt.len().max(1);
             if self.tokens < cost && self.tokens < self.max_burst_bytes {
                 break;
             }
-            let (pkt, dest) = self.queue.pop_front().unwrap();
+            let (pkt, dest, enqueued_at) = self.queue.pop_front().unwrap();
             self.tokens = self.tokens.saturating_sub(cost);
-            send_fn(&pkt, dest);
+            send_fn(&pkt, dest, Some(now.saturating_duration_since(enqueued_at)));
         }
     }
 
-    fn drain(&mut self, now: Instant, socket: &UdpSocket) {
-        self.drain_with(now, |pkt, dest| {
+    fn drain(
+        &mut self,
+        now: Instant,
+        socket: &UdpSocket,
+        pace_ring: &mut crate::frame_metrics::DurationRing,
+    ) {
+        self.drain_with(now, |pkt, dest, wait| {
             let _ = socket.send_to(pkt, dest);
+            if let Some(d) = wait {
+                pace_ring.record(d);
+            }
         });
     }
 
@@ -557,14 +690,14 @@ impl TxPacer {
         if !self.high_queue.is_empty() {
             return Some(Duration::ZERO);
         }
-        let (pkt, _) = self.queue.front()?;
+        let (pkt, _, _) = self.queue.front()?;
         let need = pkt.len().saturating_sub(self.tokens);
         if need == 0 {
             return Some(Duration::ZERO);
         }
         let elapsed_us = now.saturating_duration_since(self.last_refill).as_micros() as u64;
         let target_us = ((need as u64) * 1000).div_ceil(self.bytes_per_ms.max(1) as u64);
-        Some(Duration::from_micros(target_us.saturating_sub(elapsed_us).max(1000)))
+        Some(Duration::from_micros(target_us.saturating_sub(elapsed_us).max(100)))
     }
 }
 
@@ -639,10 +772,14 @@ struct Session {
     rtc: Rtc,
     socket: UdpSocket,
     local_addr: SocketAddr,
+    wake_from: Option<SocketAddr>,
+    bwe_enabled: bool,
     video_mid: Option<Mid>,
     h264_pt: Option<Pt>,
     h264_profile_idc: Option<u8>,
     awaiting_keyframe: bool,
+    last_pts_90k: Option<u64>,
+    last_tx_at: Option<Instant>,
     tx_pacer: TxPacer,
     target_bitrate_kbps: Option<u32>,
     last_write_err_log: Instant,
@@ -707,19 +844,22 @@ fn send_bulk_packet(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_loop(
     cmd_rx: mpsc::Receiver<P2pCmd>,
     frame_rx: mpsc::Receiver<P2pFrame>,
     dc_out_rx: mpsc::Receiver<String>,
+    wake: Arc<WakeSignal>,
     input_tx: mpsc::Sender<Vec<InputEvent>>,
     ctrl_tx: mpsc::Sender<P2pControl>,
     conn_flag: Arc<AtomicBool>,
     kf_flag: Arc<AtomicBool>,
     urgent_kf_flag: Arc<AtomicBool>,
     dco_flag: Arc<AtomicBool>,
-    full_drops: Arc<std::sync::atomic::AtomicU64>,
-    queue_wait_stats: Arc<std::sync::Mutex<Option<crate::frame_metrics::StageStats>>>,
+    full_drops: Arc<AtomicU64>,
+    timing_stats: Arc<std::sync::Mutex<crate::frame_metrics::P2pTimingStats>>,
     bwe_stats: Arc<std::sync::Mutex<Option<BweSnapshot>>>,
+    pacer_stats: Arc<std::sync::Mutex<Option<PacerSnapshot>>>,
     net_fb: Arc<std::sync::Mutex<Option<NetFeedback>>>,
     permission: Permission,
 ) {
@@ -740,10 +880,23 @@ fn run_loop(
         crate::frame_metrics::DEFAULT_WINDOW_CAPACITY,
         crate::frame_metrics::DEFAULT_SAMPLE_STRIDE,
     );
+    let mut tx_interval_ring = crate::frame_metrics::DurationRing::new(
+        crate::frame_metrics::DEFAULT_WINDOW_CAPACITY,
+        crate::frame_metrics::DEFAULT_SAMPLE_STRIDE,
+    );
+    let mut tx_pace_ring = crate::frame_metrics::DurationRing::new(
+        crate::frame_metrics::DEFAULT_WINDOW_CAPACITY,
+        crate::frame_metrics::DEFAULT_SAMPLE_STRIDE,
+    );
+    let mut pts_drift_ring = crate::frame_metrics::DurationRing::new(
+        crate::frame_metrics::DEFAULT_WINDOW_CAPACITY,
+        crate::frame_metrics::DEFAULT_SAMPLE_STRIDE,
+    );
     let mut queue_stats_pub_at = Instant::now();
     let mut queue_log_at = Instant::now();
 
     loop {
+        let work_seq = wake.seq();
         // Handle pending offers.
         match cmd_rx.try_recv() {
             Ok(P2pCmd::Offer { sdp, reply }) => {
@@ -751,16 +904,30 @@ fn run_loop(
                 if let Some(old) = session.as_ref() {
                     let _ = old.upload.try_send(FileJob::CancelAll);
                 }
+                wake.set_target(None);
                 session = None;
                 last_cursor_shape = "";
                 last_clip_img_hash = 0;
                 conn_flag.store(false, Ordering::Relaxed);
+                if let Ok(mut g) = bwe_stats.lock() { *g = None; }
+                if let Ok(mut g) = pacer_stats.lock() { *g = None; }
                 if let Ok(mut g) = net_fb.lock() { *g = None; }
-                match create_session(&sdp) {
+                let (min_k, des_k) = last_bwe_target;
+                match create_session(&sdp, des_k, &wake) {
                     Ok((mut sess, answer)) => {
-                        let (min_k, des_k) = last_bwe_target;
-                        sess.rtc.bwe().set_bitrate(Bitrate::kbps(min_k), Bitrate::kbps(des_k));
+                        if sess.bwe_enabled {
+                            sess.rtc.bwe().set_bitrate(Bitrate::kbps(min_k), Bitrate::kbps(des_k));
+                        }
                         sess.target_bitrate_kbps = Some(des_k as u32);
+                        let p = sess.tx_pacer.current_params();
+                        if let Ok(mut g) = pacer_stats.lock() {
+                            *g = Some(PacerSnapshot {
+                                mode: if sess.bwe_enabled { "str0m_bwe" } else { "tx_pacer" },
+                                pacer_bps: p.bps(),
+                                pacer_burst_bytes: p.max_burst_bytes,
+                                playout_max_ms: 0,
+                            });
+                        }
                         session = Some(sess);
                         emit(serde_json::json!({
                             "event": "p2p",
@@ -775,11 +942,13 @@ fn run_loop(
                 }
             }
             Ok(P2pCmd::SetBweTarget { min_kbps, desired_kbps }) => {
-                let min_k = min_kbps.max(100);
-                let des_k = desired_kbps.max(min_k);
+                let des_k = desired_kbps.max(600);
+                let min_k = min_kbps.min(des_k);
                 last_bwe_target = (min_k, des_k);
                 if let Some(sess) = session.as_mut() {
-                    sess.rtc.bwe().set_bitrate(Bitrate::kbps(min_k), Bitrate::kbps(des_k));
+                    if sess.bwe_enabled {
+                        sess.rtc.bwe().set_bitrate(Bitrate::kbps(min_k), Bitrate::kbps(des_k));
+                    }
                     sess.target_bitrate_kbps = Some(des_k as u32);
                 }
             }
@@ -810,8 +979,13 @@ fn run_loop(
         queue_window.record_load(observed_batch);
         if queue_stats_pub_at.elapsed() >= Duration::from_secs(2) {
             queue_stats_pub_at = Instant::now();
-            if let Ok(mut g) = queue_wait_stats.lock() {
-                *g = queue_wait_ring.stats();
+            if let Ok(mut g) = timing_stats.lock() {
+                *g = crate::frame_metrics::P2pTimingStats {
+                    queue_wait_ms: queue_wait_ring.stats(),
+                    tx_interval_ms: tx_interval_ring.stats(),
+                    tx_pace_ms: tx_pace_ring.stats(),
+                    pts_drift_ms: pts_drift_ring.stats(),
+                };
             }
         }
         if queue_log_at.elapsed() >= LOG_INTERVAL {
@@ -863,8 +1037,36 @@ fn run_loop(
                     let Some(pt) = sess.h264_pt else { continue };
                     let payload = prepared.unwrap_or(f.data);
                     let now = Instant::now();
+                    let pts_90k = match sess.last_pts_90k {
+                        Some(prev) if f.pts_90k <= prev => prev.saturating_add(90),
+                        _ => f.pts_90k,
+                    };
+                    if let (Some(prev_pts), Some(prev_at)) = (sess.last_pts_90k, sess.last_tx_at) {
+                        let wall_dt = now.saturating_duration_since(prev_at);
+                        tx_interval_ring.record(wall_dt);
+                        let pts_dt_us = (pts_90k.saturating_sub(prev_pts) * 1000) / 90;
+                        let wall_dt_us = wall_dt.as_micros().min(u64::MAX as u128) as u64;
+                        pts_drift_ring.record(Duration::from_micros(pts_dt_us.abs_diff(wall_dt_us)));
+                    }
+                    sess.last_pts_90k = Some(pts_90k);
+                    sess.last_tx_at = Some(now);
+                    let wallclock = f.captured_at.min(now);
+                    let fb = net_fb
+                        .lock()
+                        .ok()
+                        .and_then(|g| *g)
+                        .filter(|x| x.at.elapsed() < Duration::from_secs(10));
+                    let (pd_min_10ms, pd_max_10ms) = crate::p2p_pace::compute_playout_delay_10ms(
+                        fb.and_then(|x| x.rtt_ms),
+                        fb.and_then(|x| x.loss_pct),
+                    );
                     if let Some(w) = sess.rtc.writer(mid) {
-                        if let Err(e) = w.write(pt, now, MediaTime::from_90khz(f.pts_90k), payload)
+                        if let Err(e) = w
+                            .playout_delay(
+                                MediaTime::from_hundredths(pd_min_10ms),
+                                MediaTime::from_hundredths(pd_max_10ms),
+                            )
+                            .write(pt, wallclock, MediaTime::from_90khz(pts_90k), payload)
                         {
                             if sess.last_write_err_log.elapsed() >= Duration::from_secs(5) {
                                 let sup = sess.write_err_suppressed;
@@ -997,8 +1199,16 @@ fn run_loop(
             match sess.rtc.poll_output() {
                 Ok(Output::Timeout(t)) => break t,
                 Ok(Output::Transmit(tx)) => {
-                    sess.tx_pacer.push(tx.contents.to_vec(), tx.destination);
-                    sess.tx_pacer.drain(Instant::now(), &sess.socket);
+                    if sess.bwe_enabled {
+                        // When str0m BWE/LeakyBucketPacer is explicitly enabled
+                        // via OMNI_P2P_BWE=1, send directly so TxPacer never
+                        // double-paces or poisons TWCC local_send_time.
+                        let _ = sess.socket.send_to(&tx.contents, tx.destination);
+                    } else {
+                        let now = Instant::now();
+                        sess.tx_pacer.push(tx.contents.to_vec(), tx.destination, now);
+                        sess.tx_pacer.drain(now, &sess.socket, &mut tx_pace_ring);
+                    }
                 }
                 Ok(Output::Event(ev)) => match ev {
                     Event::IceConnectionStateChange(state) => {
@@ -1029,7 +1239,9 @@ fn run_loop(
                                 sess.connected = false;
                                 conn_flag.store(false, Ordering::Relaxed);
                                 let _ = sess.upload.try_send(FileJob::CancelAll);
+                                wake.set_target(None);
                                 if let Ok(mut g) = bwe_stats.lock() { *g = None; }
+                                if let Ok(mut g) = pacer_stats.lock() { *g = None; }
                                 if let Ok(mut g) = net_fb.lock() { *g = None; }
                                 drop_session = true;
                                 "disconnected"
@@ -1253,6 +1465,25 @@ fn run_loop(
                                             at: Instant::now(),
                                         });
                                     }
+                                    if !sess.bwe_enabled {
+                                        let paced = crate::p2p_pace::AdaptivePacerParams::compute(
+                                            None,
+                                            sess.target_bitrate_kbps,
+                                            rtt_ms,
+                                            loss_pct,
+                                        );
+                                        sess.tx_pacer.update_params(paced);
+                                        let (_, pd_max_10ms) =
+                                            crate::p2p_pace::compute_playout_delay_10ms(rtt_ms, loss_pct);
+                                        if let Ok(mut g) = pacer_stats.lock() {
+                                            *g = Some(PacerSnapshot {
+                                                mode: "tx_pacer",
+                                                pacer_bps: paced.bps(),
+                                                pacer_burst_bytes: paced.max_burst_bytes,
+                                                playout_max_ms: (pd_max_10ms * 10) as u32,
+                                            });
+                                        }
+                                    }
                                 }
                             }
                             DcAction::ForceIdr => {
@@ -1358,31 +1589,91 @@ fn run_loop(
 
         if drop_session {
             conn_flag.store(false, Ordering::Relaxed);
+            wake.set_target(None);
             session = None;
             continue;
         }
 
         let now = Instant::now();
-        sess.tx_pacer.drain(now, &sess.socket);
+        if !sess.bwe_enabled {
+            sess.tx_pacer.drain(now, &sess.socket, &mut tx_pace_ring);
+        }
         let mut wait = deadline
             .saturating_duration_since(now)
             .min(Duration::from_millis(15));
-        if let Some(pace_wait) = sess.tx_pacer.next_delay(now) {
-            wait = wait.min(pace_wait);
+        if !sess.bwe_enabled {
+            if let Some(pace_wait) = sess.tx_pacer.next_delay(now) {
+                wait = wait.min(pace_wait);
+            }
         }
         if wait.is_zero() {
             let _ = sess.rtc.handle_input(Input::Timeout(now));
             continue;
         }
+        // Never pass sub-millisecond timeouts into `SO_RCVTIMEO`: on Windows
+        // Winsock rounds sub-ms to 1ms (15.6ms without 1ms timer, 1-2ms with),
+        // turning 200us pacing refills into severe packet-spread latency.
+        if wait < Duration::from_millis(1) {
+            let until = now + wait;
+            let mut got_net = false;
+            let _ = sess.socket.set_nonblocking(true);
+            while Instant::now() < until {
+                match sess.socket.recv_from(&mut buf) {
+                    Ok((n, source)) => {
+                        if n == 1 && sess.wake_from == Some(source) {
+                            break;
+                        }
+                        got_net = true;
+                        if let Ok(contents) = (&buf[..n]).try_into() {
+                            let _ = sess.rtc.handle_input(Input::Receive(
+                                Instant::now(),
+                                Receive {
+                                    proto: Protocol::Udp,
+                                    source,
+                                    destination: sess.local_addr,
+                                    contents,
+                                },
+                            ));
+                        }
+                        break;
+                    }
+                    Err(_) => {
+                        if wake.seq() != work_seq {
+                            break;
+                        }
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+            let _ = sess.socket.set_nonblocking(false);
+            let t_after = Instant::now();
+            if !sess.bwe_enabled && sess.tx_pacer.has_pending() {
+                sess.tx_pacer.drain(t_after, &sess.socket, &mut tx_pace_ring);
+            }
+            if !got_net {
+                let _ = sess.rtc.handle_input(Input::Timeout(t_after));
+            }
+            continue;
+        }
 
+        if !wake.arm_if_unchanged(work_seq) {
+            // New frame or DC message arrived while polling; handle immediately.
+            let _ = sess.rtc.handle_input(Input::Timeout(Instant::now()));
+            continue;
+        }
         let _ = sess.socket.set_read_timeout(Some(wait));
         let mut received_any = false;
+        let mut woken = false;
         let mut fatal = false;
         // Drain RTC output between receive bursts. A full DTLS receive queue
         // otherwise disconnects the peer during a fast bulk upload.
         for _ in 0..8 {
             match sess.socket.recv_from(&mut buf) {
                 Ok((n, source)) => {
+                    if n == 1 && sess.wake_from == Some(source) {
+                        woken = true;
+                        break;
+                    }
                     received_any = true;
                     if let Ok(contents) = (&buf[..n]).try_into() {
                         let input = Input::Receive(
@@ -1407,22 +1698,25 @@ fn run_loop(
                 Err(_) => break,
             }
         }
+        wake.disarm();
         if received_any {
             let _ = sess.socket.set_nonblocking(false);
         }
-        if sess.tx_pacer.has_pending() {
-            sess.tx_pacer.drain(Instant::now(), &sess.socket);
+        if !sess.bwe_enabled && sess.tx_pacer.has_pending() {
+            sess.tx_pacer.drain(Instant::now(), &sess.socket, &mut tx_pace_ring);
         }
         if fatal {
             conn_flag.store(false, Ordering::Relaxed);
+            wake.set_target(None);
             let _ = sess.upload.try_send(FileJob::CancelAll);
             session = None;
             continue;
         }
-        if !received_any {
+        if !received_any && !woken {
             if let Err(e) = sess.rtc.handle_input(Input::Timeout(Instant::now())) {
                 eprintln!("p2p: handle_input error: {e}");
                 conn_flag.store(false, Ordering::Relaxed);
+                wake.set_target(None);
                 let _ = sess.upload.try_send(FileJob::CancelAll);
                 session = None;
             }
@@ -1430,7 +1724,11 @@ fn run_loop(
     }
 }
 
-fn create_session(offer_sdp: &str) -> anyhow::Result<(Session, String)> {
+fn create_session(
+    offer_sdp: &str,
+    desired_kbps: u64,
+    wake: &WakeSignal,
+) -> anyhow::Result<(Session, String)> {
     let offer = SdpOffer::from_sdp_string(offer_sdp)
         .map_err(|e| anyhow::anyhow!("bad SDP offer: {e}"))?;
 
@@ -1442,12 +1740,33 @@ fn create_session(offer_sdp: &str) -> anyhow::Result<(Session, String)> {
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
     let local_addr = SocketAddr::new(primary_ip, port);
 
-    let mut rtc = configure_h264_codecs(RtcConfig::new())
-        .enable_bwe(Some(Bitrate::kbps(BWE_INITIAL_KBPS)))
-        .build(Instant::now());
-    rtc.bwe().set_bitrate(
-        Bitrate::kbps(BWE_MIN_KBPS),
-        Bitrate::kbps(BWE_DEFAULT_DESIRED_KBPS),
+    let wake_from = match UdpSocket::bind("127.0.0.1:0") {
+        Ok(ws) => {
+            let _ = ws.set_nonblocking(true);
+            let from = ws.local_addr().ok();
+            let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+            wake.set_target(Some((ws, dst)));
+            from
+        }
+        Err(_) => None,
+    };
+
+    let bwe_enabled = p2p_bwe_enabled();
+    let mut cfg = configure_h264_codecs(RtcConfig::new())
+        .set_extension(5, Extension::PlayoutDelay);
+    if bwe_enabled {
+        cfg = cfg.enable_bwe(Some(Bitrate::kbps(desired_kbps.max(4_000))));
+    }
+    let mut rtc = cfg.build(Instant::now());
+    if bwe_enabled {
+        rtc.bwe().set_bitrate(
+            Bitrate::kbps(BWE_MIN_KBPS),
+            Bitrate::kbps(desired_kbps.max(600)),
+        );
+    }
+    eprintln!(
+        "p2p: pacer_mode={} desired_kbps={desired_kbps} playout_delay_ext=on",
+        if bwe_enabled { "str0m_bwe" } else { "tx_pacer" }
     );
 
     // Advertise primary + any additional LAN/VPN/Tailscale IPv4 host candidates.
@@ -1485,14 +1804,18 @@ fn create_session(offer_sdp: &str) -> anyhow::Result<(Session, String)> {
             rtc,
             socket,
             local_addr,
+            wake_from,
+            bwe_enabled,
             video_mid: None,
             h264_pt: None,
             h264_profile_idc: None,
             awaiting_keyframe: true,
+            last_pts_90k: None,
+            last_tx_at: None,
             tx_pacer: TxPacer::new(Instant::now()),
             last_write_err_log: Instant::now() - Duration::from_secs(10),
             write_err_suppressed: 0,
-            target_bitrate_kbps: Some(BWE_DEFAULT_DESIRED_KBPS as u32),
+            target_bitrate_kbps: Some(desired_kbps.max(600) as u32),
             dc_id: None,
             motion_id: None,
             bulk_id: None,
@@ -1795,18 +2118,24 @@ mod tests {
         let mut pacer = TxPacer::new(t0);
         let dest: SocketAddr = "127.0.0.1:5000".parse().unwrap();
 
-        // 150 packets * 1150 bytes = ~172 KB (typical AMF IDR).
+        // 150 RTP video packets * 1150 bytes = ~172 KB (typical AMF IDR).
         for seq in 0u16..150 {
             let mut pkt = vec![0u8; 1150];
-            pkt[0..2].copy_from_slice(&seq.to_be_bytes());
-            pacer.push(pkt, dest);
+            pkt[0] = 0x80; // RTP v2 (RFC 7983)
+            pkt[1] = 118;  // H.264 video PT
+            pkt[2..4].copy_from_slice(&seq.to_be_bytes());
+            pacer.push(pkt, dest, t0);
         }
 
         let mut sent_seqs = Vec::new();
         let mut first_burst_bytes = 0usize;
-        pacer.drain_with(t0, |pkt, _| {
+        let mut pace_waits = Vec::new();
+        pacer.drain_with(t0, |pkt, _, wait| {
             first_burst_bytes += pkt.len();
-            sent_seqs.push(u16::from_be_bytes([pkt[0], pkt[1]]));
+            sent_seqs.push(u16::from_be_bytes([pkt[2], pkt[3]]));
+            if let Some(w) = wait {
+                pace_waits.push(w);
+            }
         });
         assert!(
             first_burst_bytes <= TxPacer::MAX_BURST_BYTES,
@@ -1814,13 +2143,23 @@ mod tests {
             TxPacer::MAX_BURST_BYTES
         );
         assert!(pacer.has_pending(), "172 KB IDR should pace across multiple intervals");
+        // Verify next_delay uses sub-ms granularity (< 1ms at 40 Mbps = 5000 B/ms)
+        // instead of forcing a >= 1ms Winsock SO_RCVTIMEO sleep.
+        let delay = pacer.next_delay(t0).expect("pending packet delay");
+        assert!(
+            delay < Duration::from_millis(1),
+            "next_delay at 40 Mbps must be sub-ms, got {delay:?}"
+        );
 
         // Advance time in 4ms ticks until drained; verify strict FIFO ordering.
         let mut now = t0;
         for _ in 0..40 {
             now += Duration::from_millis(4);
-            pacer.drain_with(now, |pkt, _| {
-                sent_seqs.push(u16::from_be_bytes([pkt[0], pkt[1]]));
+            pacer.drain_with(now, |pkt, _, wait| {
+                sent_seqs.push(u16::from_be_bytes([pkt[2], pkt[3]]));
+                if let Some(w) = wait {
+                    pace_waits.push(w);
+                }
             });
             if !pacer.has_pending() {
                 break;
@@ -1828,6 +2167,188 @@ mod tests {
         }
         assert!(!pacer.has_pending());
         assert_eq!(sent_seqs, (0u16..150).collect::<Vec<_>>());
+        assert_eq!(pace_waits.len(), 150);
+    }
+
+    #[test]
+    fn wake_signal_unblocks_udp_recv_immediately() {
+        let rx_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx_port = rx_sock.local_addr().unwrap().port();
+        let tx_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx_sock.set_nonblocking(true).unwrap();
+        let wake_from = tx_sock.local_addr().unwrap();
+
+        let wake = Arc::new(WakeSignal::new());
+        wake.set_target(Some((
+            tx_sock,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), rx_port),
+        )));
+        let seq = wake.seq();
+        assert!(wake.arm_if_unchanged(seq));
+
+        let wake_c = Arc::clone(&wake);
+        let notifier = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            wake_c.notify();
+        });
+
+        rx_sock
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let t0 = Instant::now();
+        let (n, src) = rx_sock.recv_from(&mut buf).expect("should wake via loopback");
+        let elapsed = t0.elapsed();
+        wake.disarm();
+        let _ = notifier.join();
+
+        assert_eq!(n, 1);
+        assert_eq!(src, wake_from);
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "wake took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn str0m_playout_delay_extension_negotiates_and_delivers_frames() {
+        use str0m::media::Direction;
+
+        from_feature_flags().install_process_default();
+        let mut now = Instant::now();
+        let a_addr: SocketAddr = "127.0.0.1:41101".parse().unwrap();
+        let b_addr: SocketAddr = "127.0.0.1:41102".parse().unwrap();
+
+        // Chrome-like receiver offering playout-delay on extmap 5.
+        let mut rx_cfg = RtcConfig::new()
+            .clear_codecs()
+            .set_extension(5, Extension::PlayoutDelay);
+        rx_cfg
+            .codec_config()
+            .add_h264(118.into(), Some(119.into()), true, 0x64001f);
+        let mut rx = rx_cfg.build(now);
+        rx.add_local_candidate(Candidate::host(b_addr, "udp").unwrap());
+        let mut ch = rx.sdp_api();
+        let _ = ch.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let (offer, pending) = ch.apply().unwrap();
+
+        // Sender uses our exact production RtcConfig (NullPacer default + PlayoutDelay ext 5).
+        let mut tx = configure_h264_codecs(RtcConfig::new())
+            .set_extension(5, Extension::PlayoutDelay)
+            .build(now);
+        tx.add_local_candidate(Candidate::host(a_addr, "udp").unwrap());
+        let answer = tx.sdp_api().accept_offer(offer).unwrap();
+        let answer_sdp = answer.to_sdp_string();
+        assert!(
+            answer_sdp.contains("playout-delay"),
+            "answer SDP must reciprocate playout-delay extension"
+        );
+        rx.sdp_api().accept_answer(pending, answer).unwrap();
+
+        let mut tx_mid = None;
+        let mut tx_pt = None;
+        let mut tx_connected = false;
+        let mut rx_count = 0usize;
+
+        for _ in 0..80 {
+            for (src_is_tx, src_addr, dst_addr) in [(true, a_addr, b_addr), (false, b_addr, a_addr)] {
+                let mut outgoing = Vec::new();
+                loop {
+                    let out = if src_is_tx { tx.poll_output() } else { rx.poll_output() }.unwrap();
+                    match out {
+                        Output::Timeout(_) => break,
+                        Output::Transmit(t) => outgoing.push(t.contents),
+                        Output::Event(ev) => {
+                            if src_is_tx {
+                                match ev {
+                                    Event::IceConnectionStateChange(
+                                        IceConnectionState::Connected | IceConnectionState::Completed,
+                                    ) => tx_connected = true,
+                                    Event::MediaAdded(m) if m.kind == MediaKind::Video => {
+                                        tx_mid = Some(m.mid);
+                                        tx_pt = tx
+                                            .writer(m.mid)
+                                            .and_then(|w| select_h264_pt(w.payload_params(), Some(0x64)))
+                                            .map(|x| x.0);
+                                    }
+                                    _ => {}
+                                }
+                            } else if let Event::MediaData(_) = ev {
+                                rx_count += 1;
+                            }
+                        }
+                    }
+                }
+                for bytes in outgoing {
+                    let recv = Input::Receive(
+                        now,
+                        Receive {
+                            proto: Protocol::Udp,
+                            source: src_addr,
+                            destination: dst_addr,
+                            contents: (&bytes[..]).try_into().unwrap(),
+                        },
+                    );
+                    if src_is_tx {
+                        let _ = rx.handle_input(recv);
+                    } else {
+                        let _ = tx.handle_input(recv);
+                    }
+                }
+            }
+            if tx_connected && tx_mid.is_some() && tx_pt.is_some() {
+                break;
+            }
+            now += Duration::from_millis(10);
+            let _ = tx.handle_input(Input::Timeout(now));
+            let _ = rx.handle_input(Input::Timeout(now));
+        }
+        assert!(tx_connected);
+
+        let idr = vec![
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1f,
+            0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80,
+            0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21,
+        ];
+        tx.writer(tx_mid.unwrap())
+            .unwrap()
+            .playout_delay(MediaTime::from_hundredths(0), MediaTime::from_hundredths(0))
+            .write(tx_pt.unwrap(), now, MediaTime::from_90khz(3000), idr)
+            .unwrap();
+
+        for _ in 0..8 {
+            now += Duration::from_millis(5);
+            let _ = tx.handle_input(Input::Timeout(now));
+            let mut pkts = Vec::new();
+            while let Ok(out) = tx.poll_output() {
+                match out {
+                    Output::Timeout(_) => break,
+                    Output::Transmit(t) => pkts.push(t.contents),
+                    Output::Event(_) => {}
+                }
+            }
+            for bytes in pkts {
+                let _ = rx.handle_input(Input::Receive(
+                    now,
+                    Receive {
+                        proto: Protocol::Udp,
+                        source: a_addr,
+                        destination: b_addr,
+                        contents: (&bytes[..]).try_into().unwrap(),
+                    },
+                ));
+            }
+            let _ = rx.handle_input(Input::Timeout(now));
+            while let Ok(out) = rx.poll_output() {
+                match out {
+                    Output::Timeout(_) => break,
+                    Output::Transmit(_) => {}
+                    Output::Event(Event::MediaData(_)) => rx_count += 1,
+                    Output::Event(_) => {}
+                }
+            }
+        }
+        assert_eq!(rx_count, 1, "frame with playout_delay(0,0) must arrive cleanly");
     }
 
     /// Drive two in-memory str0m Rtc endpoints (sender <-> receiver) until
@@ -2127,7 +2648,7 @@ mod tests {
             loop {
                 match tx.poll_output().unwrap() {
                     Output::Timeout(_) => break,
-                    Output::Transmit(t) => pacer.push(t.contents.to_vec(), b_addr),
+                    Output::Transmit(t) => pacer.push(t.contents.to_vec(), b_addr, *now),
                     Output::Event(ev) => match ev {
                         Event::IceConnectionStateChange(
                             IceConnectionState::Connected | IceConnectionState::Completed,
@@ -2145,7 +2666,7 @@ mod tests {
             }
             let mut burst_bytes = 0usize;
             let mut to_rx = Vec::new();
-            pacer.drain_with(*now, |pkt, _| {
+            pacer.drain_with(*now, |pkt, _, _| {
                 burst_bytes += pkt.len();
                 *total_rtp_packets += 1;
                 to_rx.push(pkt.to_vec());
