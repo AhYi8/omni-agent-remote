@@ -365,8 +365,17 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
             match cmd {
                 Command::Stop => { eprintln!("stop command received"); return Ok(()); }
                 Command::Lag { ms } => {
-                    if let Some(s) = qos.on_lag(ms) {
+                    let (bwe_bps, loss_pct) = if p2p.is_connected() {
+                        (
+                            p2p.bwe_snapshot().map(|b| b.estimated_bps),
+                            p2p.net_feedback().and_then(|f| f.loss_pct),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                    if let Some(s) = qos.on_sample(ms, bwe_bps, loss_pct) {
                         apply_qos(&mut encoder, base, w, h, s);
+                        p2p.set_bwe_target(600, s.bitrate_kbps as u64);
                     }
                 }
                 Command::Set {
@@ -392,6 +401,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         }));
                     }
                     let s = qos.set_manual(bitrate_kbps, fps, auto_qos);
+                    p2p.set_bwe_target(600, s.bitrate_kbps as u64);
                     if let Some(mw) = max_width {
                         cur_max_width = mw as usize;
                         if !encoder.input_texture() {
@@ -483,6 +493,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         eprintln!("power_save={power_save}");
                     }
                     let s = qos.set_manual(bitrate_kbps, fps, auto_qos);
+                    p2p.set_bwe_target(600, s.bitrate_kbps as u64);
                     if let Some(mw) = max_width {
                         cur_max_width = mw as usize;
                         if !encoder.input_texture() {
@@ -620,6 +631,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
         }
         // Push monitor list whenever DataChannel finishes opening.
         if p2p.take_dc_opened() {
+            qos.reset_bwe_state();
+            p2p.set_bwe_target(600, qos.state.bitrate_kbps as u64);
             monitors = wgc::list_monitors();
             send_monitors_dc(&p2p, &monitors, active_monitor_idx);
             secure_notice_sent = false;
@@ -1351,6 +1364,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                 "encode_ms": if captured > 0 { encode_ms_total / captured } else { 0 },
                 "idle": idle_throttled,
                 "power_save": power_save,
+                "bwe": p2p.bwe_snapshot().map(crate::p2p::BweSnapshot::to_json),
+                "downgrade_reason": qos.last_reason_str(),
                 "frame_timing": frame_metrics.snapshot_json_with_queue(p2p.queue_wait_stats()),
             }).to_string());
         }

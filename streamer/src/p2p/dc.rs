@@ -45,6 +45,12 @@ enum DcEnvelope {
     Ping {
         t: f64,
     },
+    NetFeedback {
+        #[serde(default)]
+        rtt_ms: Option<f64>,
+        #[serde(default)]
+        loss_pct: Option<f64>,
+    },
     ForceIdr,
     Config {
         bitrate_kbps: Option<u32>,
@@ -116,6 +122,7 @@ pub(super) enum DcAction {
     Motion(u32, InputEvent),
     Ready(u32),
     Ping(f64),
+    NetFeedback { rtt_ms: Option<u32>, loss_pct: Option<f32> },
     ForceIdr,
     Config {
         bitrate_kbps: Option<u32>,
@@ -151,6 +158,7 @@ impl DcAction {
             DcAction::Motion(..) => "motion",
             DcAction::Ready(_) => "dc_ready",
             DcAction::Ping(_) => "ping",
+            DcAction::NetFeedback { .. } => "net_feedback",
             DcAction::ForceIdr => "force_idr",
             DcAction::Config { .. } => "config",
             DcAction::Privacy(_) => "privacy",
@@ -183,6 +191,7 @@ impl DcAction {
     pub fn allowed_in_watch(&self) -> bool {
         match self {
             DcAction::Ping(_)
+            | DcAction::NetFeedback { .. }
             | DcAction::Ready(_)
             | DcAction::ForceIdr
             | DcAction::Config { .. }
@@ -205,6 +214,14 @@ pub(super) fn parse_dc_message(data: &[u8]) -> DcAction {
             DcEnvelope::Motion { seq, event } => DcAction::Motion(seq, event),
             DcEnvelope::DcReady { version } => DcAction::Ready(version),
             DcEnvelope::Ping { t } => DcAction::Ping(t),
+            DcEnvelope::NetFeedback { rtt_ms, loss_pct } => DcAction::NetFeedback {
+                rtt_ms: rtt_ms
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .map(|v| v.round().clamp(0.0, 60_000.0) as u32),
+                loss_pct: loss_pct
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0.0, 100.0) as f32),
+            },
             DcEnvelope::ForceIdr => DcAction::ForceIdr,
             DcEnvelope::Config {
                 bitrate_kbps,

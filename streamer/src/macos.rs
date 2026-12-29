@@ -426,8 +426,17 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
             match cmd {
                 Command::Stop => return Ok(()),
                 Command::Lag { ms } => {
-                    if let Some(st) = qos.on_lag(ms) {
+                    let (bwe_bps, loss_pct) = if p2p.is_connected() {
+                        (
+                            p2p.bwe_snapshot().map(|b| b.estimated_bps),
+                            p2p.net_feedback().and_then(|f| f.loss_pct),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                    if let Some(st) = qos.on_sample(ms, bwe_bps, loss_pct) {
                         unsafe { apply_stream_params(&capture, &qos, idle_throttled) };
+                        p2p.set_bwe_target(600, st.bitrate_kbps as u64);
                         status(serde_json::json!({
                             "event": "qos",
                             "fps": st.fps,
@@ -460,6 +469,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         }));
                     }
                     let st = qos.set_manual(bitrate_kbps, fps, auto_qos);
+                    p2p.set_bwe_target(600, st.bitrate_kbps as u64);
                     if let Some(mw) = new_mw {
                         if mw != max_width {
                             max_width = mw;
@@ -534,6 +544,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
 
         // 2. Drain P2P input and control channels
         if p2p.take_dc_opened() {
+            qos.reset_bwe_state();
+            p2p.set_bwe_target(600, qos.state.bitrate_kbps as u64);
             send_monitors_dc(&p2p, &displays, active_idx);
             ax_ok = unsafe { mac_check_accessibility() != 0 };
             send_tcc_dc(&p2p, true, ax_ok);
@@ -574,6 +586,7 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         eprintln!("macos power_save={power_save}");
                     }
                     let st = qos.set_manual(bitrate_kbps, fps, auto_qos);
+                    p2p.set_bwe_target(600, st.bitrate_kbps as u64);
                     if let Some(mw) = new_mw {
                         if mw != max_width {
                             max_width = mw;
@@ -1030,6 +1043,8 @@ pub fn run(args: &Args, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                     "encoder": "videotoolbox_h264",
                     "idle": idle_throttled,
                     "power_save": power_save,
+                    "bwe": p2p.bwe_snapshot().map(crate::p2p::BweSnapshot::to_json),
+                    "downgrade_reason": qos.last_reason_str(),
                     "frame_timing": serde_json::json!({
                         "clock": "sender_monotonic",
                         "sample_stride": crate::frame_metrics::DEFAULT_SAMPLE_STRIDE,
