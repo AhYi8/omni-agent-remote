@@ -126,6 +126,15 @@ fn round_2dp(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
+/// Aggregated P2P sender-side timing stats (published periodically by p2p thread).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct P2pTimingStats {
+    pub queue_wait_ms: Option<StageStats>,
+    pub tx_interval_ms: Option<StageStats>,
+    pub tx_pace_ms: Option<StageStats>,
+    pub pts_drift_ms: Option<StageStats>,
+}
+
 /// Aggregated per-stage timing collector for one streaming session.
 #[derive(Debug, Clone)]
 pub(crate) struct FrameMetrics {
@@ -167,11 +176,8 @@ impl FrameMetrics {
     }
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    pub(crate) fn snapshot_json_with_queue(
-        &self,
-        external_queue_wait: Option<StageStats>,
-    ) -> serde_json::Value {
-        let queue = external_queue_wait.or_else(|| self.queue_wait.stats());
+    pub(crate) fn snapshot_json_with_p2p(&self, p2p: P2pTimingStats) -> serde_json::Value {
+        let queue = p2p.queue_wait_ms.or_else(|| self.queue_wait.stats());
         serde_json::json!({
             "clock": "sender_monotonic",
             "sample_stride": self.sample_stride,
@@ -179,6 +185,9 @@ impl FrameMetrics {
             "capture_wait_ms": self.capture_wait.stats().map(StageStats::to_json),
             "encode_ms": self.encode.stats().map(StageStats::to_json),
             "queue_wait_ms": queue.map(StageStats::to_json),
+            "tx_interval_ms": p2p.tx_interval_ms.map(StageStats::to_json),
+            "tx_pace_ms": p2p.tx_pace_ms.map(StageStats::to_json),
+            "pts_drift_ms": p2p.pts_drift_ms.map(StageStats::to_json),
         })
     }
 }

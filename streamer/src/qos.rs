@@ -216,16 +216,29 @@ impl Qos {
             self.bad_streak += 1;
             self.good_streak = 0;
             if has_bwe {
-                // Hotfix 2026-12-29: receiver jitter-buffer lag with low
-                // loss is not congestion; stepping bitrate/fps down makes
-                // frames sparser and lag worse. Only extreme lag steps down.
+                // Receiver jitter-buffer lag with low loss is not congestion;
+                // stepping bitrate/fps down makes frames sparser and lag worse.
+                // Only extreme lag steps down.
                 if lag_ms > LAG_EXTREME_MS && self.bad_streak >= BAD_STREAK_DOWN {
                     self.bad_streak = 0;
                     return self.step_down(DowngradeReason::SustainedLag);
                 }
                 return None;
             }
-            // No valid BWE: legacy fallback (immediate on severe >150ms, 3 samples moderate).
+            // P2P with active net_feedback reporting clean loss (< 2%) but no
+            // str0m BWE (NullPacer default): ignore transient single-sample
+            // jitter spikes during IDR/window-drag, and only step down when
+            // severe lag persists across BAD_STREAK_DOWN consecutive samples.
+            let has_clean_loss = loss_pct.is_some_and(|v| v.is_finite() && v >= 0.0 && v < LOSS_BAD_PCT);
+            if has_clean_loss {
+                if lag_ms > LAG_SEVERE_MS && self.bad_streak >= BAD_STREAK_DOWN {
+                    self.bad_streak = 0;
+                    return self.step_down(DowngradeReason::SustainedLag);
+                }
+                return None;
+            }
+            // No valid BWE and no loss telemetry (WHEP relay / legacy viewer):
+            // legacy fallback (immediate on severe >150ms, 3 samples moderate).
             if lag_ms > LAG_SEVERE_MS || self.bad_streak >= BAD_STREAK_DOWN {
                 self.bad_streak = 0;
                 return self.step_down(DowngradeReason::LagFallback);
@@ -435,6 +448,20 @@ mod tests {
         }
         let s = q.on_sample(20, Some(3_000_000), Some(0.0)).unwrap();
         assert!(s.bitrate_kbps <= 2550);
+    }
+
+    #[test]
+    fn zero_loss_p2p_without_bwe_ignores_single_lag_spike_but_steps_down_on_sustained_severe_lag() {
+        let mut q = Qos::new(8000, 60, 12000, 60);
+        // Single severe lag spike with 0% loss (e.g. IDR/window-drag) must NOT downgrade immediately.
+        assert!(q.on_sample(180, None, Some(0.0)).is_none());
+        assert_eq!(q.state.bitrate_kbps, 8000);
+        assert!(q.on_sample(180, None, Some(0.0)).is_none());
+        assert_eq!(q.state.bitrate_kbps, 8000);
+        // 3 consecutive severe lag samples (>150ms) step down cleanly.
+        let s = q.on_sample(180, None, Some(0.0)).unwrap();
+        assert_eq!(s.bitrate_kbps, 6000);
+        assert_eq!(q.last_reason(), Some(DowngradeReason::SustainedLag));
     }
 
     #[test]

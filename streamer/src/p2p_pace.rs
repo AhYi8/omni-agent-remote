@@ -33,10 +33,38 @@ pub(crate) const PRIORITY_PACKET_MAX_BYTES: usize = 300;
 /// cannot starve video indefinitely.
 pub(crate) const MAX_PRIORITY_BURST_PER_DRAIN: usize = 8;
 
-/// Returns true when a packet should take the priority lane in TxPacer.
+/// Returns true when a UDP datagram should take the priority lane in TxPacer.
+///
+/// Uses RFC 7983 / RFC 5761 protocol demux instead of length-only matching:
+/// - STUN (`b0 <= 3`) -> priority (ICE keepalive/binding)
+/// - Small DTLS/SCTP (`b0 in 20..=63 && len <= 300`) -> priority (input/audio/ping)
+/// - RTCP (`b0 in 128..=191 && b1 in 192..=223`) -> priority (SR/RR/NACK/TWCC/PLI)
+/// - RTP media (`b0 in 128..=191`, other `b1`) -> NEVER priority!
+///
+/// Length-only matching (`len <= 300`) previously promoted small H.264 RTP packets
+/// (SPS/PPS STAP-A, trailing FU-A marker packets, and small static-desktop P-frames)
+/// into the priority lane ahead of an in-flight IDR burst, causing massive RTP
+/// sequence reordering, spurious NACKs, and dropped/stalled frames.
 #[inline]
-pub(crate) fn is_priority_packet(len: usize) -> bool {
-    len <= PRIORITY_PACKET_MAX_BYTES
+pub(crate) fn is_priority_packet(pkt: &[u8]) -> bool {
+    let Some(&b0) = pkt.first() else {
+        return false;
+    };
+    if b0 <= 3 {
+        // STUN (RFC 7983): binding requests/responses are small (< 300B).
+        return pkt.len() <= PRIORITY_PACKET_MAX_BYTES;
+    }
+    if (20..=63).contains(&b0) {
+        // DTLS / SCTP DataChannel: prioritize small control/input/audio packets
+        // while keeping large bulk file/image chunks in the normal queue.
+        return pkt.len() <= PRIORITY_PACKET_MAX_BYTES;
+    }
+    if (128..=191).contains(&b0) {
+        // RFC 5761 RTP/RTCP demux: RTCP packet types 192..=223 (SR=200..XR=207).
+        // Never promote video RTP packets out of FIFO order regardless of size.
+        return pkt.get(1).is_some_and(|&b1| (192..=223).contains(&b1));
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +79,32 @@ impl Default for AdaptivePacerParams {
             bytes_per_ms: DEFAULT_RATE_BYTES_PER_MS,
             max_burst_bytes: DEFAULT_BURST_BYTES,
         }
+    }
+}
+
+/// Compute WebRTC RTP `playout-delay` header extension bounds in 10ms units
+/// (`(min_10ms, max_10ms)` -> e.g. `(0, 0)` = interactive zero-delay render,
+/// `(0, 4)` = 0..40ms cap, `(0, 8)` = 0..80ms cap).
+///
+/// Chrome's `RTCRtpReceiver.jitterBufferTarget = 0` is only a minimum floor;
+/// sparse desktop frames + periodic IDRs still cause `VCMJitterEstimator` to
+/// inflate to 100-600ms unless `playout-delay` provides an explicit upper cap.
+/// Still waits for NACK/RTX retransmission of missing packets before assembly.
+#[cfg_attr(not(any(test, target_os = "windows", target_os = "macos")), allow(dead_code))]
+pub(crate) fn compute_playout_delay_10ms(
+    rtt_ms: Option<u32>,
+    loss_pct: Option<f32>,
+) -> (u64, u64) {
+    let rtt = rtt_ms.unwrap_or(0);
+    let loss = loss_pct
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    if rtt <= 80 && loss < 2.0 {
+        (0, 0)
+    } else if rtt <= 150 && loss < 5.0 {
+        (0, 4) // 40 ms cap
+    } else {
+        (0, 8) // 80 ms cap
     }
 }
 
@@ -129,6 +183,25 @@ mod tests {
     }
 
     #[test]
+    fn clean_link_without_bwe_preserves_full_rate_and_burst() {
+        // Real dell->lenovo scenario: 28ms RTT, 0% loss, NullPacer/TxPacer mode (bwe=None).
+        let p = AdaptivePacerParams::compute(None, Some(10_000), Some(28), Some(0.0));
+        assert_eq!(p.bytes_per_ms, DEFAULT_RATE_BYTES_PER_MS);
+        assert_eq!(p.max_burst_bytes, DEFAULT_BURST_BYTES);
+    }
+
+    #[test]
+    fn playout_delay_tiers_bound_chrome_jitter_buffer() {
+        assert_eq!(compute_playout_delay_10ms(None, None), (0, 0));
+        assert_eq!(compute_playout_delay_10ms(Some(28), Some(0.0)), (0, 0));
+        assert_eq!(compute_playout_delay_10ms(Some(80), Some(1.9)), (0, 0));
+        assert_eq!(compute_playout_delay_10ms(Some(110), Some(0.0)), (0, 4));
+        assert_eq!(compute_playout_delay_10ms(Some(28), Some(2.5)), (0, 4));
+        assert_eq!(compute_playout_delay_10ms(Some(200), Some(0.0)), (0, 8));
+        assert_eq!(compute_playout_delay_10ms(Some(28), Some(6.0)), (0, 8));
+    }
+
+    #[test]
     fn lan_high_bwe_low_rtt_opens_burst_and_rate() {
         let p = AdaptivePacerParams::compute(Some(40_000_000), Some(12_000), Some(8), Some(0.0));
         assert_eq!(p.max_burst_bytes, MAX_BURST_BYTES);
@@ -159,12 +232,37 @@ mod tests {
     }
 
     #[test]
-    fn priority_packet_classifies_small_control_and_audio_packets() {
-        assert!(is_priority_packet(20));  // STUN / DTLS keepalive
-        assert!(is_priority_packet(120)); // RTCP / DC input
-        assert!(is_priority_packet(300)); // Opus frame boundary
-        assert!(!is_priority_packet(301)); // Video RTP
-        assert!(!is_priority_packet(1200)); // IDR FU-A RTP
+    fn priority_packet_uses_rfc7983_demux_and_never_reorders_small_video_rtp() {
+        // STUN binding (b0 = 0x00)
+        assert!(is_priority_packet(&[0x00, 0x01, 0x00, 0x00]));
+        // Small DTLS/SCTP DataChannel input/ping/audio (b0 = 23 application_data)
+        let mut dtls_small = vec![0u8; 120];
+        dtls_small[0] = 23;
+        assert!(is_priority_packet(&dtls_small));
+        // Large DTLS/SCTP bulk upload chunk stays in normal queue
+        let mut dtls_bulk = vec![0u8; 1100];
+        dtls_bulk[0] = 23;
+        assert!(!is_priority_packet(&dtls_bulk));
+        // RTCP SR (200), RR (201), RTPFB/NACK/TWCC (205), PSFB/PLI (206)
+        for pt in [200u8, 201, 205, 206] {
+            let mut rtcp = vec![0u8; 64];
+            rtcp[0] = 0x80;
+            rtcp[1] = pt;
+            assert!(is_priority_packet(&rtcp), "RTCP pt={pt} must be priority");
+        }
+        // Small H.264 video RTP (PT=114, PT=118 with/without marker bit):
+        // trailing FU-A slice or small static P-frame <= 300B must NEVER jump ahead!
+        for b1 in [114u8, 114 | 0x80, 118, 118 | 0x80] {
+            let mut small_rtp = vec![0u8; 180];
+            small_rtp[0] = 0x80;
+            small_rtp[1] = b1;
+            assert!(!is_priority_packet(&small_rtp), "small video RTP b1={b1} must stay FIFO");
+        }
+        // Large video RTP FU-A
+        let mut large_rtp = vec![0u8; 1200];
+        large_rtp[0] = 0x80;
+        large_rtp[1] = 118;
+        assert!(!is_priority_packet(&large_rtp));
     }
 
     #[test]
