@@ -123,7 +123,7 @@ test('diagnostics defaults to disconnected summary with collapsed details', () =
 });
 
 test('direct P2P healthy session computes jitter, loss, codec, encoder, and channel states', () => {
-  const { ctx } = createHarness();
+  const { ctx, nodes } = createHarness();
   const m = { rtp: null, render: { presented: 100 }, renderBaseline: { at: 9000, presented: 70 }, route: 'p2p' };
 
   // Seed baseline window
@@ -558,4 +558,72 @@ test('Stage 1: BWE sanitization, server downgrade_reason preference, and rVFC ac
   assert.match(html, /静止节能，非卡顿/);
   assert.match(html, /12\.40 \/ 7\.60 \/ 1\.20 Mbps/);
   assert.match(html, /20\.0 fps/);
+});
+
+test('Stage 1 fix2: remoteFeedback reads real cur.rttMs & m.sample.lossPct and remoteCheckLag reports every sample', async () => {
+  const { ctx, nodes } = createHarness();
+  const dcSent = [];
+  const apiCalls = [];
+  const fakeTrack = { id: 't1', kind: 'video', readyState: 'live' };
+  const fakeStream = { getVideoTracks: () => [fakeTrack] };
+  nodes.remoteVideo.srcObject = fakeStream;
+  nodes.remoteVideo.paused = false;
+  nodes.remoteVideo.ended = false;
+  let statsStep = 0;
+  const fakeReceiver = {
+    track: fakeTrack,
+    getStats: async () => {
+      statsStep++;
+      return new Map([
+        ['in', {
+          type: 'inbound-rtp',
+          kind: 'video',
+          ssrc: 1001,
+          bytesReceived: statsStep * 100000,
+          packetsReceived: statsStep * 100,
+          packetsLost: statsStep === 1 ? 0 : (statsStep - 1) * 2,
+          jitterBufferDelay: statsStep * 0.12 * 30,
+          jitterBufferEmittedCount: statsStep * 30,
+          framesDecoded: statsStep * 30,
+        }],
+      ]);
+    },
+  };
+  const fakePeer = {
+    connectionState: 'connected',
+    getReceivers: () => [fakeReceiver],
+  };
+  const cur = {
+    session_id: 's1',
+    autoQos: true,
+    rttMs: 42,
+    feedbackEpoch: 1,
+    p2pActive: true,
+    p2pPeer: fakePeer,
+    p2pPc: fakePeer,
+    p2pStream: fakeStream,
+    p2pDc: { readyState: 'open', send: (msg) => dcSent.push(JSON.parse(msg)) },
+    diagEvents: [],
+  };
+  ctx.document.hidden = false;
+  ctx.api = async (path, body) => { apiCalls.push({ path, body }); };
+  let fakeNow = 10000;
+  ctx.Date = Object.assign(function(...a){ return new Date(...a); }, { now: () => fakeNow });
+  ctx.performance = { now: () => fakeNow };
+  ctx.__testCur = cur;
+  vm.runInContext('remote = __testCur;', ctx);
+
+  // Sample 1 establishes baseline.
+  await ctx.remoteCheckLag();
+  // Samples 2, 3, 4: continuous high lag (~120 ms) with 2/102 (~1.96%) loss.
+  for (let i = 0; i < 3; i++) {
+    fakeNow += 1500;
+    await ctx.remoteCheckLag();
+  }
+  const nf = dcSent.filter((m) => m.type === 'net_feedback');
+  assert.equal(nf.length, 3, `expected 3 net_feedback sends, got ${nf.length}`);
+  assert.equal(nf[0].rtt_ms, 42);
+  assert.ok(nf[0].loss_pct > 1.9 && nf[0].loss_pct < 2.0, `unexpected loss_pct: ${nf[0].loss_pct}`);
+  const sampleCalls = apiCalls.filter((c) => c.path === '/admin/api/remote/feedback' && c.body.action === 'sample');
+  assert.equal(sampleCalls.length, 3, `expected 3 sample API calls, got ${sampleCalls.length}`);
 });

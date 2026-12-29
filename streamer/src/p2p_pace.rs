@@ -25,6 +25,20 @@ pub(crate) const HIGH_RTT_BURST_CAP_BYTES: usize = 20 * 1024;
 /// Drain headroom multiplier over BWE and target bitrate (1.25x keeps P-frames at ~0ms wait).
 pub(crate) const PACER_BWE_HEADROOM: f64 = 1.25;
 
+/// UDP packets at or below this size (STUN, RTCP, DTLS keepalive, DC input/control,
+/// Opus audio frames) use the high-priority lane so IDR bursts cannot starve them.
+pub(crate) const PRIORITY_PACKET_MAX_BYTES: usize = 300;
+
+/// Maximum high-priority packets drained per tick so continuous small packets
+/// cannot starve video indefinitely.
+pub(crate) const MAX_PRIORITY_BURST_PER_DRAIN: usize = 8;
+
+/// Returns true when a packet should take the priority lane in TxPacer.
+#[inline]
+pub(crate) fn is_priority_packet(len: usize) -> bool {
+    len <= PRIORITY_PACKET_MAX_BYTES
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AdaptivePacerParams {
     pub bytes_per_ms: usize,
@@ -142,6 +156,15 @@ mod tests {
         let lossy = AdaptivePacerParams::compute(Some(12_000_000), None, Some(30), Some(3.0));
         assert!(lossy.max_burst_bytes < clean.max_burst_bytes);
         assert!(lossy.max_burst_bytes >= MIN_BURST_BYTES);
+    }
+
+    #[test]
+    fn priority_packet_classifies_small_control_and_audio_packets() {
+        assert!(is_priority_packet(20));  // STUN / DTLS keepalive
+        assert!(is_priority_packet(120)); // RTCP / DC input
+        assert!(is_priority_packet(300)); // Opus frame boundary
+        assert!(!is_priority_packet(301)); // Video RTP
+        assert!(!is_priority_packet(1200)); // IDR FU-A RTP
     }
 
     #[test]

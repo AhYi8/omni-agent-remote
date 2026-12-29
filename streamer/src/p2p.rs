@@ -453,6 +453,7 @@ fn emit(v: serde_json::Value) {
 /// 0 ms latency to normal P-frames, STUN, RTCP, and DataChannel input while
 /// delivering large IDRs cleanly in strict FIFO order.
 struct TxPacer {
+    high_queue: VecDeque<(Vec<u8>, SocketAddr)>,
     queue: VecDeque<(Vec<u8>, SocketAddr)>,
     tokens: usize,
     last_refill: Instant,
@@ -468,6 +469,7 @@ impl TxPacer {
     fn new(now: Instant) -> Self {
         let defaults = crate::p2p_pace::AdaptivePacerParams::default();
         Self {
+            high_queue: VecDeque::new(),
             queue: VecDeque::new(),
             tokens: defaults.max_burst_bytes,
             last_refill: now,
@@ -504,14 +506,32 @@ impl TxPacer {
     }
 
     fn push(&mut self, data: Vec<u8>, dest: SocketAddr) {
-        if self.queue.len() >= Self::MAX_QUEUED_PACKETS {
-            self.queue.pop_front();
+        if crate::p2p_pace::is_priority_packet(data.len()) {
+            if self.high_queue.len() >= Self::MAX_QUEUED_PACKETS / 2 {
+                self.high_queue.pop_front();
+            }
+            self.high_queue.push_back((data, dest));
+        } else {
+            if self.queue.len() >= Self::MAX_QUEUED_PACKETS {
+                self.queue.pop_front();
+            }
+            self.queue.push_back((data, dest));
         }
-        self.queue.push_back((data, dest));
     }
 
     fn drain_with<F: FnMut(&[u8], SocketAddr)>(&mut self, now: Instant, mut send_fn: F) {
         self.refill(now);
+        // Bounded priority lane: drain small control/audio/RTCP/input packets
+        // ahead of video bursts so low BWE cannot starve them.
+        let mut prio_sent = 0usize;
+        while prio_sent < crate::p2p_pace::MAX_PRIORITY_BURST_PER_DRAIN {
+            let Some((pkt, dest)) = self.high_queue.pop_front() else {
+                break;
+            };
+            self.tokens = self.tokens.saturating_sub(pkt.len().max(1));
+            send_fn(&pkt, dest);
+            prio_sent += 1;
+        }
         while let Some((pkt, _)) = self.queue.front() {
             let cost = pkt.len().max(1);
             if self.tokens < cost && self.tokens < self.max_burst_bytes {
@@ -530,10 +550,13 @@ impl TxPacer {
     }
 
     fn has_pending(&self) -> bool {
-        !self.queue.is_empty()
+        !self.high_queue.is_empty() || !self.queue.is_empty()
     }
 
     fn next_delay(&self, now: Instant) -> Option<Duration> {
+        if !self.high_queue.is_empty() {
+            return Some(Duration::ZERO);
+        }
         let (pkt, _) = self.queue.front()?;
         let need = pkt.len().saturating_sub(self.tokens);
         if need == 0 {

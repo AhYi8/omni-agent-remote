@@ -117,6 +117,15 @@ impl Qos {
         self.max_bitrate
     }
 
+    /// Reset BWE anti-deadlock state when a new P2P session connects so a
+    /// previous session's proven estimate cannot immediately clamp the new one.
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+    pub fn reset_bwe_state(&mut self) {
+        self.bwe_init_kbps = None;
+        self.bwe_samples = 0;
+        self.bwe_proven = false;
+    }
+
     /// Compute the effective auto-QoS bitrate ceiling given an optional BWE estimate (bps).
     /// Anti-deadlock: an unproved initial BWE estimate (still within ±5% of the first
     /// seen value and fewer than `BWE_PROVE_SAMPLES` samples observed) will NOT clamp
@@ -344,6 +353,21 @@ mod tests {
         let s = q.on_sample(25, Some(4_000_000), Some(0.0)).unwrap();
         assert_eq!(s.bitrate_kbps, 3400);
         assert_eq!(q.last_reason(), Some(DowngradeReason::BweCap));
+    }
+
+    #[test]
+    fn reset_bwe_state_rearms_anti_deadlock() {
+        let mut q = Qos::new(7600, 60, 12000, 60);
+        // Prove BWE via movement from 4M -> 6M.
+        assert!(q.on_sample(25, Some(4_000_000), Some(0.0)).is_none());
+        let s = q.on_sample(25, Some(6_000_000), Some(0.0)).unwrap();
+        assert_eq!(s.bitrate_kbps, 5100);
+        // Reconnect: reset state and raise target back to 7600.
+        q.set_manual(Some(7600), Some(60), Some(true));
+        q.reset_bwe_state();
+        // Unproved initial 4 Mbps must not clamp again until proven.
+        assert!(q.on_sample(25, Some(4_000_000), Some(0.0)).is_none());
+        assert_eq!(q.state.bitrate_kbps, 7600);
     }
 
     #[test]

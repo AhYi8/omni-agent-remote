@@ -83,7 +83,7 @@ test('selects actually displayed peer, discards first window on each switch, sep
   await h.tick(h.p,8,150,100);
   assert.equal(h.calls.length,1);
   await h.tick(h.p,9,150,155);
-  assert.equal(h.calls.at(-1).action,'downgrade');
+  assert.equal(h.calls.at(-1).action,'sample');
   assert.equal(h.calls.at(-1).lag_ms,150);
   assert.deepEqual(h.polls,['whep','whep','p2p','p2p']);
   // Data channel can close before the displayed stream changes.
@@ -153,7 +153,7 @@ test('manual config sends auto_qos=false, suppresses pending or new feedback, ke
   assert.match(h.nodes.remoteHud.innerHTML,/锁档请求.*30 fps \/ 6\.00 Mbps/);
   await h.ctx.remoteApplyConfig(6000,30,true,1920);
   await h.tick(h.p,4,150,80);
-  assert.equal(h.calls.at(-1).action,'downgrade');
+  assert.equal(h.calls.at(-1).action,'sample');
 });
 
 test('receiver-scoped stats, absent counters, and stale WHEP mapping',async()=>{

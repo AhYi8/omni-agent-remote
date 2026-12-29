@@ -2326,8 +2326,9 @@ async function remoteFeedback(action, lagMs, m=remote?.videoMetrics){
     m.lastFeedback = now;
   }
   if(m.route === 'p2p' && cur.p2pDc && cur.p2pDc.readyState === 'open'){
-    const rttMs = Number.isFinite(m.rttMs) ? Math.round(m.rttMs) : null;
-    const lossPct = Number.isFinite(m.lossPct) ? Math.round(m.lossPct * 100) / 100 : null;
+    const rttMs = Number.isFinite(cur.rttMs) ? Math.round(cur.rttMs) : null;
+    const rawLoss = m.sample?.lossPct;
+    const lossPct = Number.isFinite(rawLoss) ? Math.round(rawLoss * 100) / 100 : null;
     if(rttMs != null || lossPct != null){
       try{ cur.p2pDc.send(JSON.stringify({type:'net_feedback', rtt_ms:rttMs, loss_pct:lossPct})); }catch(e){}
     }
@@ -2454,27 +2455,21 @@ async function remoteCheckLag(){
       }
       return;
     }
+    // Single-layer QoS counting (Stage 1 fix2): frontend reports every sample
+    // (throttled at 1s) with real RTT/loss via net_feedback; streamer Qos owns
+    // the sole bad_streak / loss downgrade decision to avoid 3x3 double-counting.
     const lossPct = Number.isFinite(sample.lossPct) ? sample.lossPct : 0;
-    const hasNormalRtt = m.route === 'p2p' && Number.isFinite(cur.rttMs) && cur.rttMs <= 80;
-    const hasLowLoss = Number.isFinite(sample.lossPct) ? sample.lossPct < 1 : true;
-    const urgentLoss = lossPct >= 5;
-    if(urgentLoss){
-      m.lagBad = 0;
-      remoteRecordDiagEvent(cur, 'packet_loss', '丢包偏高（'+lossPct.toFixed(1)+'%），已请求自动降档');
-      remoteFeedback('downgrade', lagMs, m);
+    if(lossPct >= 5){
+      remoteRecordDiagEvent(cur, 'packet_loss', '丢包偏高（'+lossPct.toFixed(1)+'%），已上报自动 QoS');
     }else if(lagMs > 80){
-      m.lagBad++;
-      const singleSpikeOk = hasNormalRtt && hasLowLoss;
-      const shouldDrop = singleSpikeOk ? (m.lagBad >= 3) : (lagMs > 120 || m.lagBad >= 2);
-      if(shouldDrop){
-        m.lagBad = 0;
-        remoteRecordDiagEvent(cur, 'auto_qos_lag', '持续缓冲偏高（'+Math.round(lagMs)+' ms），已请求自动降档');
-        remoteFeedback('downgrade', lagMs, m);
+      m.lagBad = (m.lagBad || 0) + 1;
+      if(m.lagBad === 3){
+        remoteRecordDiagEvent(cur, 'auto_qos_lag', '持续缓冲偏高（'+Math.round(lagMs)+' ms），已上报自动 QoS');
       }
     }else{
       m.lagBad = 0;
-      remoteFeedback('sample', lagMs, m);
     }
+    remoteFeedback('sample', lagMs, m);
   }catch(e){
     if(remote === cur && remoteVideoMetrics(cur) === m && m.poll === poll){
       m.sample = remoteVideoSample(m, null, performance.now());
