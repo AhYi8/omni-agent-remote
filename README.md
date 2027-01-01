@@ -4,7 +4,7 @@
 
 # Omni Agent Remote
 
-**面向 AI Agent 的跨平台设备操控中心（Windows / Linux / macOS）· MCP 网关 / P2P 远控 / SSH 终端**
+**面向 AI Agent 的跨平台设备操控中心（Windows / Linux / macOS）· MCP 网关 / P2P 远控 / 在线终端**
 
 给 Agent 一个 URL + token，它就能看屏幕、点鼠标、打字、执行命令、传文件——
 哪怕它是没有持久工作区的沙盒 Agent。
